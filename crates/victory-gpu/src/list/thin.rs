@@ -299,8 +299,27 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+fn default_thin_threads(logical_cores: usize) -> usize {
+    if logical_cores <= 8 {
+        (logical_cores / 2).max(2)
+    } else if logical_cores <= 12 {
+        // Leave headroom on 6-core/12-thread CPUs (e.g. i5-12400F) for the
+        // title's recording threads, submission line, and helper pools.
+        4
+    } else if logical_cores <= 16 {
+        6
+    } else {
+        8
+    }
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let default_threads = std::thread::available_parallelism().map_or(4, |n| default_thin_threads(n.get()));
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -971,7 +990,16 @@ mod tests {
         let mut slot = [0x5256_5476u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let kept = record(slot.as_ptr() as u64);
         slot[1] = 99;
+        std::hint::black_box(&slot);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn default_thin_threads_scales_for_cpu_cores() {
+        assert_eq!(default_thin_threads(4), 2);
+        assert_eq!(default_thin_threads(12), 4);
+        assert_eq!(default_thin_threads(16), 6);
+        assert_eq!(default_thin_threads(24), 8);
     }
 }

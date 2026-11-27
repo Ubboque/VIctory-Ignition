@@ -30,7 +30,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 10;
+const LINES: u32 = 11;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -189,8 +189,11 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
+    let low_1pct = f64::from(super::METER_LOW_1PCT_TENTHS.load(Ordering::Relaxed)) / 10.0;
+    let p99_ms = f64::from(super::METER_P99_MS_TENTHS.load(Ordering::Relaxed)) / 10.0;
     vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
+        format!("FPS {fps:.1}  1% LOW {low_1pct:.1}"),
+        format!("FRAME {ms:.1} MS  P99 {p99_ms:.1}  MAX {worst:.0}"),
         generated(fps, crate::streamline::shown_per_frame()),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),

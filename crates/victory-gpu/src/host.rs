@@ -8259,6 +8259,7 @@ enum Touch {
     /// The copy is given to shaders.
     Write(usize),
     /// Title memory is written.
+    #[allow(dead_code)]
     Title,
     Nothing,
     /// Another part of the submission begins.
@@ -9233,6 +9234,27 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// `VICTORY_VSYNC=1`: present with sync interval 1 (default 0, uncapped/immediate).
+fn vsync_interval() -> u32 {
+    static VSYNC: OnceLock<u32> = OnceLock::new();
+    *VSYNC.get_or_init(|| u32::from(std::env::var_os("VICTORY_VSYNC").is_some_and(|v| v == "1")))
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::percentile_stats;
+
+    #[test]
+    fn computes_one_percent_low_and_p99() {
+        let mut samples = vec![33.3; 99];
+        samples.push(50.0);
+        let (low_1pct, p99_ms) = percentile_stats(&samples[..50], &samples[50..]);
+        assert!((p99_ms - 50.0).abs() < 0.01, "p99_ms={p99_ms}");
+        assert!((low_1pct - 20.0).abs() < 0.01, "low_1pct={low_1pct}");
+        assert_eq!(percentile_stats(&[], &[]), (0.0, 0.0));
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -9259,10 +9281,39 @@ struct Presenter {
 /// The frame rate the meter last counted, in tenths of a frame a second (0: none yet): for the
 /// line at the top of the picture (`menu.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static METER_LOW_1PCT_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static METER_P99_MS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+const METER_WINDOW: usize = 300;
+
+fn percentile_stats(a: &[f64], b: &[f64]) -> (f64, f64) {
+    if a.is_empty() && b.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sorted: Vec<f64> = a
+        .iter()
+        .chain(b.iter())
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if sorted.is_empty() {
+        return (0.0, 0.0);
+    }
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let p99_idx = (n * 99 / 100).min(n - 1);
+    let p99_ms = sorted[p99_idx];
+    let tail_count = (n / 100).max(1);
+    let tail_mean_ms = sorted[n - tail_count..].iter().sum::<f64>() / tail_count as f64;
+    let low_1pct_fps = 1000.0 / tail_mean_ms.max(0.001);
+    (low_1pct_fps, p99_ms)
+}
 
 struct Meter {
     since: std::time::Instant,
+    last_frame: std::time::Instant,
     frames: u32,
+    history_ms: std::collections::VecDeque<f64>,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -9276,7 +9327,9 @@ impl Meter {
         let now = std::time::Instant::now();
         Meter {
             since: now,
+            last_frame: now,
             frames: 0,
+            history_ms: std::collections::VecDeque::with_capacity(METER_WINDOW),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -9296,12 +9349,19 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        let now = std::time::Instant::now();
+        let dt_ms = (now - self.last_frame).as_secs_f64() * 1000.0;
+        self.last_frame = now;
+        if self.history_ms.len() >= METER_WINDOW {
+            self.history_ms.pop_front();
+        }
+        self.history_ms.push_back(dt_ms);
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
         }
-        let elapsed = self.since.elapsed();
+        let elapsed = now - self.since;
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
@@ -9309,9 +9369,13 @@ impl Meter {
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+        let (slices_a, slices_b) = self.history_ms.as_slices();
+        let (low_1pct, p99_ms) = percentile_stats(slices_a, slices_b);
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
+        METER_LOW_1PCT_TENTHS.store((low_1pct * 10.0).round() as u32, Ordering::Relaxed);
+        METER_P99_MS_TENTHS.store((p99_ms * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -9658,7 +9722,7 @@ impl Meter {
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                "{fps:.1} fps (1% low {low_1pct:.1}), {ms:.1} ms/frame (p99 {p99_ms:.1} ms) ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
@@ -9719,8 +9783,8 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!(" | VIctory-NVIDIA {fps:.0} fps (1% low {low_1pct:.0}) {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(" | VIctory-NVIDIA {fps:.0} fps (FG {:.0} fps, 1% low {low_1pct:.0}) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -10057,7 +10121,7 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let _ = p.swap_chain.Present(vsync_interval(), DXGI_PRESENT(0));
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");

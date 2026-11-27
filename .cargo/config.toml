@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+[build]
+# Tuned for the host CPU (12th Gen Intel Core i5-12400F, Alder Lake: AVX2/FMA/BMI2, no AVX-512).
+rustflags = ["-C", "target-cpu=alderlake"]

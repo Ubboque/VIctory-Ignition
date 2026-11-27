@@ -116,15 +116,34 @@ $cpus = [Environment]::ProcessorCount
 $more = @{ VICTORY_PLACED_ORDER = '1' }
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
+elseif ($cpus -le 12) { $more.VICTORY_THIN_THREADS = '4'; $more.VICTORY_WIDE_SPIN = '25'; $more.VICTORY_DSTORAGE_WORKERS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
 if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
-# GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x.
+# RTX 20/30 cards do not support native DLSS FG: default to FSR 3 (2x) with a steady 30 FPS native cap + DLSS Balanced.
 $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
-if ($opts.FrameGen) {
+if (-not $gpuName -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+    $gpuName = (nvidia-smi --query-gpu=name --format=csv,noheader 2>$null | Select-Object -First 1)
+}
+$olderRtx = $gpuName -match 'RTX\s*(20|30)\d\d'
+if ($olderRtx) {
+    if ($Mode -eq '1' -and -not $opts.ContainsKey('Dlss')) { $opts.Dlss = 'balanced' }
+    if (-not $opts.ContainsKey('Fps')) { $opts.Fps = 30 }
+    if ($opts.FrameGen) {
+        $opts.FgType = 'fsr'
+        $opts.FrameGenX = 2
+        $amdBin = Join-Path $repo 'amd-sdk\FidelityFX\bin'
+        if (-not (Test-Path (Join-Path $amdBin 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+            Write-Host 'Getting AMD FSR 3 files for RTX 20/30 (about 30 MB, once) ...'
+            try { & (Join-Path $PSScriptRoot 'get-amd-fsr.ps1') }
+            catch { Write-Host "Could not get FSR 3 ($($_.Exception.Message)): running without frame generation." }
+        }
+    }
+    Write-Host "GPU: $gpuName (30 FPS native + FSR 3 2x target)"
+} elseif ($opts.FrameGen) {
     if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
     elseif ($gpuName -match 'RTX\s*50\d\d') { $opts.FrameGenX = 4 }
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }

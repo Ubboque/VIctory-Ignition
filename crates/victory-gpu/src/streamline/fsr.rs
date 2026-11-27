@@ -604,7 +604,7 @@ pub(crate) fn before_present(
     let debug = debug_flags();
     let mut prepared = false;
     if let Some(inputs) = &fresh {
-        let camera = inputs.camera;
+        let camera = prepare_camera(&inputs.camera);
         let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
         let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
         let mut prepare = PrepareV2 {
@@ -615,9 +615,9 @@ pub(crate) fn before_present(
             render_size: camera.render.into(),
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
-            frame_time_delta: inputs.frame_ms,
+            frame_time_delta: clamp_frame_ms(inputs.frame_ms),
             reset: camera.reset,
-            // As the title gives them to its upscaler (FidelityFX's terms).
+            // Nearer plane first unless VICTORY_FSR_RAW_PLANES=1.
             camera_near: camera.near,
             camera_far: camera.far,
             camera_fov_angle_vertical: camera.fov_y,
@@ -663,7 +663,7 @@ pub(crate) fn before_present(
         frame_generation_callback: Some(generate),
         frame_generation_callback_user: (&raw mut **context).cast(),
         frame_generation_enabled: on,
-        allow_async_workloads: false,
+        allow_async_workloads: async_workloads(),
         hudless_color: match (&hudless, on) {
             (Some((texture, state)), true) => Resource::texture(texture, *state),
             _ => Resource::NONE,
@@ -752,6 +752,26 @@ fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
         flags |= FG_HIGH_DYNAMIC_RANGE;
     }
     flags
+}
+
+/// `VICTORY_FSR_ASYNC=1`: allow FidelityFX async compute workloads.
+fn async_workloads() -> bool {
+    static ASYNC: OnceLock<bool> = OnceLock::new();
+    *ASYNC.get_or_init(|| std::env::var("VICTORY_FSR_ASYNC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Orders camera planes with the nearer plane first unless `VICTORY_FSR_RAW_PLANES=1`.
+fn prepare_camera(camera: &plan::Camera) -> plan::Camera {
+    static RAW: OnceLock<bool> = OnceLock::new();
+    if *RAW.get_or_init(|| std::env::var("VICTORY_FSR_RAW_PLANES").is_ok_and(|v| v.trim() == "1")) {
+        *camera
+    } else {
+        camera.planes_in_order()
+    }
+}
+
+fn clamp_frame_ms(frame_ms: f32) -> f32 {
+    if frame_ms.is_finite() { frame_ms.clamp(0.1, 1000.0) } else { 33.333 }
 }
 
 /// `VICTORY_FSR_FRAMEGEN_DEBUG=1`: tear and pacing lines drawn.
@@ -946,5 +966,26 @@ mod tests {
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), 10);
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), 17);
         assert_eq!(surface_format(DXGI_FORMAT_R32_TYPELESS), 37);
+    }
+
+    #[test]
+    fn camera_planes_and_frame_ms_are_normalized() {
+        let cam = plan::Camera {
+            jitter: [0.0, 0.0],
+            motion_scale: [1.0, 1.0],
+            render: [1485, 835],
+            output: [2560, 1440],
+            near: 10_000.0,
+            far: 0.15,
+            fov_y: 1.0,
+            reset: false,
+            flags: plan::FFX_DEPTH_INVERTED,
+        };
+        let ordered = prepare_camera(&cam);
+        assert!((ordered.near - 0.15).abs() < 1e-6);
+        assert!((ordered.far - 10_000.0).abs() < 1e-6);
+        assert_eq!(clamp_frame_ms(0.0), 0.1);
+        assert_eq!(clamp_frame_ms(f32::NAN), 33.333);
+        assert_eq!(clamp_frame_ms(33.333), 33.333);
     }
 }
