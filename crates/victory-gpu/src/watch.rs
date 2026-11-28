@@ -2934,9 +2934,12 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     for block in aliased {
         g.unalias(block);
     }
-    // What the title wrote again and again there was another page ([`hot`]).
-    if hot().is_some() || cfg!(test) {
-        g.opened.retain(|block, (_, hot)| hot.is_zero() || !range.contains(block));
+    // Any rest/hot timestamp or put-beside count recorded at those virtual
+    // blocks belonged to the previous mapping and must not carry over when
+    // the OS reuses the address range.
+    for block in range {
+        g.opened.remove(&block);
+        put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
     }
     g
 }
@@ -4375,12 +4378,16 @@ mod tests {
         }
         assert!(kept > 10, "the guard stayed {kept} times: {:?}", crate::titlewrite::DONE);
         // What is there already is not written: nothing to tell.
-        for k in 0..10 {
-            // SAFETY (all): as above.
-            unsafe { ((one + 64) as *mut u32).write_volatile(198) };
-            let same = unsafe { std::slice::from_raw_parts((one + BLOCK - 900) as *const u8, 1500) }.to_vec();
-            unsafe { copy((one + BLOCK - 900) as *mut u8, same.as_ptr(), same.len()) };
-            assert!(!writable(one) && !writable(two), "{k}");
+        put_count(one / BLOCK).store(0, Ordering::Relaxed);
+        {
+            let _reading = title_memory_reading();
+            for k in 0..10 {
+                // SAFETY (all): as above.
+                unsafe { ((one + 64) as *mut u32).write_volatile(198) };
+                let same = unsafe { std::slice::from_raw_parts((one + BLOCK - 900) as *const u8, 1500) }.to_vec();
+                unsafe { copy((one + BLOCK - 900) as *mut u8, same.as_ptr(), same.len()) };
+                assert!(!writable(one) && !writable(two), "{k}");
+            }
         }
         assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
         // Many stores to a block: it is opened.

@@ -14143,7 +14143,13 @@ mod tests {
     /// satisfies `wave_local()` and lowers cleanly under `with_local_waves`.
     #[test]
     fn wave64_with_full_lds_and_ds_atomic_lowers_to_wave32() {
-        super::set_host_max_wave(32);
+        struct WaveGuard(Option<u32>);
+        impl Drop for WaveGuard {
+            fn drop(&mut self) {
+                super::TEST_HOST_WAVE.set(self.0);
+            }
+        }
+        let _wave_guard = WaveGuard(super::TEST_HOST_WAVE.replace(Some(32)));
         let words: &[u32] = &[
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,
