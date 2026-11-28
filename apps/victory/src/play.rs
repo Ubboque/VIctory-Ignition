@@ -94,10 +94,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_POOL_SMALL", "0"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
-    // Stage 2A + 2B: GPU texture detiling + sampled descriptor feedback + 16 GB ring trimming
+    // Stage 2A + 2B: GPU texture detiling + slot eviction + 16 GB ring trimming
+    // (keep VICTORY_SAMPLE_FEEDBACK=0 by default: per-pixel UAV atomics add ~140 ms GPU
+    // serialization at 8k draws and invalidate existing 19k-shader disk caches; zones.rs
+    // + dynamic/stale slot eviction handle open-world reclamation without shader atomics)
     ("VICTORY_GPU_DETILE", "1"),
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SAMPLE_FEEDBACK", "1"),
+    ("VICTORY_SAMPLE_FEEDBACK", "0"),
     ("VICTORY_GPU_DETILE_VERIFY", "25"),
     ("VICTORY_GPU_DETILE_RAW_MB", "256"),
     ("VICTORY_GPU_DETILE_OUT_MB", "256"),

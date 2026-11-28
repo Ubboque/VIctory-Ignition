@@ -463,9 +463,13 @@ fn wait(p: &Pending, frame: u64) {
     let gameplay = crate::host::active_gameplay();
     let budget = if screen {
         if p.scene_input {
-            scene_budget()
+            if gameplay {
+                scene_budget().min(Duration::from_millis(25))
+            } else {
+                scene_budget()
+            }
         } else if gameplay {
-            screen_budget().min(Duration::from_millis(25))
+            screen_budget().min(Duration::from_millis(20))
         } else {
             screen_budget()
         }
