@@ -1131,6 +1131,12 @@ fn fg_ring_slot(id: u64) -> usize {
     (id % 3) as usize
 }
 
+type FgRingKey = (usize, (u64, u32, i32), (u64, u32, i32));
+
+fn fg_ring_stale(key: Option<FgRingKey>, device: usize, depth: (u64, u32, i32), motion: (u64, u32, i32)) -> bool {
+    key != Some((device, depth, motion))
+}
+
 fn clone_fg_input_texture(device: &ID3D12Device, src: &ID3D12Resource) -> Option<ID3D12Resource> {
     // SAFETY: live resource.
     let mut desc = unsafe { src.GetDesc() };
@@ -1172,15 +1178,15 @@ fn snapshot_fg_inputs(host: &crate::host::HostList, up: &Upscale, id: u64) -> Op
     let device_key = device.as_raw() as usize;
     let (dst_depth, dst_motion) = {
         let mut ring = lock(&FG_INPUT_RING);
-        if ring.as_ref().is_none_or(|r| r.device != device_key || r.depth_desc != d_key || r.motion_desc != m_key) {
+        let key = ring.as_ref().map(|r| (r.device, r.depth_desc, r.motion_desc));
+        if fg_ring_stale(key, device_key, d_key, m_key) {
             // Keep the old snapshots alive: FSR may still be interpolating
             // from them. `clear_fg_input_rings` drops them after its wait.
             if let Some(old) = ring.take() {
-                let mut retired = lock(&FG_RETIRED_RINGS);
-                if retired.len() >= 4 {
-                    retired.remove(0);
-                }
-                retired.push(old);
+                // Never drop a superseded ring here: FSR may still be
+                // interpolating from it. `retire()` clears this list after its
+                // present wait; size changes are rare, so keeping them is fine.
+                lock(&FG_RETIRED_RINGS).push(old);
             }
             let pair = || Some((clone_fg_input_texture(device, depth_src)?, clone_fg_input_texture(device, motion_src)?));
             let (Some(s0), Some(s1), Some(s2)) = (pair(), pair(), pair()) else {
@@ -2448,5 +2454,17 @@ mod tests {
     fn hudless_slots_cycle_three_distinct_copies() {
         let slot = |id: u64| (id % 3) as usize;
         assert_eq!((0..6).map(slot).collect::<Vec<_>>(), vec![0, 1, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn input_ring_is_rebuilt_for_another_device_or_description() {
+        let depth = (1920, 1080, 40);
+        let motion = (1920, 1080, 2);
+        let key = Some((1, depth, motion));
+        assert!(!fg_ring_stale(key, 1, depth, motion));
+        assert!(fg_ring_stale(None, 1, depth, motion));
+        assert!(fg_ring_stale(key, 2, depth, motion));
+        assert!(fg_ring_stale(key, 1, (1280, 720, 40), motion));
+        assert!(fg_ring_stale(key, 1, depth, (1920, 1080, 10)));
     }
 }
