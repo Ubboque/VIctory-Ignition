@@ -3040,6 +3040,23 @@ fn trim_backing_copies() {
         crate::host::retire(shadow);
     }
 }
+/// Visits at most a slice of the window table during one submission sweep.
+/// A removed cursor key still denotes the same exclusive lower bound.
+fn scan_window_slice<T>(
+    windows: &BTreeMap<(u64, u64), T>,
+    cursor: Option<(u64, u64)>,
+    limit: usize,
+    mut visit: impl FnMut((u64, u64), &T),
+) -> Option<(u64, u64)> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let mut entries = windows.range((cursor.map_or(Unbounded, Excluded), Unbounded));
+    let mut last = None;
+    for (&key, shadow) in entries.by_ref().take(limit) {
+        visit(key, shadow);
+        last = Some(key);
+    }
+    entries.next().and(last)
+}
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3059,23 +3076,22 @@ pub(crate) fn let_go_idle() {
         trim_backing_copies();
     }
     const IDLE_FRAMES: u64 = 4;
+    static CURSOR: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let limit = if crate::residency::pressured() { 1024 } else { 512 };
     let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
+        let mut cursor = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep the eligibility check and removal under the same lock as lookup.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let mut idle = Vec::new();
+        *cursor = scan_window_slice(&map, *cursor, limit, |key, shadow| {
+            if Arc::strong_count(shadow) == 1
+                && crate::host::long_ago(shadow.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::references(&shadow.buffer) == 1
+            {
+                idle.push(key);
+            }
+        });
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
@@ -5945,6 +5961,19 @@ mod window_tests {
         assert!(backing_is_discardable(&shadow));
         shadow.written.store(true, Ordering::Relaxed);
         assert!(!backing_is_discardable(&shadow));
+    }
+    #[test]
+    fn window_sweep_resumes_after_a_removed_key_and_wraps() {
+        let mut windows: std::collections::BTreeMap<_, _> = (1..=4).map(|n| ((n, 1), ())).collect();
+        let mut visited = Vec::new();
+        let cursor = super::scan_window_slice(&windows, None, 2, |k, _| visited.push(k.0));
+        assert_eq!(cursor, Some((2, 1)));
+        windows.remove(&(2, 1));
+        windows.insert((0, 1), ());
+        let cursor = super::scan_window_slice(&windows, cursor, 2, |k, _| visited.push(k.0));
+        assert_eq!(cursor, None);
+        super::scan_window_slice(&windows, cursor, 2, |k, _| visited.push(k.0));
+        assert_eq!(visited, [1, 2, 3, 4, 0, 1]);
     }
     /// What windows lie over counts each byte once.
     #[test]
