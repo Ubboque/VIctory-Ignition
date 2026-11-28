@@ -2299,7 +2299,9 @@ pub(crate) fn let_go_idle() {
     let scan_part = if whole { usize::MAX } else { PART };
     // With a limit, the longest idle first within this slice.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
+    let began = std::time::Instant::now();
     let mut slice_looked = 0;
+    let mut next = 0;
     if most != u64::MAX {
         for &at in all.range(from..).take(scan_part) {
             slice_looked += 1;
@@ -2309,28 +2311,25 @@ pub(crate) fn let_go_idle() {
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
             }
-            if !whole {
-                FROM.store(if slice_looked == PART { at + 1 } else { 0 }, Relaxed);
+            if slice_looked == PART {
+                next = at.saturating_add(1);
             }
         }
         by_age.sort_unstable();
     }
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
-        usize::MAX
     } else {
-        PART
+        scan_part
     };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
         looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if part == PART && looked == PART {
+            next = at.saturating_add(1);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -2369,6 +2368,7 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    FROM.store(next, Relaxed);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
