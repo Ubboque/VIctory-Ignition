@@ -76,9 +76,36 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
-/// Submissions started and finished (waited for).
+/// Submissions started and finished (waited for), plus submissions currently
+/// preparing before `STARTED` increments.
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREPARING_SUBMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn retire_target(started: u64, queued: u64, preparing: u64) -> u64 {
+    started + queued + preparing
+}
+
+struct PreparingSubmissionGuard(bool);
+
+impl PreparingSubmissionGuard {
+    fn begin() -> Self {
+        PREPARING_SUBMISSIONS.fetch_add(1, Ordering::AcqRel);
+        Self(true)
+    }
+
+    fn finish_preparing(&mut self) {
+        if std::mem::replace(&mut self.0, false) {
+            PREPARING_SUBMISSIONS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for PreparingSubmissionGuard {
+    fn drop(&mut self) {
+        self.finish_preparing();
+    }
+}
 
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
@@ -665,9 +692,13 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    // (Those the title made and the host has not begun get the next numbers,
+    // including any submission currently preparing before `STARTED` advances.)
+    let started = retire_target(
+        STARTED.load(Ordering::Acquire),
+        crate::queue::queued(),
+        PREPARING_SUBMISSIONS.load(Ordering::Acquire),
+    );
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -682,8 +713,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = retire_target(
+        STARTED.load(Ordering::Acquire),
+        crate::queue::queued(),
+        PREPARING_SUBMISSIONS.load(Ordering::Acquire),
+    );
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -6144,6 +6178,7 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let mut preparing_submission = PreparingSubmissionGuard::begin();
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -6262,6 +6297,7 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        preparing_submission.finish_preparing();
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -9182,36 +9218,30 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
+        // Strip clean ranges upfront before kernel GetWriteWatch (`ask_ahead_ranges`)
+        // and worker fan-out (`wide_each`): 88% of world spans copy nothing.
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
-        let ahead = spans.len() > 1;
-        if ahead {
-            crate::watch::ask_ahead_ranges(spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)));
-        }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+        let all = spans.len();
+        spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        if !spans.is_empty() || !due.is_empty() {
+            let ahead = spans.len() > 1;
+            if ahead {
+                crate::watch::ask_ahead_ranges(spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)));
             }
-            Self::update(shadow, *from, *to);
-        });
-        if ahead {
-            crate::watch::ask_ahead_done();
+            FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                Self::update(shadow, *from, *to);
+            });
+            if ahead {
+                crate::watch::ask_ahead_done();
+            }
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
@@ -9322,18 +9352,18 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 256;
+        // Most of a flush's copies are as they were: strip clean ranges before
+        // kernel `ask_ahead_ranges` and before waking worker threads.
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        if light {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            if self.refreshes.is_empty() {
+                return;
+            }
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -9355,10 +9385,6 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
                     Self::update(shadow, *from, *to);
                 });
             } else {
@@ -9942,6 +9968,7 @@ fn frame_time_stats(a: &[f64], b: &[f64]) -> FrameTimeStats {
     }
 }
 
+#[cfg(test)]
 fn percentile_stats(a: &[f64], b: &[f64]) -> (f64, f64) {
     let s = frame_time_stats(a, b);
     (s.low_1pct_fps, s.p99_ms)
@@ -12319,6 +12346,14 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(!super::take_reclaim_slot(&pending), "a burst is deferred");
         pending.store(false, Ordering::Release);
         assert!(super::take_reclaim_slot(&pending), "the slot opens after the work");
+    }
+
+    #[test]
+    fn retire_target_accounts_for_preparing_submissions() {
+        let finished = 42;
+        assert!(super::retire_target(42, 0, 1) > finished, "preparing submission blocks immediate drop");
+        assert!(super::retire_target(42, 1, 0) > finished, "queued submission blocks immediate drop");
+        assert_eq!(super::retire_target(42, 0, 0), finished);
     }
 }
 

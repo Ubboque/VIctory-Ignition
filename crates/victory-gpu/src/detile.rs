@@ -573,7 +573,12 @@ fn fit(state: &mut State, completed: u64) {
     };
     let now = crate::host::now_ms();
     let small = (small.min(state.full.0), small.min(state.full.1));
-    let want = if now.saturating_sub(state.busy_ms) < secs * 1000 { state.full } else { small };
+    // Shrunk only while the PC is short of memory: trimmed on idle alone, the rings shrank
+    // and grew back every 10 to 40 s of play and at every pause menu or map (run 6728: 60
+    // resizes in 30 minutes), each regrowth a new 256 + 256 MB pair made on the submitting
+    // thread just as the world came back with ~200 MB of textures (the 816 ms frame).
+    let idle = now.saturating_sub(state.busy_ms) >= secs * 1000;
+    let want = if idle && crate::residency::pressured() { small } else { state.full };
     let have = (state.raw_arena.size(), state.out_arena.size());
     if (have.0 == want.0 / GRAIN * GRAIN && have.1 == want.1 / GRAIN * GRAIN) || now.saturating_sub(state.tried_ms) < 1000 {
         return;

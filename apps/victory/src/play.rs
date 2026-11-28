@@ -62,6 +62,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_CARD_REHASH_RUNS", "1"),
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
+    ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_CARD_AWAKE", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
@@ -106,7 +107,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_GPU_DETILE_OUT_MB", "256"),
     ("VICTORY_GPU_DETILE_TRIM", "1"),
     ("VICTORY_GPU_DETILE_SMALL_MB", "64"),
-    ("VICTORY_GPU_DETILE_TRIM_S", "10"),
+    ("VICTORY_GPU_DETILE_TRIM_S", "60"),
     // Skip synchronous MakeResident / map-fence waits on new allocations
     ("VICTORY_WAIT_RESIDENT", "0"),
     // Pipeline compilation, Stage 3 loading readiness & predictive open-world zones
@@ -1088,7 +1089,7 @@ mod tests {
         assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
         assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("0"));
-        assert_eq!(get("VICTORY_PLACED_ORDER"), None);
+        assert_eq!(get("VICTORY_PLACED_ORDER"), Some("1"));
         assert_eq!(get("VICTORY_WINDOW_KB"), Some("1024"));
         assert_eq!(get("VICTORY_WINDOW_TAILS"), Some("1"));
         assert_eq!(get("VICTORY_ALLOCATOR_TRIM"), Some("1"));

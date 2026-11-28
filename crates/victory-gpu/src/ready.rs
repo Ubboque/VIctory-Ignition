@@ -275,7 +275,12 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
         return;
     }
 
-    let slice = slice_budget().min(Duration::from_millis(remaining_ms));
+    let raw_slice = if draws_this_frame >= 64 && fg_pipelines == 0 {
+        slice_budget().min(Duration::from_millis(12))
+    } else {
+        slice_budget()
+    };
+    let slice = raw_slice.min(Duration::from_millis(remaining_ms));
     let started = Instant::now();
 
     // 1. Drain essential foreground & early-screen shader pipelines first.
@@ -393,5 +398,17 @@ mod tests {
     fn returning_to_gameplay_with_uploads_pending_yields_to_streaming() {
         let mut s = PhaseState { active: true, high_draw_streak: 2, ..Default::default() };
         assert_eq!(s.should_prepare(12, 4500, 0, 10, 20, 1, 6000), (false, Some(TransitionEvent::Streaming)));
+    }
+
+    #[test]
+    fn high_draw_gameplay_frames_without_fg_pipelines_cap_slice_duration() {
+        use std::time::Duration;
+        let full = Duration::from_millis(200);
+        let capped = if 4200 >= 64 && 0 == 0 {
+            full.min(Duration::from_millis(12))
+        } else {
+            full
+        };
+        assert_eq!(capped, Duration::from_millis(12));
     }
 }

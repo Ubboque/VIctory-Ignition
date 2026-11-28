@@ -388,14 +388,17 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     if (alpha_surface) {
-        // Transparent surfaces (indoor windows vs outdoor water wakes):
-        // depth is the opaque surface behind them, so leave outdoor wakes untouched
-        // while capping sky cubemap reflections that exceed indoor room radiance.
-        float room_luma = max(dot(found, LUMA), dot(cells[CELLS].rgb, LUMA) * 1.5);
-        if (has > room_luma * 1.25) {
-            float excess = saturate(1.0 - room_luma / max(has, 1e-6));
-            float3 capped = was * (room_luma / max(has, 1e-6));
-            reflected[at.xy] = lerp(capped, found, excess * 0.85);
+        // Transparent surfaces (indoor windows vs outdoor water/shoreline wakes):
+        // only cap sky cubemap reflections inside dim indoor rooms (`mean_luma < 0.22`
+        // and nearby geometry `c.z < 30 m`) so outdoor water and wakes keep full blue sky.
+        float mean_luma = dot(cells[CELLS].rgb, LUMA);
+        if (mean_luma < 0.22 && c.z < 30.0) {
+            float room_luma = max(dot(found, LUMA), mean_luma * 1.5);
+            if (has > room_luma * 1.25) {
+                float excess = saturate(1.0 - room_luma / max(has, 1e-6));
+                float3 capped = was * (room_luma / max(has, 1e-6));
+                reflected[at.xy] = lerp(capped, found, excess * 0.85);
+            }
         }
         return;
     }
@@ -929,6 +932,9 @@ mod tests {
             f32::from_bits(constants(Role::Air, &views(false, true), 0.8, 0.0)[0]),
             0.8
         );
+        // Outdoor transparent water/wakes (`mean_luma >= 0.22` or `c.z >= 30.0`) must keep
+        // sky cubemap reflections uncrushed while dim indoor rooms stay clamped.
+        assert!(SOURCE.contains("mean_luma < 0.22 && c.z < 30.0"));
     }
 
     /// The passes compile with the system's compiler and the host takes them.
