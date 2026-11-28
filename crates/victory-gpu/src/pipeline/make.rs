@@ -76,20 +76,19 @@ fn leave_out() -> &'static [String] {
 }
 
 /// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
-/// host of 32-lane waves gets in the wave-wide form only (`victory_shader::emit`, 4 and 7
-/// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
-/// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,
-/// runs r_water1 and r_water3 of 2026-11-26: 25 fps with them, 30 without, the blocks gone;
-/// fxceless/victory-fork's README of 2026-11-27 names the same two programs and form). Left
-/// out there, the water has no light of its own depth (darker, bluer) and no blocks;
-/// `VICTORY_WATER_LIGHT=1` runs them as before.
+/// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which
+/// a host of 32-lane waves gets in the wave-wide form (`victory_shader::emit`, 4 and 7
+/// branches taken wave-wide). That form is slower and can leave dark tiles, which is why
+/// they were omitted. The omission also leaves their transmission UAV unwritten: with no
+/// light of its own depth, steep-angle water goes black when the sky's Fresnel reflection
+/// fades. Correctness wins by default; `VICTORY_WATER_LIGHT=0` keeps the old omission as
+/// an explicit performance experiment and must not be used to judge water visually.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
+    static LEFT_OUT: OnceLock<bool> = OnceLock::new();
     water_light_left_out_with(
-        *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1")),
+        *LEFT_OUT.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0")),
         victory_shader::emit::host_settings()[0],
         shaders,
     )
@@ -98,9 +97,9 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
 /// The omission as a function of the two things that decide it, so a test can
 /// check its scope without changing a process-wide switch or the host's wave
 /// width. Only the two named programs, only on a host of 32-lane waves, and
-/// only until `VICTORY_WATER_LIGHT=1` asks for them.
-fn water_light_left_out_with(asked: bool, lanes: u32, shaders: &[Arc<Shader>]) -> bool {
-    !asked
+/// only when `VICTORY_WATER_LIGHT=0` asks for the old behaviour.
+fn water_light_left_out_with(left_out: bool, lanes: u32, shaders: &[Arc<Shader>]) -> bool {
+    left_out
         && lanes == 32
         && shaders
             .iter()
@@ -115,7 +114,7 @@ impl Omitted {
     fn reason(self) -> &'static str {
         match self {
             Self::Configured => "named in VICTORY_LEAVE_OUT, left out",
-            Self::WaterLight => "the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out",
+            Self::WaterLight => "the water's tiled light, left out by VICTORY_WATER_LIGHT=0 (zero transmission)",
             Self::RayResolve => "shades ray-tracing hits without BVH, left out",
             Self::RayActivation => "ray activation shader without BVH, left out",
         }
@@ -999,28 +998,50 @@ mod tests {
         })
     }
 
-    /// The water's tiled light is left out only on a host of 32-lane waves,
-    /// only for its two programs, and only until asked for. A different
-    /// program in the same listing must not be mistaken for it.
+    /// The water's tiled light runs by default. The old omission needs an
+    /// explicit opt-out, a host of 32-lane waves and one of the two named
+    /// programs.
     #[cfg(windows)]
     #[test]
-    fn water_light_omission_is_narrow() {
+    fn water_light_omission_is_narrow_and_opt_in() {
         let water = WATER_LIGHT.iter().map(|h| hashed(h)).collect::<Vec<_>>();
         let other = hashed("0123456789abcdef");
-        assert!(water_light_left_out_with(false, 32, &water[..1]));
-        assert!(water_light_left_out_with(false, 32, &water[1..]));
+        assert!(!water_light_left_out_with(false, 32, &water));
+        assert!(water_light_left_out_with(true, 32, &water[..1]));
+        assert!(water_light_left_out_with(true, 32, &water[1..]));
         assert!(water_light_left_out_with(
-            false,
+            true,
             32,
             &[other.clone(), water[0].clone()]
         ));
         assert!(!water_light_left_out_with(
-            false,
+            true,
             32,
             std::slice::from_ref(&other)
         ));
-        assert!(!water_light_left_out_with(false, 64, &water));
-        assert!(!water_light_left_out_with(false, 0, &water));
-        assert!(!water_light_left_out_with(true, 32, &water));
+        assert!(!water_light_left_out_with(true, 64, &water));
+        assert!(!water_light_left_out_with(true, 0, &water));
+    }
+
+    /// Synthetic UAV fixture: a tiled transmission kernel accumulates light
+    /// into its UAV. When its pipeline is omitted nothing writes it, so the
+    /// fixture stays zero and a steep view has only the fading sky reflection.
+    #[cfg(windows)]
+    #[test]
+    fn water_transmission_uav_is_written_when_the_kernels_run() {
+        let water = WATER_LIGHT.iter().map(|h| hashed(h)).collect::<Vec<_>>();
+        let transmission = |omitted: bool| {
+            let mut uav = [0.0f32; 4];
+            if !omitted {
+                for (tile, value) in [0.07, 0.12, 0.21, 0.08].into_iter().enumerate() {
+                    uav[tile] += value;
+                }
+            }
+            uav
+        };
+        let omitted = water_light_left_out_with(true, 32, &water);
+        let default = water_light_left_out_with(false, 32, &water);
+        assert!(transmission(omitted).iter().all(|v| *v == 0.0));
+        assert!(transmission(default).iter().all(|v| *v > 0.0));
     }
 }

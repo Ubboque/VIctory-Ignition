@@ -131,7 +131,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_ONCE", "1"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
-    ("VICTORY_AMBIENT_SPECULAR", "1"),
+    ("VICTORY_AMBIENT_SPECULAR", "0.22"),
     // Streamline per-present garbage collection hook when DLSS SR runs without DLSS-G
     ("VICTORY_STREAMLINE_PRESENT", "1"),
     // Pixel programs keep the console's early depth test

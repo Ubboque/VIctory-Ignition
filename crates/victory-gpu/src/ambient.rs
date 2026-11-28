@@ -250,8 +250,9 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
+        // Soft-compress direct sunlight / window glare at 1.0 (was hard cap 20.0)
+        // so looking up at sunlit windows never spikes room probe luminance 20x.
+        c /= 1.0 + dot(c, LUMA);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -386,23 +387,23 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 1.5 * all);
+    found = clamp(found, 0.1 * all, 1.35 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * share_level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    // Soft-shoulder fallback specular radiance so sunlit windows entering the
+    // view never blow out rough indoor wood floors with white glare.
+    found /= 1.0 + dot(found, LUMA) / 0.16;
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     if (alpha_surface) {
-        // Transparent surfaces (`MISS_ALPHA`, layer 1: indoor glass, floor decals,
-        // dust/wetness overlays; note open water is layer 2 `MissNote::Water` and is
-        // already left untouched by `draw.rs`): always cap bright sky cubemap
-        // reflections to local bounce luminance `found` so indoor rooms with bright
-        // sunlit windows never reflect cyan sky on floors or glass.
-        float room_luma = max(dot(found, LUMA), 1e-4);
-        if (has > room_luma * 1.15) {
-            float excess = saturate(1.0 - room_luma / max(has, 1e-6));
-            float3 capped = was * (room_luma / max(has, 1e-6));
-            reflected[at.xy] = lerp(capped, found, excess * 0.9);
+        // Transparent surfaces (`MISS_ALPHA`, layer 1: indoor glass, terrariums,
+        // floor decals; open water is layer 2 `MissNote::Water` and is left untouched
+        // by `draw.rs`): strictly attenuate excess sky cubemap luminance without
+        // adding opaque `found` glow onto clear glass.
+        float room_luma = clamp(dot(found, LUMA), 1e-4, 0.08);
+        if (has > room_luma) {
+            reflected[at.xy] = was * (room_luma / max(has, 1e-6));
         }
         return;
     }
@@ -939,7 +940,33 @@ mod tests {
         // Outdoor transparent water/wakes (`mean_luma >= 0.22` or `c.z >= 30.0`) must keep
         // sky cubemap reflections uncrushed while dim indoor rooms stay clamped.
         assert!(SOURCE.contains("p.z >= 999.0 ? 0.0 : z_area * z_area"));
-        assert!(SOURCE.contains("float room_luma = max(dot(found, LUMA), 1e-4);"));
+        assert!(SOURCE.contains("c /= 1.0 + dot(c, LUMA);"));
+        assert!(SOURCE.contains("float room_luma = clamp(dot(found, LUMA), 1e-4, 0.08);"));
+    }
+
+    /// CPU form of the two soft shoulders in `SOURCE`. The fixture uses a
+    /// sunlit window's radiance and a bright sky cubemap sample: neither may
+    /// stay a white patch or a cyan glare after the stand-in handles it.
+    #[test]
+    fn reflection_soft_shoulders_are_bounded() {
+        let luma = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+        let soft = |c: [f32; 3], knee: f32| {
+            let scale = 1.0 / (1.0 + luma(c) / knee);
+            [c[0] * scale, c[1] * scale, c[2] * scale]
+        };
+        let window = soft([80.0, 120.0, 90.0], 1.0);
+        assert!(luma(window) > 0.0 && luma(window) < 1.0);
+        let found = soft([80.0, 120.0, 90.0], 0.16);
+        assert!(luma(found) > 0.0 && luma(found) < 0.16);
+        let room = luma(found).clamp(1e-4, 0.08);
+        let was = [3.0, 12.0, 20.0];
+        let scale = room / luma(was);
+        let capped = [was[0] * scale, was[1] * scale, was[2] * scale];
+        assert!(luma(capped) <= room + 1e-6);
+        // A strict attenuation keeps the sky's colour instead of adding the
+        // local estimate to it, so clear glass cannot turn cyan or white.
+        assert!(capped.iter().all(|v| *v >= 0.0));
+        assert!((capped[0] / capped[2] - was[0] / was[2]).abs() < 1e-6);
     }
 
     /// The passes compile with the system's compiler and the host takes them.

@@ -201,12 +201,12 @@ speed, in the picture and in simply being able to play it:
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
   shown with frame generation, draws, how busy the GPU and the submitting
   thread are, copies, RAM and VRAM. The menu switches it too.
-- **Open water without dark blocks.** Two of the title's water light programs
-  run on 32-lane cards only in a form that left whole tiles of the sea dark
-  (around boats, along shores, under bridges) and cost about 15 ms of the
-  card a frame. They are left out there: no blocks and 30 fps instead of 25
-  on the first boat ride (RTX 5070), with water that is darker and bluer.
-  WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
+- **Open water with its own light.** The two tiled water transmission programs
+  run by default again. Leaving them out left their transmission UAV at zero,
+  so steep-angle water went black when the sky's Fresnel reflection faded.
+  That wave-wide form is slower and can leave dark tiles; this is a correctness
+  trade-off, not a performance claim. `VICTORY_WATER_LIGHT=0` restores the old
+  omission for a performance experiment only.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
