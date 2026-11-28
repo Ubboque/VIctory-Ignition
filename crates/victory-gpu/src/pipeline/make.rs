@@ -47,7 +47,7 @@ pub(crate) struct Pending {
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
-    left_out: Option<&'static str>,
+    left_out: Option<Omitted>,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -92,12 +92,27 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+#[derive(Clone, Copy)]
+enum Omitted { Configured, WaterLight, RayResolve, RayActivation }
+
+#[cfg(feature = "diagnostics")]
+impl Omitted {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Configured => "named in VICTORY_LEAVE_OUT, left out",
+            Self::WaterLight => "the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out",
+            Self::RayResolve => "shades ray-tracing hits without BVH, left out",
+            Self::RayActivation => "ray activation shader without BVH, left out",
+        }
+    }
+}
+
+fn left_out(shaders: &[Arc<Shader>]) -> Option<Omitted> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in VICTORY_LEAVE_OUT, left out");
+        return Some(Omitted::Configured);
     }
     if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
+        return Some(Omitted::WaterLight);
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -110,7 +125,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
     });
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
-        return Some("shades ray-tracing hits without BVH, left out");
+        return Some(Omitted::RayResolve);
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
@@ -121,7 +136,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
     });
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
-        return Some("ray activation shader without BVH, left out");
+        return Some(Omitted::RayActivation);
     }
     None
 }
@@ -200,7 +215,7 @@ impl Pending {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
-        return Some(format!("left out on purpose: {why}"));
+        return Some(format!("left out on purpose: {}", why.reason()));
     }
     match p.made.get() {
         Some(Some(_)) => None,
@@ -275,11 +290,11 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
 /// purpose ([`left_out`]), since the last [`take_left_out`].
-static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// See [`LEFT_OUT`] (for the frame line).
-pub(crate) fn take_left_out() -> u64 {
-    LEFT_OUT.swap(0, Ordering::Relaxed)
+pub(crate) fn take_left_out() -> [u64; 4] {
+    std::array::from_fn(|i| LEFT_OUT[i].swap(0, Ordering::Relaxed))
 }
 
 /// Pipelines queued and not made yet (for the frame line).
@@ -290,8 +305,8 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.left_out.is_some() {
-        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+    if let Some(reason) = p.left_out {
+        LEFT_OUT[reason as usize].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -708,15 +723,15 @@ mod tests {
     #[test]
     fn pipelines_left_out_are_counted_and_never_queued() {
         let mut p = Pending::new(Vec::new(), None);
-        p.left_out = Some("shades ray-tracing hits without BVH, left out");
+        p.left_out = Some(Omitted::RayResolve);
         let p = Arc::new(p);
-        let before = LEFT_OUT.load(Ordering::Relaxed);
+        let before = LEFT_OUT[Omitted::RayResolve as usize].load(Ordering::Relaxed);
         assert!(ready(&p).is_none());
         assert!(ready(&p).is_none());
         assert!(!now(&p));
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         assert!(p.made.get().is_none());
-        assert!(LEFT_OUT.load(Ordering::Relaxed) >= before + 2);
+        assert!(LEFT_OUT[Omitted::RayResolve as usize].load(Ordering::Relaxed) >= before + 2);
         #[cfg(feature = "diagnostics")]
         assert_eq!(
             missing(&p).as_deref(),

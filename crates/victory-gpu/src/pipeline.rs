@@ -466,9 +466,9 @@ pub(crate) fn making() -> u64 {
 }
 
 /// Draws and dispatches asked of pipelines left out on purpose since the last
-/// call (ray-tracing passes without the structure builder).
+/// call, by configured hash, water lighting, ray resolve and ray activation.
 #[cfg(windows)]
-pub(crate) fn take_left_out() -> u64 {
+pub(crate) fn take_left_out() -> [u64; 4] {
     make::take_left_out()
 }
 
