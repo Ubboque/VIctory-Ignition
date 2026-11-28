@@ -5884,28 +5884,38 @@ mod window_tests {
         assert_eq!(super::draw_window(&windows, WINDOW, WINDOW, WINDOW + 256), Some(local));
         assert_eq!(super::draw_window(&windows, 0, 0, 256), None);
     }
+    fn crossing_windows<T>(groups: u64, cross_cell: bool, mut allocate: impl FnMut(u64) -> T) -> (usize, u64) {
+        let mut map = std::collections::BTreeMap::new();
+        for group in 0..groups {
+            let base = group * 2 * WINDOW;
+            for (at, len) in [(base + WINDOW - 256, 512), (base + WINDOW, 256)] {
+                let cell = at & !(WINDOW - 1);
+                let end = at + len;
+                let covering = if cross_cell {
+                    super::draw_window(&map, cell, at, end)
+                } else {
+                    holder(map.range((cell, 0)..=(at, u64::MAX)).map(|(k, _)| *k), at, end)
+                };
+                let key = covering.unwrap_or_else(|| window_of(at, end, 1 << 20));
+                map.entry(key).or_insert_with(|| allocate(key.1));
+            }
+        }
+        (map.len(), map.keys().map(|&(_, bytes)| bytes).sum())
+    }
+
     #[test]
     fn crossing_cell_draw_workload_has_no_duplicate_window_allocations() {
-        let mib = 1 << 20;
-        let run = |cross_cell| {
-            let mut map = std::collections::BTreeMap::new();
-            for group in 0..256 {
-                let base = group * 2 * WINDOW;
-                for (at, len) in [(base + WINDOW - 256, 512), (base + WINDOW, 256)] {
-                    let cell = at & !(WINDOW - 1);
-                    let end = at + len;
-                    let covering = if cross_cell {
-                        super::draw_window(&map, cell, at, end)
-                    } else {
-                        holder(map.range((cell, 0)..=(at, u64::MAX)).map(|(k, _)| *k), at, end)
-                    };
-                    map.insert(covering.unwrap_or_else(|| window_of(at, end, mib)), ());
-                }
-            }
-            (map.len(), map.keys().map(|&(_, bytes)| bytes).sum::<u64>())
-        };
-        assert_eq!(run(false), (512, 768 * mib));
-        assert_eq!(run(true), (256, 512 * mib));
+        assert_eq!(crossing_windows(256, false, |_| ()), (512, 768 << 20));
+        assert_eq!(crossing_windows(256, true, |_| ()), (256, 512 << 20));
+    }
+
+    #[test]
+    #[ignore = "allocates real D3D12 shared buffers and requires a host device"]
+    fn crossing_cell_d3d12_allocation_benchmark() {
+        let host = crate::host::host().expect("benchmark requires D3D12");
+        let allocate = |bytes| host.shared_buffer(bytes).expect("mapped shared buffer").0;
+        assert_eq!(crossing_windows(16, false, allocate), (32, 48 << 20));
+        assert_eq!(crossing_windows(16, true, allocate), (16, 32 << 20));
     }
     /// What windows lie over counts each byte once.
     #[test]
