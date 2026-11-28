@@ -169,8 +169,8 @@ fn record_gone(gone: [u64; 4], warmed: usize) {
 /// because `build.rs` fingerprints that file into the cache key: adding a
 /// read-only helper there would invalidate every cached translation.
 #[cfg(windows)]
-fn warm(fingerprint: &[u8; 32], container: &[u8]) -> bool {
-    use victory_pipeline::{Cache, CacheKey, Converter};
+fn warm(cache: &victory_pipeline::Cache, fingerprint: &[u8; 32], container: &[u8]) -> bool {
+    use victory_pipeline::{CacheKey, Converter};
 
     struct Probe;
     impl Converter for Probe {
@@ -185,12 +185,6 @@ fn warm(fingerprint: &[u8; 32], container: &[u8]) -> bool {
             Ok(Vec::new())
         }
     }
-    let Some(pipelines) = library::folder() else {
-        return false;
-    };
-    let Ok(cache) = Cache::open(pipelines.with_file_name("shaders")) else {
-        return false;
-    };
     let input = [fingerprint.as_slice(), container].concat();
     let Ok(bytes) = std::fs::read(cache.path_for(&CacheKey::new(&Probe, &input))) else {
         return false;
@@ -217,6 +211,12 @@ fn sweep_cold_shaders() {
         return;
     }
     const PER_SWEEP: usize = 128;
+    let Some(pipelines) = library::folder() else {
+        return;
+    };
+    let Ok(cache) = victory_pipeline::Cache::open(pipelines.with_file_name("shaders")) else {
+        return;
+    };
     let fingerprint = crate::shader_cache::translation();
     let candidates: Vec<([u8; 32], Arc<Shader>)> = {
         let lock = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,9 +230,13 @@ fn sweep_cold_shaders() {
     };
     let warmed: Vec<[u8; 32]> = candidates
         .iter()
-        .filter(|(_, shader)| warm(&fingerprint, &shader.container))
+        .filter(|(_, shader)| warm(&cache, &fingerprint, &shader.container))
         .map(|(key, _)| *key)
         .collect();
+    // Each probe clone holds its shader alive. Let them go before the
+    // strong-count check, or every entry looks concurrently used and is
+    // put straight back: the sweep would reclaim nothing at all.
+    drop(candidates);
     if warmed.is_empty() {
         return;
     }
@@ -1095,20 +1099,16 @@ mod tests {
         assert_eq!(drop_cold_shaders(&mut map, &cold_keys), [0; 4]);
     }
 
-    /// The warm check must name exactly the entry [`super::host_shader`]
-    /// reads, without translating, and must refuse a missing or truncated
-    /// entry. It must not change the fingerprinted `shader_cache.rs` to do it.
+    /// Writes the exact entry the warm probe looks for, with no translator
+    /// involved. Only synthetic bytes are used: no title assets or dumps.
     #[cfg(windows)]
-    #[test]
-    fn a_warm_check_finds_only_a_complete_disk_entry() {
-        use victory_pipeline::{Cache, CacheKey, Converter};
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::open(dir.path().join("shaders")).unwrap();
-        super::library::use_pipeline_cache(dir.path().join("pipelines"));
-        let fingerprint = [7u8; 32];
-        let container = b"a console container".as_slice();
-        assert!(!warm(&fingerprint, container), "nothing cached yet");
-
+    fn cache_entry(
+        cache: &victory_pipeline::Cache,
+        fingerprint: &[u8; 32],
+        container: &[u8],
+        body: &[u8],
+    ) -> std::path::PathBuf {
+        use victory_pipeline::{CacheKey, Converter};
         struct Probe;
         impl Converter for Probe {
             fn id(&self) -> &'static str {
@@ -1124,11 +1124,71 @@ mod tests {
         let input = [fingerprint.as_slice(), container].concat();
         let path = cache.path_for(&CacheKey::new(&Probe, &input));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"VSH1\x00\x00\x00\x00\x04\x00\x00\x00dxil").unwrap();
-        assert!(warm(&fingerprint, container));
-        assert!(!warm(&fingerprint, b"another container"));
+        let mut bytes = b"VSH1\x00\x00\x00\x00".to_vec();
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(body);
+        std::fs::write(&path, &bytes).unwrap();
+        path
+    }
+
+    /// The warm check must name exactly the entry [`super::host_shader`]
+    /// reads, without translating, and must refuse a missing or truncated
+    /// entry. It must not change the fingerprinted `shader_cache.rs` to do it.
+    #[cfg(windows)]
+    #[test]
+    fn a_warm_check_finds_only_a_complete_disk_entry() {
+        use victory_pipeline::Cache;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("shaders")).unwrap();
+        let fingerprint = [7u8; 32];
+        let container = b"a console container".as_slice();
+        assert!(!warm(&cache, &fingerprint, container), "nothing cached yet");
+
+        let path = cache_entry(&cache, &fingerprint, container, b"dxil");
+        assert!(warm(&cache, &fingerprint, container));
+        assert!(!warm(&cache, &fingerprint, b"another container"));
         std::fs::write(&path, b"VSH1\x00\x00\x00\x00\xff\xff\xff\x7f").unwrap();
-        assert!(!warm(&fingerprint, container), "a truncated entry is refused");
+        assert!(
+            !warm(&cache, &fingerprint, container),
+            "a truncated entry is refused"
+        );
+    }
+
+    /// The sweep clones each candidate so it can probe the disk without the
+    /// map lock. Those probes must be gone before the strong-count check,
+    /// otherwise the sweep puts every entry straight back and reclaims zero.
+    #[cfg(windows)]
+    #[test]
+    fn warmed_candidates_are_reclaimed_after_the_probes_go() {
+        use victory_pipeline::Cache;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("shaders")).unwrap();
+        let fingerprint = [7u8; 32];
+        let container = b"a console container".to_vec();
+        cache_entry(&cache, &fingerprint, &container, b"dxil");
+
+        let mut map = HashMap::new();
+        map.insert([1u8; 32], test_shader(container.clone()));
+        map.insert([2u8; 32], test_shader(b"never cached".to_vec()));
+        let candidates: Vec<([u8; 32], Arc<Shader>)> = map
+            .iter()
+            .filter(|(_, shader)| Arc::strong_count(shader) == 1)
+            .take(128)
+            .map(|(&key, shader)| (key, shader.clone()))
+            .collect();
+        let warmed: Vec<[u8; 32]> = candidates
+            .iter()
+            .filter(|(_, shader)| warm(&cache, &fingerprint, &shader.container))
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(warmed, [[1u8; 32]]);
+        // While the probes live, the entry is correctly left alone.
+        assert_eq!(drop_cold_shaders(&mut map, &warmed), [0; 4]);
+        drop(candidates);
+        let gone = drop_cold_shaders(&mut map, &warmed);
+        assert_eq!(gone, [1, container.len() as u64, 0, 0]);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&[2u8; 32]));
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
