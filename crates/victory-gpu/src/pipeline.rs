@@ -472,6 +472,48 @@ pub(crate) fn take_left_out() -> [u64; 4] {
     make::take_left_out()
 }
 
+/// Release-build dropped-draw categories since the last [`take_drop_reasons`]:
+/// `[null_pso, compiling, translate_failed, host_refused, bind_or_geom, builder_off]`.
+#[cfg(windows)]
+static DROP_REASONS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(windows)]
+pub(crate) fn count_drop_pipeline(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        DROP_REASONS[0].fetch_add(1, Relaxed);
+        return;
+    }
+    match make::drop_category(&pipeline(this).host) {
+        Some(1) => {
+            DROP_REASONS[1].fetch_add(1, Relaxed);
+        }
+        Some(2) => {
+            DROP_REASONS[2].fetch_add(1, Relaxed);
+        }
+        Some(3) => {
+            DROP_REASONS[3].fetch_add(1, Relaxed);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn count_drop_bind() {
+    DROP_REASONS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+pub(crate) fn count_drop_builder() {
+    DROP_REASONS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+pub(crate) fn take_drop_reasons() -> [u64; 6] {
+    std::array::from_fn(|i| DROP_REASONS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

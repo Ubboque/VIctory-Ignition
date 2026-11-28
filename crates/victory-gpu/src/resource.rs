@@ -4758,6 +4758,83 @@ float4 lit() : SV_Target { return 1.0; }
             let drawn = matches!(class, 65 | 129);
             assert_eq!(covered, drawn, "texel {i}, class {class}");
         }
+
+        // Regression test: when compute writes the depth-plane UAV twin and
+        // material-class `DepthFunc = EQUAL` draws test it inside the SAME
+        // command list (without closing between them), `twin_use(depth, false, false)`
+        // runs `pass_plane` inline, flags `plane_dirtied`, and neither counts
+        // `used before the pass` (`PLANES[2]`) nor marks the read-only depth
+        // test as dirtying the twin (`PLANES[1]`).
+        let planes_not_given_before = PLANES[1].load(Relaxed);
+        let planes_late_before = PLANES[2].load(Relaxed);
+        let same = host.new_list().unwrap();
+        assert!(same.twin_use(depth, true, true));
+        // Overwrite class 65 -> 300 in texel 0 inside `same` while `plane` is in UAV state.
+        let mut updated_classes = CLASSES;
+        updated_classes[0] = 300;
+        let (upload2, mapped2) = host.upload_buffer(1024).unwrap();
+        unsafe {
+            for (r, row) in updated_classes.chunks(4).enumerate() {
+                let dst = mapped2.add(r * 256).cast::<u16>();
+                for (c, &v) in row.iter().enumerate() {
+                    dst.add(c).write(v);
+                }
+            }
+            let l = &same.list;
+            l.ResourceBarrier(&[moved(plane, written, dest)]);
+            l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload2, rows_of(53)), None);
+            l.ResourceBarrier(&[moved(plane, dest, written)]);
+        }
+        same.twins_written();
+        // Same-list read-only depth test (`write = false`): must run `pass_plane` inline!
+        assert!(same.twin_use(depth, false, false));
+        assert!(same.take_plane_dirtied(), "inline pass_plane must notify State::replay");
+        assert_eq!(PLANES[2].load(Relaxed), planes_late_before, "never used before pass_plane");
+        same.transition(depth, D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32);
+        let depth_ro = host.dsv(
+            host_depth,
+            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT(45),
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL,
+                ..Default::default()
+            }),
+        );
+        unsafe {
+            let l = &same.list;
+            l.ClearRenderTargetView(colour, &[0.0; 4], None);
+            l.SetGraphicsRootSignature(&signature);
+            l.SetPipelineState(&pipeline);
+            l.OMSetRenderTargets(1, Some(&colour), false, Some(&depth_ro));
+            l.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: 4.0,
+                Height: 4.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            l.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 4, bottom: 4 }]);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            for class in [300u32, 129] {
+                l.SetGraphicsRoot32BitConstant(0, class, 0);
+                l.DrawInstanced(3, 1, 0, 0);
+            }
+            l.ResourceBarrier(&[moved(&target, drawn, source)]);
+            let (to, from) = (rows(&readback, rows_of(61)), whole(&target));
+            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        // Subsequent UAV twin use sees `write = false` left the twin clean (`PLANES[1]` unchanged).
+        assert!(same.twin_use(depth, true, false));
+        assert_eq!(PLANES[1].load(Relaxed), planes_not_given_before, "read-only depth test does not dirty twin");
+        same.close();
+        host.execute(&[&same]);
+        let read2 = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), 1024) };
+        for (i, class) in updated_classes.into_iter().enumerate() {
+            let covered = read2[i / 4 * 256 + i % 4] != 0;
+            let drawn = matches!(class, 300 | 129);
+            assert_eq!(covered, drawn, "same-list texel {i}, class {class}");
+        }
     }
 
     #[test]

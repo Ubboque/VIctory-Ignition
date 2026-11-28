@@ -753,6 +753,13 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
+            Fields::Ds { data, gds: false, .. }
+                if !name.starts_with("ds_read")
+                    && !name.starts_with("ds_swizzle")
+                    && !name.contains("permute") =>
+            {
+                data.clone()
+            }
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
@@ -841,19 +848,19 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
             // the reservation: the first lane adds its wave's total to a shared counter
-            (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
-                let want = match op {
-                    Op::AddU => "buffer_atomic_add",
-                    Op::MinU => "buffer_atomic_umin",
-                    Op::MaxU => "buffer_atomic_umax",
-                    Op::MinI => "buffer_atomic_smin",
-                    Op::MaxI => "buffer_atomic_smax",
-                    Op::Or => "buffer_atomic_or",
-                    Op::And => "buffer_atomic_and",
-                    Op::Xor => "buffer_atomic_xor",
-                    _ => "",
+            (_, [Wave::Total(op)]) if name.contains("_atomic_") || name.starts_with("ds_") => {
+                let matches_op = match op {
+                    Op::AddU => matches!(name, "buffer_atomic_add" | "ds_add_u32" | "ds_add_rtn_u32"),
+                    Op::MinU => matches!(name, "buffer_atomic_umin" | "ds_min_u32" | "ds_min_rtn_u32"),
+                    Op::MaxU => matches!(name, "buffer_atomic_umax" | "ds_max_u32" | "ds_max_rtn_u32"),
+                    Op::MinI => matches!(name, "buffer_atomic_smin" | "ds_min_i32" | "ds_min_rtn_i32"),
+                    Op::MaxI => matches!(name, "buffer_atomic_smax" | "ds_max_i32" | "ds_max_rtn_i32"),
+                    Op::Or => matches!(name, "buffer_atomic_or" | "ds_or_b32" | "ds_or_rtn_b32"),
+                    Op::And => matches!(name, "buffer_atomic_and" | "ds_and_b32" | "ds_and_rtn_b32"),
+                    Op::Xor => matches!(name, "buffer_atomic_xor" | "ds_xor_b32" | "ds_xor_rtn_b32"),
+                    _ => false,
                 };
-                if name != want || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                if !matches_op || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err(TOTAL);
                 }
                 reserved = true;
@@ -1122,6 +1129,7 @@ fn lds_meetings(
     st: &Structured,
     all: &[bool],
     unordered: &HashSet<(usize, usize)>,
+    one_d_threads: bool,
 ) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -1148,6 +1156,78 @@ fn lds_meetings(
             }
         }
     }
+    // Entry `v0` values never written by any instruction or phi: in a 1D group (`[X, 1, 1]`),
+    // `v0` is `SV_GroupThreadID.x`, distinct across every thread in the group. A region entered
+    // only on `v0 == const/scalar` has at most one active thread in the entire group, so it
+    // cannot race with another host half inside the region.
+    let written: HashSet<Value> = if one_d_threads {
+        p.blocks
+            .iter()
+            .flat_map(|blk| {
+                blk.phis
+                    .iter()
+                    .map(|phi| phi.value)
+                    .chain(blk.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)))
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let single_thread_edge = |b: usize, t: usize| -> bool {
+        if !one_d_threads {
+            return false;
+        }
+        let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+            return false;
+        };
+        let Some(br_name) = p.blocks[b].insts.last().map(|i| i.name()) else {
+            return false;
+        };
+        // `s_cbranch_execz` / `s_cbranch_vccz` jumps to `taken` when no lane matched, so the
+        // matched lane enters `not_taken`; `execnz` / `vccnz` enters `taken`.
+        let eq_wanted = match br_name {
+            "s_cbranch_execz" | "s_cbranch_vccz" if t == not_taken && all.get(taken).copied().unwrap_or(false) => true,
+            "s_cbranch_execnz" | "s_cbranch_vccnz" if t == taken && all.get(not_taken).copied().unwrap_or(false) => true,
+            _ => return false,
+        };
+        p.blocks[b].insts.iter().rev().any(|inst| {
+            let name = inst.name();
+            if !(eq_wanted && matches!(name, "v_cmp_eq_u32" | "v_cmp_eq_i32")) {
+                return false;
+            }
+            let Fields::Valu(v) = &inst.fields else {
+                return false;
+            };
+            let [a, c] = v.src.as_slice() else {
+                return false;
+            };
+            let is_entry_tid = |op: &Operand| match *op {
+                Operand::Vector { reg: 0, dwords: 1 } => inst.read(Reg::V(0)).is_some_and(|val| !written.contains(&val)),
+                _ => false,
+            };
+            let is_uniform = |op: &Operand| match *op {
+                Operand::Const(_) | Operand::Literal(_) => true,
+                Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code)).is_none_or(|val| !is_mask(val)),
+                _ => false,
+            };
+            (is_entry_tid(a) && is_uniform(c)) || (is_entry_tid(c) && is_uniform(a))
+        })
+    };
+    let mut single_thread = vec![true; n];
+    let mut has_entry = vec![false; n];
+    for b in 0..n {
+        if !all[b] {
+            continue;
+        }
+        for t in succ(b) {
+            if !all[t] {
+                let r = find(&mut region, t);
+                has_entry[r] = true;
+                single_thread[r] &= single_thread_edge(b, t);
+            }
+        }
+    }
     // per region: LDS reads, LDS writes
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
@@ -1171,7 +1251,7 @@ fn lds_meetings(
             }
         }
     }
-    if (0..n).any(|r| reads[r] && writes[r]) {
+    if (0..n).any(|r| reads[r] && writes[r] && !(has_entry[r] && single_thread[r])) {
         return None;
     }
     let mut meet = vec![(false, false); n];
@@ -1679,8 +1759,13 @@ impl<'a> Lower<'a> {
         let mut pairs: Option<u32> = None;
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
-        let lds_order = if PAIR_MEETINGS.get() { lds_order(p, x.st) } else { LdsOrder::default() };
+        let lds_order = if PAIR_MEETINGS.get() || LOCAL_WAVES.get() {
+            lds_order(p, x.st)
+        } else {
+            LdsOrder::default()
+        };
         if let StageIo::Cs(cs) = x.native.io {
+            let one_d_threads = cs.threads[1] == 1 && cs.threads[2] == 1;
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             // Code reading other lanes needs the console's wave size and
@@ -1742,7 +1827,7 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, &lds_order.unordered) {
+                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all, &lds_order.unordered, one_d_threads) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
                         }
@@ -1763,8 +1848,11 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
+                                // (unused when each host wave runs on its own, `LOCAL_WAVES`)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                if !LOCAL_WAVES.get() {
+                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                }
                             }
                         }
                     }
@@ -1798,7 +1886,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all, &lds_order.unordered).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, &all, &lds_order.unordered, one_d_threads).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -1809,16 +1897,19 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                // console threads go to host waves in the order the waves take them (`wave_base`),
+                // when the host group still has a spare LDS dword below the 32 KiB D3D12 ceiling
+                if (!LOCAL_WAVES.get() || LOCAL_ANY.get()) && s.lds_dwords < HOST_LDS_DWORDS {
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
                 if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     pairs = Some(s.lds_dwords);
                     pair_waves = group / 64;
                     s.lds_dwords += 9 * pair_waves;
                 }
-            } else if console_lanes && group > wave && ticket_on() {
+            } else if console_lanes && group > wave && ticket_on() && s.lds_dwords < HOST_LDS_DWORDS {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -2484,7 +2575,11 @@ impl<'a> Lower<'a> {
             .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
         let mut r_lo = self.s.m.extract(c, split, 0);
         let mut r_hi = self.s.m.extract(c, split, 1);
-        if self.exchange.is_some() {
+        if self.local {
+            if !self.local_any {
+                return Err("a wave sum of 64-bit floats in a half-wave");
+            }
+        } else if self.exchange.is_some() {
             if !self.all_lanes(self.cur_ir) {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
@@ -2624,8 +2719,8 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
-        if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
-            return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
+        if self.s.lds_dwords > HOST_LDS_DWORDS {
+            return Err(unsupported(0, "LDS for wave32 lowering past the host's 32 KiB"));
         }
         if counted {
             // Before anything else, so that wave counts, reads of the first
@@ -14039,5 +14134,108 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    /// Regression test for `CS_CollectTriangles_Meshlets` (`6b82bc7d22016cb5`):
+    /// a Wave64 compute program occupying the entire 32 KiB (8,192 dwords) host
+    /// LDS limit, reading+writing LDS in a 1D `v0 == 0` single-thread region,
+    /// and reserving LDS slots with `ds_add_rtn_u32` inside a divergent branch
+    /// satisfies `wave_local()` and lowers cleanly under `with_local_waves`.
+    #[test]
+    fn wave64_with_full_lds_and_ds_atomic_lowers_to_wave32() {
+        super::set_host_max_wave(32);
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            // if (0 == v0) { v1 = lds[v0]; lds[v0] = v1; }
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+            0xBF88_0004, // s_cbranch_execz +4
+            0xD8D8_0000,
+            0x0100_0000, // ds_read_b32 v1, v0
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+            0xBF8A_0000, // s_barrier
+            // if (32 > v0) { reserve LDS slots via wave_local ds_add_rtn_u32 }
+            0x7D88_00A0, // v_cmp_gt_u32 vcc, 32, v0
+            0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+            0xBF88_0016, // s_cbranch_execz +22
+            0xBE8C_107E, // s_bcnt1_i32_b64 s12, exec
+            0xBE8E_147E, // s_ff1_i32_b64 s14, exec
+            0xD765_0002,
+            0x0001_007E, // v_mbcnt_lo_u32_b32 v2, exec_lo, 0
+            0xD766_0002,
+            0x0002_047F, // v_mbcnt_hi_u32_b32 v2, exec_hi, v2
+            0xD765_0006,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
+            0xD766_0006,
+            0x0002_0CC1, // v_mbcnt_hi_u32_b32 v6, -1, v6
+            0x7E06_020C, // v_mov_b32 v3, s12
+            0x7E08_0280, // v_mov_b32 v4, 0
+            0x7D84_0C0E, // v_cmp_eq_u32 vcc, s14, v6 (first active lane)
+            0xBE90_246A, // s_and_saveexec_b64 s[16:17], vcc
+            0xBF88_0002, // s_cbranch_execz +2
+            0xD880_0000,
+            0x0500_0304, // ds_add_rtn_u32 v5, v4, v3
+            0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+            0x7E1A_0505, // v_readfirstlane_b32 s13, v5
+            0x4A04_040D, // v_add_nc_u32 v2, s13, v2
+            0xE070_2000,
+            0x8002_0200, // buffer_store_dword v2, v0, s[8:11], 0 idxen
+            0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    sgprs: 4,
+                    ..root(RootType::Constants, 0, 0)
+                },
+                root(RootType::Table, 4, 1),
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                // Full 32 KiB LDS (64 * 512 bytes = 8,192 dwords = HOST_LDS_DWORDS).
+                rsrc2: (64 << 15) | (5 << 1),
+                threads: [128, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        assert_eq!(super::wave_local(&p, &st), Ok(()));
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let lowered = super::with_local_waves(|| {
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+        })
+        .expect("wave32 local-waves lowering with full 32 KiB LDS");
+        assert_ne!(lowered.wave_size, Some(64));
+        assert!(lowered.wave_ops);
     }
 }

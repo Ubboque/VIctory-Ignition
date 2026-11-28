@@ -236,6 +236,25 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
 }
 
+/// Release-build classification of why `Pending` currently has no `HostPipeline`:
+/// `0 = left_out`, `1 = compiling`, `2 = translate_failed`, `3 = host_refused`.
+pub(crate) fn drop_category(p: &Pending) -> Option<usize> {
+    if p.left_out.is_some() {
+        return Some(0);
+    }
+    match p.made.get() {
+        Some(Some(_)) => None,
+        None => Some(1),
+        Some(None) => {
+            let translate_failed = p
+                .shaders
+                .iter()
+                .any(|s| matches!(s.translated.get(), Some(None)));
+            Some(if translate_failed { 2 } else { 3 })
+        }
+    }
+}
+
 /// The hashes of the shaders `p` is made of.
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();

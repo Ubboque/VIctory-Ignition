@@ -1937,6 +1937,13 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// Dynamic slots on a host capped at [`PORTABLE_VIEWS`] (1,000,000 on NVIDIA)
+/// when the title's heap exceeds `null - DYNAMIC`: `Detached::release_tables`
+/// returns dynamic slots as soon as a submission's fence completes, so 192 Ki
+/// (`3 << 16`, 50% above 2^17) keeps dynamic headroom while recovering 65,536
+/// additional title bindless slots (`803,391` usable vs `737,855`).
+const CAPPED_DYNAMIC: u32 = 3 << 16;
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
@@ -1944,16 +1951,23 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static CONFIGURED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let configured = *CONFIGURED.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        if let Some(explicit) = configured {
+            return explicit.min(null / 2).max(1 << 16);
+        }
+        return if null > 0 && count + DYNAMIC > null {
+            CAPPED_DYNAMIC
+        } else {
+            DYNAMIC
+        };
     }
+    let most = configured.unwrap_or(DYNAMIC << 2);
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 

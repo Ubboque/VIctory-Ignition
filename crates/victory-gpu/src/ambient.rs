@@ -104,9 +104,10 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
-/// of the picture's size).
+/// of the picture's size, or half-resolution linear view-space depth on Series S).
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+pub(crate) const MISS_LINEAR_DEPTH: (u8, u32) = (1, 96);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
@@ -229,9 +230,10 @@ RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
+// Negative `near` flags linear view-space depth in metres (Series S `CS_RayMiss` `Srv(1, 96)`).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
-    float z = min(near / max(d, 1e-7), 1000.0);
+    float z = near < 0.0 ? clamp(d, 0.05, 1000.0) : min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
@@ -373,16 +375,30 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         sb += wgt * points[at0 + 2];
         sum += wgt;
     }
+    bool alpha_surface = level < 0.0;
+    float share_level = abs(level);
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = lerp(found, cells[CELLS].rgb, 0.2) * share_level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
+    if (alpha_surface) {
+        // Transparent surfaces (indoor windows vs outdoor water wakes):
+        // depth is the opaque surface behind them, so leave outdoor wakes untouched
+        // while capping sky cubemap reflections that exceed indoor room radiance.
+        float room_luma = max(dot(found, LUMA), dot(cells[CELLS].rgb, LUMA) * 1.5);
+        if (has > room_luma * 1.25) {
+            float excess = saturate(1.0 - room_luma / max(has, 1e-6));
+            float3 capped = was * (room_luma / max(has, 1e-6));
+            reflected[at.xy] = lerp(capped, found, excess * 0.85);
+        }
+        return;
+    }
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
@@ -579,13 +595,17 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The scene's depth, for [`Role::Resolve`].
+    /// The scene's depth, for [`Role::Resolve`] and [`Role::Miss`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
-    /// The size of the depth (the image's but for [`Role::Miss`]).
+    /// The size of the depth (the image's, or 2x for full-res [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// Whether `depth` stores linear view-space depth in metres (`Srv(1, 96)`).
+    pub(crate) linear_depth: bool,
+    /// Whether [`Role::Miss`] is shading transparent surfaces (`MISS_ALPHA`) in room-cap mode.
+    pub(crate) alpha_surface: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -714,7 +734,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    let signed_level = if role == Role::Miss && views.alpha_surface { -level } else { level };
+    let near = if views.linear_depth { -0.1 } else { 0.1 };
+    let floats = [signed_level, constant, strength, radius, near, 0.45];
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();

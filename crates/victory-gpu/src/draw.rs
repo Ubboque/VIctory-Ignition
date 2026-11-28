@@ -1778,17 +1778,31 @@ impl State {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::pipeline::count_drop_pipeline(self.pipeline as This);
             return false;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            crate::pipeline::count_drop_bind();
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        const RENDER_TARGET: u32 = 0x4;
+        for &t in &self.targets {
+            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+        }
+        if self.depth != 0 {
+            // Read-only depth views (`DepthWriteMask == ZERO`, e.g. tiled material
+            // `DepthFunc = EQUAL` passes) only test depth and do not modify it;
+            // running `twin_use` before `bind` lets any inline `pass_plane` run
+            // cleanly before `bind` replays and applies this draw's state.
+            list.twin_use(self.depth as This, false, self.depth_state != DEPTH_READ);
+        }
         if !self.bind(list, p, false) {
+            crate::pipeline::count_drop_bind();
             return false;
         }
         let l = &list.list;
@@ -1822,6 +1836,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                crate::pipeline::count_drop_bind();
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -1833,13 +1848,7 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
-        const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
         if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -1883,6 +1892,37 @@ impl State {
             once!("a dispatch without a view heap that needs one gets the title's");
             self.heaps[0] = heap;
         }
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`).
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
+        // Prepare descriptor tables before binding heaps/root/PSO: `readable`
+        // inside `tables` may run an inline `pass_plane` for a depth SRV, which
+        // sets `plane_dirtied` so `replay` restores all state cleanly below.
+        // (`p.stages` has at most 2 stages: CS, VS/MS, or VS/MS + PS.)
+        debug_assert!(p.stages.len() <= 2);
+        let mut stage_tables: [Few<(u8, u32), 16>; 2] = Default::default();
+        for (slot, stage) in stage_tables.iter_mut().zip(&p.stages) {
+            let t = stage.translated();
+            STORES.set(t.stores);
+            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+                crate::picked::runs_in(list);
+            }
+            let made = self.tables(list, &t.tables, compute);
+            STORES.set(true);
+            if made.iter().any(|m| m.1 == u32::MAX) {
+                once!("a draw whose descriptor table found no free slots is dropped");
+                return false;
+            }
+            *slot = made;
+        }
+        if list.take_plane_dirtied() {
+            self.replay(list);
+        }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
         if !self.host_heaps_set || self.host_heaps != self.heaps {
@@ -1924,14 +1964,6 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -1953,18 +1985,8 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
-        for stage in &p.stages {
+        for (stage, made) in p.stages.iter().zip(stage_tables) {
             let t = stage.translated();
-            STORES.set(t.stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
-                crate::picked::runs_in(list);
-            }
-            let made = self.tables(list, &t.tables, compute);
-            STORES.set(true);
-            if made.iter().any(|m| m.1 == u32::MAX) {
-                once!("a draw whose descriptor table found no free slots is dropped");
-                return false;
-            }
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
@@ -3707,6 +3729,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::count_drop_builder();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -3720,6 +3743,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::count_drop_pipeline(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -3729,10 +3753,12 @@ impl State {
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            crate::pipeline::count_drop_bind();
             return;
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::count_drop_bind();
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -3780,7 +3806,10 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, MISS_ALPHA, MISS_DEPTH, MISS_LIGHT, MISS_LINEAR_DEPTH, MISS_OPAQUE, MissNote,
+            RADIANCE, Role, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3799,18 +3828,21 @@ impl State {
                 .unwrap_or(u32::MAX),
             _ => 0,
         };
-        // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels
-        // are of transparent surfaces (glass, foam, wakes on water) and the
-        // depth read is the opaque one behind them; outdoors on water that is
-        // the bottom, the reflected direction is wrong and the estimate dark
-        // (play session 2026-11-27: dark patches on the water around a boat).
-        let alpha_too = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
+        // Alpha surfaces (`MISS_ALPHA`: indoor windows vs outdoor water wakes):
+        // - unset (default): run room-luminance cap (`alpha_surface = true`) so indoor
+        //   glass windows never glow with sunset sky while outdoor water wakes stay untouched.
+        // - `1`: full opaque-style reflection replacement.
+        // - `0` / `off`: skip alpha surfaces completely.
+        let alpha_mode = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").ok();
+        let alpha_off = alpha_mode.as_deref().is_some_and(|v| matches!(v.trim(), "0" | "off"));
+        let alpha_full = alpha_mode.as_deref().is_some_and(|v| v.trim() == "1");
         if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+            && !(layer == MISS_OPAQUE || (!alpha_off && layer == MISS_ALPHA))
         {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }
+        let alpha_surface = role == Role::Miss && layer == MISS_ALPHA && !alpha_full;
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
             return false;
@@ -3918,6 +3950,25 @@ impl State {
                 entry(ResourceType::Srv, at)
             }
         };
+        let r32_float_at = |(slot, offset): (u8, u32), d: &D3D12_RESOURCE_DESC| {
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS};
+            if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                return false;
+            }
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)
+                .map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            let srv_fmt = match view {
+                Some(View::Shader(_, Some(words))) => crate::resource::pc_format(words[0]),
+                _ => 0,
+            };
+            // Exclude R32_UINT (42, octahedral normals at Srv(1, 88)); accept R32_FLOAT (41).
+            srv_fmt != 42
+                && (d.Format == DXGI_FORMAT_R32_FLOAT || (d.Format == DXGI_FORMAT_R32_TYPELESS && srv_fmt == 41))
+        };
+        let mut linear_depth = false;
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
@@ -3930,28 +3981,49 @@ impl State {
                     })
                 })
                 .or_else(|| {
-                let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
-                // The picture's depth: twice the rays' image each way (run
-                // final-4: a looser match took another depth texture, which the
-                // size check then refused, "another image").
-                scan(ResourceType::Srv, &|d| {
-                    use windows::Win32::Graphics::Dxgi::Common::{
-                        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
-                        DXGI_FORMAT_R32G8X24_TYPELESS,
-                    };
-                    depth_like(d)
-                        && matches!(
-                            d.Format,
-                            DXGI_FORMAT_R32_TYPELESS
-                                | DXGI_FORMAT_D32_FLOAT
-                                | DXGI_FORMAT_R32G8X24_TYPELESS
-                                | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
-                        )
-                        && half.is_some_and(|(w, h)| {
-                            d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
-                        })
+                    let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                    // Full-res reversed-Z depth: twice the rays' image each way.
+                    scan(ResourceType::Srv, &|d| {
+                        use windows::Win32::Graphics::Dxgi::Common::{
+                            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                            DXGI_FORMAT_R32G8X24_TYPELESS,
+                        };
+                        depth_like(d)
+                            && matches!(
+                                d.Format,
+                                DXGI_FORMAT_R32_TYPELESS
+                                    | DXGI_FORMAT_D32_FLOAT
+                                    | DXGI_FORMAT_R32G8X24_TYPELESS
+                                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                            )
+                            && half.is_some_and(|(w, h)| {
+                                d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+                            })
+                    })
                 })
-            }),
+                .or_else(|| {
+                    // Series S `CS_RayMiss`: `Srv(0, 1000)` is a 1x1 dummy and `Srv(1, 96)` holds
+                    // half-res `R32_FLOAT` linear view-space depth in metres matching `image` size.
+                    let half = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+                    let found = entry(ResourceType::Srv, MISS_LINEAR_DEPTH)
+                        .filter(|(d, _)| {
+                            (d.Width, d.Height) == half && r32_float_at(MISS_LINEAR_DEPTH, d)
+                        })
+                        .or_else(|| {
+                            t.used
+                                .iter()
+                                .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                                .find_map(|u| {
+                                    let at = (u.slot, u.table_offset_dwords);
+                                    let pair = entry(ResourceType::Srv, at)?;
+                                    ((pair.0.Width, pair.0.Height) == half && r32_float_at(at, &pair.0)).then_some(pair)
+                                })
+                        });
+                    if found.is_some() {
+                        linear_depth = true;
+                    }
+                    found
+                }),
             Role::Radiance | Role::Air => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
@@ -4027,6 +4099,8 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            linear_depth,
+            alpha_surface,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));

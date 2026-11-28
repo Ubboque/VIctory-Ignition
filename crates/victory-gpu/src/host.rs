@@ -1361,6 +1361,9 @@ pub(crate) struct HostList {
     /// The copy of the colour without the interface (`crate::streamline`)
     /// recorded in the list, noted likewise; 0 for none.
     hudless: std::sync::atomic::AtomicU64,
+    /// Set when an inline `pass_plane` replaced the list's graphics bindings
+    /// mid-recording so the next draw/dispatch replays title state first.
+    plane_dirtied: std::sync::atomic::AtomicBool,
     /// Left open and empty, as made or reset, for the title's next reset
     /// ([`HostList::leave_open`]): that reset finds nothing to undo. The
     /// list's title calls and epoch then, each plus one (0: not left open).
@@ -4633,6 +4636,7 @@ impl Host {
                 holding: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                plane_dirtied: std::sync::atomic::AtomicBool::new(false),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -6846,6 +6850,7 @@ impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
+        self.plane_dirtied.store(false, Ordering::Relaxed);
         self.flush_indirect();
         self.twins_to_depth();
         self.textures_back();
@@ -6959,6 +6964,7 @@ impl HostList {
         self._alive.used();
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.plane_dirtied.store(false, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7184,18 +7190,17 @@ impl HostList {
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
         }
-        // shortcut: the depth plane's twin is not drawn into the plane
-        // here: the pass sets a pipeline and a target of ours, which a list
-        // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
-        if copy && !colour && twin.plane.is_some() {
-            u.late = true;
-            crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
-        }
         drop(twins);
         if copy {
             self.twin_copy(&depth, &twin, colour);
+            // Run `pass_plane` immediately before same-list depth testing or
+            // sampling so material-class `DepthFunc = EQUAL` passes never read
+            // stale depth-plane values; `plane_dirtied` triggers `State::replay`
+            // before the next title draw or dispatch.
+            if !colour && twin.plane.is_some() {
+                self.pass_plane(&depth, &twin);
+                self.plane_dirtied.store(true, Ordering::Relaxed);
+            }
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
@@ -7204,6 +7209,12 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    /// Consumes whether an inline `pass_plane` replaced this list's graphics
+    /// bindings since the last draw or dispatch.
+    pub(crate) fn take_plane_dirtied(&self) -> bool {
+        self.plane_dirtied.swap(false, Ordering::Relaxed)
     }
 
     /// Records the pass that draws the twin of the depth plane of `depth`
@@ -10127,11 +10138,13 @@ impl Meter {
                 );
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
+            let [drop_null, drop_compiling, drop_translate, drop_refused, drop_bind, drop_builder] =
+                crate::pipeline::take_drop_reasons().map(|n| n as f64 / frames);
             tracing::info!(
                 "{fps:.1} fps (1% low {low_1pct:.1}), {ms:.1} ms/frame (p99 {p99_ms:.1} ms) ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                 dropped {dropped:.0} [compiling {drop_compiling:.0}, translate {drop_translate:.0}, refused {drop_refused:.0}, null_pso {drop_null:.0}, bind/geom {drop_bind:.0}, bvh_off {drop_builder:.0}] ({making} being made) and \
                  {indirect:.0} indirect (intentionally omitted per frame: configured {configured:.0}, water lighting {water:.0}, \
                  ray resolve {resolve:.0}, ray activation {activate:.0}); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
@@ -10588,7 +10601,9 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match proxied {
+            let swap_chain = if let Some(swap_chain) = fsr {
+                crate::streamline::present_hooked(swap_chain)
+            } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
                     // Frame generation must be off across a change between
