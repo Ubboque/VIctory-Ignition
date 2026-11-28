@@ -1,4 +1,4 @@
-﻿# NVIDIA memory and loading investigation, 28 November 2026
+# NVIDIA memory and loading investigation, 28 November 2026
 
 The starting revision was 60c66f0. Both that revision and e94e2ea remain in the history. All new measurements use repository code and generated inputs.
 
@@ -24,6 +24,6 @@ XMA diagnostics count requested output blocks beyond the readable ring depth at 
 
 ## Verification
 
-The GPU library suite passed serially with 441 passed and 36 ignored. The D3D12 allocation benchmark is one of the ignored tests and passed when selected explicitly. One parallel run failed the clean-page assertion in `watch::tests::faults_that_take_no_lock_tell_the_same`. That test passed in isolation and in the serial suite. The cause of the intermittent failure remains unresolved.
+The GPU library suite passed serially with 441 passed and 37 ignored. Two device tests passed when selected explicitly. The first allocated the shared buffers in the benchmark above. The second verified that an extra list reference, a descriptor resource reference, and a shader-write mark each protect a backing copy from reclamation. One parallel run failed the clean-page assertion in `watch::tests::faults_that_take_no_lock_tell_the_same`. That test passed in isolation and in the serial suite. The cause of the intermittent failure remains unresolved.
 
 The audio-module tests and the shader waterfall tests passed. No gameplay FPS, frame-time, paging, image-completeness or audio-sync improvement has been measured for these revisions.

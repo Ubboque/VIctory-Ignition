@@ -2997,6 +2997,15 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// Called under the registration write lock after invalidating cached lookups.
+fn backing_is_discardable(s: &Arc<Shadow>) -> bool {
+    Arc::strong_count(s) == 1
+        && s.card.is_none()
+        && !s.mapped
+        && s.place.is_none()
+        && !s.written()
+        && crate::host::references(&s.buffer) == 1
+}
 /// Under memory pressure, release cold, reconstructible backing copies.
 /// Keep registrations so the next lookup rebuilds from live title memory.
 fn trim_backing_copies() {
@@ -3013,9 +3022,8 @@ fn trim_backing_copies() {
             scanned += 1;
             *cursor = Some(*key);
             if let Some(s) = &entry.shadow
-                && Arc::strong_count(s) == 1 && s.card.is_none() && !s.mapped && s.place.is_none() && !s.written()
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), 30_000, 30)
-                && crate::host::references(&s.buffer) == 1
+                && backing_is_discardable(s)
             {
                 gone.extend(entry.shadow.take());
             }
@@ -5916,6 +5924,27 @@ mod window_tests {
         let allocate = |bytes| host.shared_buffer(bytes).expect("mapped shared buffer").0;
         assert_eq!(crossing_windows(16, false, allocate), (32, 48 << 20));
         assert_eq!(crossing_windows(16, true, allocate), (16, 32 << 20));
+    }
+    #[test]
+    #[ignore = "checks D3D12 descriptor references and requires a host device"]
+    fn backing_reclamation_preserves_list_descriptor_and_gpu_owned_data() {
+        use super::{Shadow, backing_is_discardable};
+        use std::sync::{Arc, atomic::Ordering};
+
+        let host = crate::host::host().expect("test requires D3D12");
+        let (buffer, cpu) = host.shared_buffer(65536).expect("test buffer");
+        // SAFETY: the buffer is live.
+        let address = unsafe { buffer.GetGPUVirtualAddress() };
+        let shadow = Arc::new(Shadow::new(buffer, cpu, address, 0, 65536));
+        let list = shadow.clone();
+        assert!(!backing_is_discardable(&shadow));
+        drop(list);
+        let descriptor = shadow.buffer.clone();
+        assert!(!backing_is_discardable(&shadow));
+        drop(descriptor);
+        assert!(backing_is_discardable(&shadow));
+        shadow.written.store(true, Ordering::Relaxed);
+        assert!(!backing_is_discardable(&shadow));
     }
     /// What windows lie over counts each byte once.
     #[test]
