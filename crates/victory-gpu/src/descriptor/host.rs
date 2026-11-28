@@ -3429,7 +3429,7 @@ impl HostHeap {
     /// returned), only if `id` matches this host heap.
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+    pub(crate) fn release(&self, id: u64, first: u32, n: u32, evict: bool) {
         if id != self.id {
             return;
         }
@@ -3437,8 +3437,18 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            // Only a completed, detached list can discard its descriptors.
+            // Hold the allocator lock until their views have been cleared.
+            if evict {
+                for (offset, &taken) in slots.iter().enumerate() {
+                    let index = first + offset as u32;
+                    if taken && self.kept_in(index).is_some() {
+                        self.make_null(index);
+                    }
+                }
+            }
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -6751,7 +6761,7 @@ mod tests {
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(heap.id(), a, 50);
+        heap.release(heap.id(), a, 50, false);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
@@ -6764,16 +6774,31 @@ mod tests {
         assert_ne!(a.id(), b.id());
         let first = a.dynamic(2).unwrap();
         let after_alloc = a.free.load(std::sync::atomic::Ordering::Relaxed);
-        a.release(b.id(), first, 2);
+        a.release(b.id(), first, 2, false);
         assert_eq!(
             a.free.load(std::sync::atomic::Ordering::Relaxed),
             after_alloc,
             "releasing with another heap's identity must not free slots"
         );
-        a.release(a.id(), first, 2);
+        a.release(a.id(), first, 2, false);
         assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
     }
 
+    #[test]
+    fn evicting_completed_dynamic_slots_keeps_the_other_bindings() {
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let (buffer, _) = crate::host::host().unwrap().shared_buffer(65536).unwrap();
+        let first = heap.dynamic(2).unwrap();
+        for index in [0, first, first + 1] {
+            heap.keep(index, Some(buffer.clone()));
+        }
+        heap.release(heap.id(), first, 1, true);
+        assert!(heap.kept_in(first).is_none());
+        assert!(heap.kept_in(0).is_some());
+        assert!(heap.kept_in(first + 1).is_some());
+        heap.release(heap.id(), first + 1, 1, false);
+        assert!(heap.kept_in(first + 1).is_some());
+    }
     #[test]
     fn dynamic_search_can_find_a_run_across_the_cursor() {
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -6787,17 +6812,17 @@ mod tests {
         assert_eq!((first, left, right, rest), (4, 5, 7, 9));
 
         // Reallocating the left half puts the cursor back in the middle.
-        heap.release(heap.id(), left, 2);
+        heap.release(heap.id(), left, 2, false);
         assert_eq!(heap.dynamic(2), Some(left));
-        heap.release(heap.id(), left, 2);
-        heap.release(heap.id(), right, 2);
+        heap.release(heap.id(), left, 2, false);
+        heap.release(heap.id(), right, 2, false);
         assert_eq!(heap.dynamic(4), Some(left));
         assert_eq!(heap.dynamic(1), None);
 
         // A free slot at each physical end does not form a two-slot range.
-        heap.release(heap.id(), first, 1);
+        heap.release(heap.id(), first, 1, false);
         let last = first + heap.dynamic - 1;
-        heap.release(heap.id(), last, 1);
+        heap.release(heap.id(), last, 1, false);
         assert_eq!(heap.dynamic(2), None);
     }
 

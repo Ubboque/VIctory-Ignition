@@ -565,7 +565,7 @@ pub(crate) struct State {
 impl Drop for State {
     fn drop(&mut self) {
         for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+            crate::descriptor::release_dynamic(heap, id, first, n, false);
         }
     }
 }
@@ -578,7 +578,7 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
-    pub(crate) fn tables_done(&mut self) {
+    pub(crate) fn tables_done(&mut self, detached: bool) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -586,8 +586,11 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
+        static EVICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let evict = detached && crate::residency::pressured()
+            && *EVICT.get_or_init(|| std::env::var_os("VICTORY_SLOT_EVICT").is_some_and(|v| v == "1"));
         for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+            crate::descriptor::release_dynamic(heap, id, first, n, evict);
         }
         self.fresh_tables.clear();
         self.recording = 0;
