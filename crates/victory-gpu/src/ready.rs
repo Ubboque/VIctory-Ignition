@@ -118,12 +118,14 @@ impl PhaseState {
         let steady_gameplay = self.high_draw_streak >= 3 && fg_pipelines == 0;
         let idle_done = !work_pending;
         if steady_gameplay || idle_done {
-            let summary = (!self.timed_out).then_some(TransitionEvent::Completed {
+            let summary = (!self.timed_out).then_some(if due_textures != 0 || ahead_in_flight != 0 || fg_pipelines != 0 {
+                TransitionEvent::Streaming
+            } else { TransitionEvent::Completed {
                 spent_ms: self.spent_ms,
                 pipelines: self.prepared_pipelines,
                 uploads: self.drained_uploads,
                 flips: self.flipped_slots,
-            });
+            } });
             self.active = false;
             self.timed_out = false;
             return (false, summary);
@@ -158,6 +160,7 @@ impl PhaseState {
 #[derive(Debug, PartialEq, Eq)]
 enum TransitionEvent {
     Entered,
+    Streaming,
     Completed {
         spent_ms: u64,
         pipelines: u64,
@@ -227,6 +230,9 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
                 "stage3 readiness: entered loading preparation phase"
             );
         }
+        Some(TransitionEvent::Streaming) => {
+            tracing::info!(frame, due_textures, ahead_in_flight, fg_pipelines, "stage3 preparation yielded to asynchronous streaming");
+        }
         Some(TransitionEvent::Completed { spent_ms, pipelines, uploads, flips }) => {
             tracing::info!(
                 frame,
@@ -234,7 +240,7 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
                 pipelines_prepared = pipelines,
                 ahead_uploads_drained = uploads,
                 slots_flipped = flips,
-                "stage3 readiness: essential resources ready"
+                "stage3 readiness: tracked preparation queues drained"
             );
         }
         Some(TransitionEvent::TimedOut {
@@ -371,7 +377,7 @@ mod tests {
         assert_eq!(s.should_prepare(12, 4200, 0, 10, 20, 0, 6000), (true, None));
         assert_eq!(s.should_prepare(13, 4500, 0, 10, 20, 0, 6000), (true, None));
         assert_eq!(
-            s.should_prepare(14, 4800, 0, 10, 20, 0, 6000),
+            s.should_prepare(14, 4800, 0, 0, 0, 0, 6000),
             (
                 false,
                 Some(TransitionEvent::Completed {
@@ -382,5 +388,10 @@ mod tests {
                 })
             )
         );
+    }
+    #[test]
+    fn returning_to_gameplay_with_uploads_pending_yields_to_streaming() {
+        let mut s = PhaseState { active: true, high_draw_streak: 2, ..Default::default() };
+        assert_eq!(s.should_prepare(12, 4500, 0, 10, 20, 1, 6000), (false, Some(TransitionEvent::Streaming)));
     }
 }
