@@ -1102,17 +1102,152 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
     Ok(())
 }
 
+struct FgInputRing {
+    device: usize,
+    depth_desc: (u64, u32, i32),
+    motion_desc: (u64, u32, i32),
+    slots: [(ID3D12Resource, ID3D12Resource); 3],
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for FgInputRing {}
+
+static FG_INPUT_RING: Mutex<Option<FgInputRing>> = Mutex::new(None);
+/// Rings from before a device or size change. FSR can still interpolate from
+/// them until its context is retired; they are released there, after the
+/// presents in flight have been waited for.
+static FG_RETIRED_RINGS: Mutex<Vec<FgInputRing>> = Mutex::new(Vec::new());
+
+/// Called when FSR has stopped calling its frame generation context and
+/// waited for presents in flight. No interpolation can read these snapshots.
+pub(crate) fn clear_fg_input_rings() {
+    // The current ring can hold this frame's snapshots, which FSR is about
+    // to prepare or is still interpolating from. Only superseded rings are
+    // released here.
+    lock(&FG_RETIRED_RINGS).clear();
+}
+
+fn fg_ring_slot(id: u64) -> usize {
+    (id % 3) as usize
+}
+
+fn clone_fg_input_texture(device: &ID3D12Device, src: &ID3D12Resource) -> Option<ID3D12Resource> {
+    // SAFETY: live resource.
+    let mut desc = unsafe { src.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    // The snapshots are only copy destinations and non-pixel shader inputs:
+    // no DSV, UAV or cross-adapter flag is needed, and a depth format needs no
+    // depth-stencil flag when it is not used as a depth target.
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed resource creation in `NON_PIXEL_SHADER_RESOURCE`.
+    unsafe {
+        device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut out)
+            .ok()?;
+    }
+    out
+}
+
+fn snapshot_fg_inputs(host: &crate::host::HostList, up: &Upscale, id: u64) -> Option<(Source, Source)> {
+    if !fsr::noting() {
+        return None;
+    }
+    let (depth_obj, depth_ffx_state) = up.resources[DEPTH];
+    let (motion_obj, motion_ffx_state) = up.resources[MOTION];
+    if depth_obj.is_null() || motion_obj.is_null() {
+        return None;
+    }
+    crate::external::prepare_input(host, depth_obj)?;
+    crate::external::prepare_input(host, motion_obj)?;
+    let (depth_src, motion_src) = (crate::resource::host_resource(depth_obj)?, crate::resource::host_resource(motion_obj)?);
+    // SAFETY: live resources.
+    let (dd, md) = unsafe { (depth_src.GetDesc(), motion_src.GetDesc()) };
+    let d_key = (dd.Width, dd.Height, dd.Format.0);
+    let m_key = (md.Width, md.Height, md.Format.0);
+    let device = &crate::host::host()?.device;
+    let device_key = device.as_raw() as usize;
+    let (dst_depth, dst_motion) = {
+        let mut ring = lock(&FG_INPUT_RING);
+        if ring.as_ref().is_none_or(|r| r.device != device_key || r.depth_desc != d_key || r.motion_desc != m_key) {
+            // Keep the old snapshots alive: FSR may still be interpolating
+            // from them. `clear_fg_input_rings` drops them after its wait.
+            if let Some(old) = ring.take() {
+                let mut retired = lock(&FG_RETIRED_RINGS);
+                if retired.len() >= 4 {
+                    retired.remove(0);
+                }
+                retired.push(old);
+            }
+            let pair = || Some((clone_fg_input_texture(device, depth_src)?, clone_fg_input_texture(device, motion_src)?));
+            let (Some(s0), Some(s1), Some(s2)) = (pair(), pair(), pair()) else {
+                return None;
+            };
+            *ring = Some(FgInputRing { device: device_key, depth_desc: d_key, motion_desc: m_key, slots: [s0, s1, s2] });
+        }
+        let slot = fg_ring_slot(id);
+        let r = ring.as_ref()?;
+        (r.slots[slot].0.clone(), r.slots[slot].1.clone())
+    };
+    const COPY_SOURCE: u32 = 0x800;
+    crate::list::ensure_state(host, depth_obj, COPY_SOURCE);
+    crate::list::ensure_state(host, motion_obj, COPY_SOURCE);
+    let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let barrier = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    // SAFETY: open list; sources ensured in `COPY_SOURCE`, destinations transitioned `READ -> COPY_DEST -> READ`.
+    unsafe {
+        host.list.ResourceBarrier(&[
+            barrier(&dst_depth, read_state, D3D12_RESOURCE_STATE_COPY_DEST),
+            barrier(&dst_motion, read_state, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        host.list.CopyResource(&dst_depth, depth_src);
+        host.list.CopyResource(&dst_motion, motion_src);
+        host.list.ResourceBarrier(&[
+            barrier(&dst_depth, D3D12_RESOURCE_STATE_COPY_DEST, read_state),
+            barrier(&dst_motion, D3D12_RESOURCE_STATE_COPY_DEST, read_state),
+        ]);
+    }
+    host.keep(&dst_depth);
+    host.keep(&dst_motion);
+    host.keep(depth_src);
+    host.keep(motion_src);
+    if !PLAN.get().is_some_and(|p| p.dlss) {
+        crate::list::ensure_state(host, depth_obj, plan::input_state(depth_ffx_state));
+        crate::list::ensure_state(host, motion_obj, plan::input_state(motion_ffx_state));
+    }
+    Some((Source::Fixed(dst_depth, read_state.0 as u32), Source::Fixed(dst_motion, read_state.0 as u32)))
+}
+
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
-    let (Some(depth), Some(motion)) =
-        (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
-    else {
-        return;
+    let (depth_source, motion_source) = if let Some(pair) = snapshot_fg_inputs(host, up, id) {
+        pair
+    } else {
+        let (Some(depth), Some(motion)) =
+            (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
+        else {
+            return;
+        };
+        (Source::Host(depth), Source::Host(motion))
     };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
+    pending.push(Noted { id, depth: depth_source, motion: motion_source, camera: up.camera, frame_ms: up.frame_ms });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -1438,7 +1573,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 2],
+    textures: [ID3D12Resource; 3],
 }
 
 // SAFETY: as above.
@@ -1512,10 +1647,26 @@ pub(crate) fn before_target_draw(
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
     crate::list::ensure_state(list, target, COPY_SOURCE);
-    // SAFETY: an open list; the source is in the copy source state in it,
-    // ours stays a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let barrier = |before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(copy.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    // SAFETY: an open list; the source is in `COPY_SOURCE`, ours transitions
+    // `NON_PIXEL_SHADER_RESOURCE -> COPY_DEST -> NON_PIXEL_SHADER_RESOURCE`.
+    unsafe {
+        list.list.ResourceBarrier(&[barrier(read_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.list.CopyResource(&copy, texture);
+        list.list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, read_state)]);
+    }
     list.keep(&copy);
     list.keep(texture);
     let mut pending = lock(&HUD_PENDING);
@@ -1563,16 +1714,16 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let mut textures = lock(&HUD_TEXTURES);
     if textures.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
         let device = &crate::host::host()?.device;
-        let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, COPY_DEST);
-        match (make(), make()) {
-            (Ok(a), Ok(b)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b] }),
-            (Err(e), _) | (_, Err(e)) => {
+        let make = || texture(device, size, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32);
+        match (make(), make(), make()) {
+            (Ok(a), Ok(b), Ok(c)) => *textures = Some(HudlessTextures { size, format: format.0, textures: [a, b, c] }),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 once!(warn, error = %e, "DLSS Frame Generation: no texture for the colour without the interface; none is tagged");
                 return None;
             }
         }
     }
-    textures.as_ref().map(|t| t.textures[(id % 2) as usize].clone())
+    textures.as_ref().map(|t| t.textures[(id % 3) as usize].clone())
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -2274,5 +2425,28 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fg_input_slots_cycle_three_distinct_snapshots() {
+        assert_eq!((1..=6).map(fg_ring_slot).collect::<Vec<_>>(), vec![1, 2, 0, 1, 2, 0]);
+        // A upscaling must never reuse the slot of either of the two before it:
+        // FSR interpolates from the last frames while the next one renders.
+        for id in 3..64 {
+            let now = fg_ring_slot(id);
+            assert_ne!(now, fg_ring_slot(id - 1));
+            assert_ne!(now, fg_ring_slot(id - 2));
+        }
+    }
+
+    #[test]
+    fn hudless_slots_cycle_three_distinct_copies() {
+        let slot = |id: u64| (id % 3) as usize;
+        assert_eq!((0..6).map(slot).collect::<Vec<_>>(), vec![0, 1, 2, 0, 1, 2]);
     }
 }

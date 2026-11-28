@@ -286,6 +286,9 @@ struct Live {
     framegen: Option<(Box<Context>, [u32; 2], [u32; 2], DXGI_FORMAT, u32, DXGI_FORMAT)>,
     frame_id: u64,
     last_render: Option<[u32; 2]>,
+    /// Private 3-deep HUDless color ring for two-plane presents so async
+    /// next-frame rendering into `base` never races with FSR 3 interpolation.
+    hudless_ring: Option<([u32; 2], DXGI_FORMAT, [ID3D12Resource; 3])>,
     /// The frame generation context could not be made for these sizes.
     refused: Option<([u32; 2], [u32; 2])>,
 }
@@ -437,7 +440,7 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
-    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, last_render: None, refused: None });
+    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, last_render: None, hudless_ring: None, refused: None });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
@@ -495,6 +498,10 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
     }
     live.refused = None;
     live.last_render = None;
+    live.hudless_ring = None;
+    // The snapshots of depth, motion and HUDless colour are only safe to
+    // release after the presents above have run.
+    super::clear_fg_input_rings();
     ON.store(false, Relaxed);
     true
 }
@@ -530,30 +537,40 @@ pub(crate) fn before_present(
         return;
     }
     let Some(ffx) = FFX.get() else { return };
-    // (Taken at every present: the copies of a texture not presented go.)
-    let hudless: Option<(ID3D12Resource, u32)> = if two_planes {
-        Some((base.0.clone(), base.1))
-    } else if super::hudless_wanted() {
-        super::hudless_for(base.0).map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
-    } else {
-        None
-    };
-    // Of the back buffer's size only (FidelityFX compares the two pixel by pixel).
-    let hudless = hudless.filter(|(t, _)| {
+    let mut guard = live();
+    let Some(live) = guard.as_mut() else { return };
+    // FSR's context is made for the HUDless colour's format, so that is known
+    // before the snapshot. On Series X the copy was recorded earlier; on
+    // Series S `base` is the scene, and its private snapshot is taken only
+    // after any old context has been retired and waited for.
+    let (mut hudless, hudless_format) = if two_planes {
         // SAFETY: a live texture.
-        let desc = unsafe { t.GetDesc() };
+        let desc = unsafe { base.0.GetDesc() };
         let same = [desc.Width as u32, desc.Height] == size;
         if !same {
             once!(warn, hudless = ?[desc.Width as u32, desc.Height], back_buffer = ?size, "FSR 3 frame generation: the colour without the interface is not the back buffer's size; the interface moves with the scene");
         }
-        same
-    });
-    let hudless_format = hudless.as_ref().map_or(DXGI_FORMAT_UNKNOWN, |(t, _)| {
-        // SAFETY: a live texture.
-        unsafe { t.GetDesc() }.Format
-    });
-    let mut guard = live();
-    let Some(live) = guard.as_mut() else { return };
+        (None, if same { crate::host::swap_format(desc.Format).unwrap_or(desc.Format) } else { DXGI_FORMAT_UNKNOWN })
+    } else if super::hudless_wanted() {
+        let copy = super::hudless_for(base.0);
+        // Of the back buffer's size only (FidelityFX compares pixel by pixel).
+        let copy = copy.filter(|t| {
+            // SAFETY: a live texture.
+            let desc = unsafe { t.GetDesc() };
+            let same = [desc.Width as u32, desc.Height] == size;
+            if !same {
+                once!(warn, hudless = ?[desc.Width as u32, desc.Height], back_buffer = ?size, "FSR 3 frame generation: the colour without the interface is not the back buffer's size; the interface moves with the scene");
+            }
+            same
+        });
+        let format = copy.as_ref().map_or(DXGI_FORMAT_UNKNOWN, |t| {
+            // SAFETY: a live texture.
+            unsafe { t.GetDesc() }.Format
+        });
+        (copy.map(|t| (t, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32)), format)
+    } else {
+        (None, DXGI_FORMAT_UNKNOWN)
+    };
     // The textures' states are those the submissions before this present
     // left: only the line of submissions orders the two.
     let line = crate::queue::line_on();
@@ -597,6 +614,25 @@ pub(crate) fn before_present(
             }
         }
     }
+    // A render/format change that does not make the context stale still
+    // changes our HUDless ring. Wait for the old presents before replacing it.
+    if two_planes
+        && hudless_format != DXGI_FORMAT_UNKNOWN
+        && live.framegen.is_some()
+        && live.hudless_ring.as_ref().is_none_or(|(s, f, _)| *s != size || *f != hudless_format)
+    {
+        crate::host::settle_now(crate::host::WHY_SYNC);
+        retire(ffx, live);
+    }
+    // Taken only after any old context has been waited for: a private ring
+    // keeps the scene colour stable while the next frame renders into `base`.
+    if two_planes && hudless_format != DXGI_FORMAT_UNKNOWN {
+        hudless = snapshot_two_plane_hudless(device, list, live, base.0, D3D12_RESOURCE_STATES(base.1 as i32)).filter(|(t, _)| {
+            // SAFETY: a live texture.
+            let desc = unsafe { t.GetDesc() };
+            [desc.Width as u32, desc.Height] == size
+        });
+    }
     let Some((context, ..)) = live.framegen.as_mut() else {
         PRESENTS_OFF.fetch_add(1, Relaxed);
         return;
@@ -618,7 +654,7 @@ pub(crate) fn before_present(
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
             frame_time_delta: clamp_frame_ms(inputs.frame_ms),
-            reset: reset_history(camera.reset, live.last_render, camera.render),
+            reset: reset_history(camera.reset, live.last_render, camera.render, inputs.frame_ms),
             // Nearer plane first unless VICTORY_FSR_RAW_PLANES=1.
             camera_near: camera.near,
             camera_far: camera.far,
@@ -763,9 +799,68 @@ fn async_workloads() -> bool {
     *ASYNC.get_or_init(|| std::env::var("VICTORY_FSR_ASYNC").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Orders camera planes with the nearer plane first unless `VICTORY_FSR_RAW_PLANES=1`.
-fn reset_history(camera_cut: bool, previous: Option<[u32; 2]>, current: [u32; 2]) -> bool {
-    camera_cut || previous != Some(current)
+fn hudless_ring_slot(frame_id: u64) -> usize {
+    (frame_id % 3) as usize
+}
+
+fn snapshot_two_plane_hudless(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    live: &mut Live,
+    src: &ID3D12Resource,
+    src_state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, u32)> {
+    // SAFETY: live resource.
+    let desc = unsafe { src.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 {
+        return Some((src.clone(), src_state.0 as u32));
+    }
+    let size = [desc.Width as u32, desc.Height];
+    let fmt = crate::host::swap_format(desc.Format).unwrap_or(desc.Format);
+    let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if live.hudless_ring.as_ref().is_none_or(|(s, f, _)| *s != size || *f != fmt) {
+        let make = || super::texture(device, size, fmt, D3D12_RESOURCE_FLAG_NONE, read_state.0 as u32).ok();
+        let (Some(a), Some(b), Some(c)) = (make(), make(), make()) else {
+            return Some((src.clone(), src_state.0 as u32));
+        };
+        live.hudless_ring = Some((size, fmt, [a, b, c]));
+    }
+    let slot = hudless_ring_slot(live.frame_id.wrapping_add(1));
+    let dst = live.hudless_ring.as_ref()?.2[slot].clone();
+    let barrier = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    let mut pre = Vec::with_capacity(2);
+    if src_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+        pre.push(barrier(src, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+    }
+    pre.push(barrier(&dst, read_state, D3D12_RESOURCE_STATE_COPY_DEST));
+    let mut post = Vec::with_capacity(2);
+    post.push(barrier(&dst, D3D12_RESOURCE_STATE_COPY_DEST, read_state));
+    if src_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+        post.push(barrier(src, D3D12_RESOURCE_STATE_COPY_SOURCE, src_state));
+    }
+    // SAFETY: open command list before Present; valid transitions and matching 2D resources.
+    unsafe {
+        list.ResourceBarrier(&pre);
+        list.CopyResource(&dst, src);
+        list.ResourceBarrier(&post);
+    }
+    Some((dst, read_state.0 as u32))
+}
+
+/// Resets interpolation history on camera cuts, render-size changes, or severe frame-time spikes (`> 125 ms`).
+fn reset_history(camera_cut: bool, previous: Option<[u32; 2]>, current: [u32; 2], frame_ms: f32) -> bool {
+    camera_cut || previous != Some(current) || (frame_ms.is_finite() && frame_ms > 125.0)
 }
 fn prepare_camera(camera: &plan::Camera) -> plan::Camera {
     static RAW: OnceLock<bool> = OnceLock::new();
@@ -885,11 +980,22 @@ mod tests {
     #[test]
     fn interpolation_history_requires_consecutive_matching_render_sizes() {
         let size = [1280, 720];
-        assert!(reset_history(false, None, size));
-        assert!(reset_history(false, Some([960, 540]), size));
-        assert!(reset_history(true, Some(size), size));
-        assert!(!reset_history(false, Some(size), size));
+        assert!(reset_history(false, None, size, 33.3));
+        assert!(reset_history(false, Some([960, 540]), size, 33.3));
+        assert!(reset_history(true, Some(size), size, 33.3));
+        assert!(reset_history(false, Some(size), size, 160.0));
+        assert!(!reset_history(false, Some(size), size, 33.3));
     }
+    #[test]
+    fn hudless_ring_uses_three_distinct_textures_for_consecutive_frames() {
+        assert_eq!((0..6).map(hudless_ring_slot).collect::<Vec<_>>(), vec![0, 1, 2, 0, 1, 2]);
+        for frame in 2..64 {
+            let now = hudless_ring_slot(frame);
+            assert_ne!(now, hudless_ring_slot(frame - 1));
+            assert_ne!(now, hudless_ring_slot(frame - 2));
+        }
+    }
+
     #[test]
     fn layouts_match_the_headers() {
         // x64 sizes of the C structures (FidelityFX SDK 2.x headers).
