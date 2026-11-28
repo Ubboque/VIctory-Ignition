@@ -2857,7 +2857,10 @@ impl State {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
-                let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+                // The general queue shares this budget with settling uploads.
+                // Explicit bake inputs below are always prepared independently.
+                let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed))
+                    .saturating_sub(began.elapsed().as_millis() as u64);
                 let run_pass = left > 0
                     && (first
                         || !exact
@@ -2880,7 +2883,14 @@ impl State {
                         );
                     }
                     BAKE_SERVED.store(0, Ordering::Relaxed);
-                    PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                    let lookahead_bytes = crate::residency::prefetch_limit(
+                        2 << 30,
+                        crate::residency::pressured(),
+                        crate::residency::critical_commit(),
+                        crate::residency::limited_host_ram(),
+                        crate::texture::live_staging_bytes(),
+                    );
+                    PASS_BUDGET.set(Some((left, lookahead_bytes, true)));
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     PASS_BUDGET.set(None);
                 }
