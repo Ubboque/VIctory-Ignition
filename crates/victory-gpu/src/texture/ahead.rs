@@ -161,23 +161,32 @@ pub(crate) fn send(job: &Arc<Job>) {
 
 /// Waits until every upload currently on its way here has finished copying
 /// and run its completion callbacks (queuing slot flips into `FLIPS`).
-/// Returns how many jobs were waited for.
+/// Returns the number of original jobs whose callbacks actually completed.
+/// Later speculative uploads do not extend this readiness barrier.
 pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
     }
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let waiting = way.len();
-    let started = std::time::Instant::now();
-    while !way.is_empty() && started.elapsed().as_millis() < 2000 {
-        way = LANDED
-            .wait_timeout(way, std::time::Duration::from_millis(50))
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let (completed, pending) = wait_for_current(way, &LANDED, std::time::Duration::from_secs(2));
+    if pending != 0 {
+        tracing::warn!(pending, completed, "bake upload readiness deadline reached");
     }
-    waiting
+    completed
 }
 
+fn wait_for_current<T>(
+    way: std::sync::MutexGuard<'_, Vec<(u64, T)>>,
+    landed: &Condvar,
+    timeout: std::time::Duration,
+) -> (usize, usize) {
+    let original: std::collections::HashSet<_> = way.iter().map(|(serial, _)| *serial).collect();
+    let (way, _) = landed.wait_timeout_while(way, timeout, |jobs| {
+        jobs.iter().any(|(serial, _)| original.contains(serial))
+    }).unwrap_or_else(|e| e.into_inner());
+    let pending = way.iter().filter(|(serial, _)| original.contains(serial)).count();
+    (original.len() - pending, pending)
+}
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
@@ -379,6 +388,23 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_counts_only_uploads_present_at_entry() {
+        let jobs = Mutex::new(vec![(1, ())]);
+        let landed = Condvar::new();
+        let way = jobs.lock().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut pending = jobs.lock().unwrap();
+                pending.clear();
+                pending.push((2, ()));
+                landed.notify_all();
+            });
+            assert_eq!(wait_for_current(way, &landed, std::time::Duration::from_secs(2)), (1, 0));
+        });
+        assert_eq!(wait_for_current(jobs.lock().unwrap(), &landed, std::time::Duration::ZERO), (0, 1));
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
