@@ -204,9 +204,11 @@ speed, in the picture and in simply being able to play it:
 - **Open water with its own light.** The two tiled water transmission programs
   run by default again. Leaving them out left their transmission UAV at zero,
   so steep-angle water went black when the sky's Fresnel reflection faded.
-  That wave-wide form is slower and can leave dark tiles; this is a correctness
-  trade-off, not a performance claim. `VICTORY_WATER_LIGHT=0` restores the old
-  omission for a performance experiment only.
+  Their wave-wide form is slower; the Wave32 tile-list slot overwrite that
+  left dark rectangles is corrected on 32-lane hosts by
+  `emit/water_tile_slots.rs` (`VICTORY_WATER_TILE_SLOTS=0` gives the old code).
+  `VICTORY_WATER_LIGHT=0` restores the old omission for a performance
+  experiment only.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
