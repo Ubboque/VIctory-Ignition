@@ -102,6 +102,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_GPU_DETILE_TRIM", "1"),
     ("VICTORY_GPU_DETILE_SMALL_MB", "64"),
     ("VICTORY_GPU_DETILE_TRIM_S", "20"),
+    // Skip synchronous MakeResident / map-fence waits on new allocations
+    ("VICTORY_WAIT_RESIDENT", "0"),
     // Pipeline compilation & smooth transition budgets
     ("VICTORY_PIPELINE_WAIT_MS", "15"),
     ("VICTORY_SCREEN_WAIT_MS", "80"),
