@@ -907,6 +907,23 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Whole-memory looks kept after a picked texture is found changed through
+/// an aliased view. Each quiet look ages it; after this many quiet looks the
+/// slot goes back to the cheap three-window fingerprint.
+const HOT_RECHECK_LOOKS: u8 = 3;
+
+/// Reads a slot with the fingerprint its recheck was stored with. A hot slot
+/// must be compared with its whole-memory baseline: comparing a whole-memory
+/// look with the short fingerprint from the upload would find a change every
+/// time and upload the texture again on every look.
+fn recheck_look(at: u64, len: u64, hot: u8, short: u64, whole: u64) -> (u64, u64) {
+    if hot > 0 && whole != 0 {
+        (crate::texture::fingerprint_whole(at, len), whole)
+    } else {
+        (crate::texture::fingerprint(at, len), short)
+    }
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -1070,8 +1087,8 @@ impl Tells<'_> {
         if !queue_batch() {
             rest(0, || match what {
                 Told::Done(again) => host.texture_slot_done(index, write, again),
-                Told::Recheck(due, at, print, looks, uploaded) => {
-                    host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
+                Told::Recheck(due, at, print, looks, uploaded, hot, whole) => {
+                    host.texture_slot_recheck(index, write, due, at, print, looks, uploaded, hot, whole);
                 }
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
@@ -3417,11 +3434,16 @@ impl State {
             // only a changed texture is uploaded again.
             // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
             // One found changed by such a look is looked at in the next frame
-            // again: the textures left that change unnoticed are ones the
-            // title paints all the time through another view of their pages
-            // (all their blocks are shown at other addresses too), and each
-            // was shown four frames late, over and over.
+            // again. If its pages are also shown at other addresses, the
+            // title can keep painting it through one of those views, where
+            // the descriptor guard cannot see the write and the 48 KiB look
+            // misses most of it; such a slot is watched with an every-byte
+            // fingerprint for a few frames instead of being left to the
+            // long, then finished, schedule.
             let mut again_in = RECHECK_FRAMES[0];
+            // The next upload's hot state: set when this look finds an
+            // aliased write, kept while the texture stays hot.
+            let mut hot = 0u8;
             // What the queue knew of it when the slots due were taken, while
             // its marks say it holds the write handed out still; else (or with
             // `VICTORY_QUEUE_BATCH=0`) asked now.
@@ -3429,25 +3451,39 @@ impl State {
                 knew if queue_batch() && host.texture_slot_write(index) == Some(write) => knew,
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
-            if let Some((at, len, print, looks, uploaded)) = checked {
-                let looked = timed(0, || crate::texture::fingerprint(at, len));
-                if looked == print {
+            if let Some((at, len, print, looks, uploaded, checked_hot, whole)) = checked {
+                // A whole baseline with no hot count is never used; read with
+                // the short fingerprint in that case.
+                let active_hot = if whole != 0 { checked_hot } else { 0 };
+                let (looked, baseline) = timed(0, || recheck_look(at, len, active_hot, print, whole));
+                if looked == baseline {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
-                        None => Told::Done(None),
-                    });
+                    if active_hot > 0 && active_hot < HOT_RECHECK_LOOKS {
+                        // A quiet frame is not proof the title has stopped
+                        // painting through the other view.
+                        tells.tell(
+                            index,
+                            write,
+                            Told::Recheck(frame + 1, (at, len), print, looks, uploaded, active_hot + 1, whole),
+                        );
+                    } else {
+                        tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                            Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded, 0, 0),
+                            None => Told::Done(None),
+                        });
+                    }
                     continue;
                 }
-                if recheck_soon() {
+                // Whether its pages are the title's at other addresses too:
+                // what is written there is told of there alone.
+                let elsewhere = timed(2, || crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize));
+                hot = if active_hot > 0 || !elsewhere.is_empty() { 1 } else { 0 };
+                if recheck_soon() || hot > 0 {
                     again_in = 1;
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
-                    // Whether its pages are the title's at other addresses
-                    // too: what is written there is told of there alone.
-                    let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
                     let first = heap.handle(index).and_then(crate::descriptor::view).map_or(0, |view| match view {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
@@ -3661,10 +3697,16 @@ impl State {
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = rest(2, || {
                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    memory.map(|(at, len)| {
+                        let print = crate::texture::fingerprint(at, len);
+                        let whole = if hot > 0 { crate::texture::fingerprint_whole(at, len) } else { 0 };
+                        (at, len, print, whole)
+                    })
                 });
                 tells.tell(index, write, match memory {
-                    Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                    Some((at, len, print, whole)) => {
+                        Told::Recheck(frame + again_in, (at, len), print, 0, frame, hot, whole)
+                    }
                     None => Told::Done(again),
                 });
                 continue;
@@ -3784,7 +3826,11 @@ impl State {
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let memory = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
-                memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                memory.map(|(at, len)| {
+                    let print = crate::texture::fingerprint(at, len);
+                    let whole = if hot > 0 { crate::texture::fingerprint_whole(at, len) } else { 0 };
+                    (at, len, print, whole)
+                })
             });
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
@@ -3797,7 +3843,9 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             tells.tell(index, write, match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                Some((at, len, print, whole)) => {
+                    Told::Recheck(frame + again_in, (at, len), print, 0, frame, hot, whole)
+                }
                 None => Told::Done(again),
             });
         }
@@ -6179,7 +6227,24 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{recheck_look, staging_budget_per_frame};
+
+    /// A hot slot is compared with its whole-memory baseline, not with the
+    /// short fingerprint from the upload: the two never match, and a texture
+    /// that has not changed must not be uploaded again on every look.
+    #[test]
+    fn a_hot_recheck_uses_the_whole_baseline() {
+        let bytes = vec![7u8; 1 << 20];
+        let at = bytes.as_ptr() as u64;
+        let len = bytes.len() as u64;
+        let short = crate::texture::fingerprint(at, len);
+        let whole = crate::texture::fingerprint_whole(at, len);
+        assert_ne!(short, whole);
+        assert_eq!(recheck_look(at, len, 1, short, whole), (whole, whole));
+        assert_eq!(recheck_look(at, len, 0, short, whole), (short, short));
+        // No whole baseline: the short one is still safe to compare with.
+        assert_eq!(recheck_look(at, len, 1, short, 0), (short, short));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

@@ -1057,9 +1057,12 @@ struct Waiting {
     mapped: u64,
     /// For a slot uploaded whole and looked at again
     /// ([`TextureQueue::recheck`]): where its memory is (address, bytes),
-    /// the fingerprint it had at the upload, how many looks found it
-    /// unchanged, and the frame of the upload. A fingerprint of 0: none.
-    checked: (u64, u64, u64, u8, u64),
+    /// the short fingerprint it had at the upload, how many looks found it
+    /// unchanged, the frame of the upload, how many unchanged whole-memory
+    /// looks it has had since an aliased write (0: not watched), and the
+    /// whole-memory fingerprint used while it is hot (0: not watched). A
+    /// fingerprint of 0: none.
+    checked: Checked,
 }
 
 /// Which title slots the queue of textures picked by index holds, readable
@@ -1219,7 +1222,7 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0, 0, 0) });
     }
 
     fn remove(&mut self, index: u32) {
@@ -1280,9 +1283,11 @@ impl TextureQueue {
 }
 
 /// What [`TextureQueue::recheck`] noted of a slot uploaded whole: where its
-/// memory is (address, bytes), its fingerprint, the looks that found it
-/// unchanged, the frame of the upload.
-pub(crate) type Checked = (u64, u64, u64, u8, u64);
+/// memory is (address, bytes), its short fingerprint, the looks that found it
+/// unchanged, the frame of the upload, the whole-memory looks since an aliased
+/// write (0: watched with the short fingerprint only), and the whole-memory
+/// fingerprint to compare while it is hot (0: not hot).
+pub(crate) type Checked = (u64, u64, u64, u8, u64, u8, u64);
 
 /// What the pass over textures picked by index found of a slot it took, as
 /// told to the queue ([`HostHeap::texture_slots_told`]).
@@ -1292,8 +1297,10 @@ pub(crate) enum Told {
     /// `.0` with `.1` bytes of its memory there, or not until written.
     Done(Option<(u64, u64)>),
     /// Uploaded whole, looked at again ([`HostHeap::texture_slot_recheck`]):
-    /// from frame, memory (address, bytes), fingerprint, looks, upload frame.
-    Recheck(u64, (u64, u64), u64, u8, u64),
+    /// from frame, memory (address, bytes), short fingerprint, looks, upload
+    /// frame, whole-memory looks since an aliased write (0: short
+    /// fingerprints), and the whole fingerprint to compare while hot.
+    Recheck(u64, (u64, u64), u64, u8, u64, u8, u64),
     /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
     Later(u64, u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
@@ -1402,20 +1409,32 @@ impl TextureQueue {
     }
 
     /// Slot `index` was uploaded whole from memory `at` (address, bytes)
-    /// with fingerprint `print`: looked at again from frame `due`, for a
-    /// title that fills a texture's memory after it wrote the view (the
-    /// `looks`-th such look; `uploaded` is the upload's frame).
+    /// with short fingerprint `print` and whole fingerprint `whole`: looked at
+    /// again from frame `due`, for a title that fills a texture's memory after
+    /// it wrote the view (the `looks`-th such look; `uploaded` is the upload's
+    /// frame). `hot` whole-memory looks remain after an aliased write.
     #[allow(clippy::too_many_arguments)]
-    fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
+    fn recheck(
+        &mut self,
+        index: u32,
+        write: u64,
+        due: u64,
+        at: (u64, u64),
+        print: u64,
+        looks: u8,
+        uploaded: u64,
+        hot: u8,
+        whole: u64,
+    ) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
-            w.checked = (at.0, at.1, print, looks, uploaded);
+            w.checked = (at.0, at.1, print, looks, uploaded, hot, whole);
         }
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    fn checked(&self, index: u32) -> Option<Checked> {
         self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
     }
 
@@ -1427,7 +1446,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0, 0, 0) });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2461,9 +2480,9 @@ impl HostHeap {
                         None => textures.done(index, write),
                     }
                 }
-                Told::Recheck(due, at, print, looks, uploaded) => {
+                Told::Recheck(due, at, print, looks, uploaded, hot, whole) => {
                     textures.note_served(index, write, frame);
-                    textures.recheck(index, write, due, at, print, looks, uploaded);
+                    textures.recheck(index, write, due, at, print, looks, uploaded, hot, whole);
                 }
                 Told::Later(at, most) => textures.later(index, write, at, most),
                 Told::Held(due) => textures.hold(index, write, due),
@@ -2517,14 +2536,16 @@ impl HostHeap {
         print: u64,
         looks: u8,
         uploaded: u64,
+        hot: u8,
+        whole: u64,
     ) {
         let mut textures = self.queue(super::queue_site::TELL);
         textures.note_served(index, write, crate::frame::current());
-        textures.recheck(index, write, due, at, print, looks, uploaded);
+        textures.recheck(index, write, due, at, print, looks, uploaded, hot, whole);
     }
 
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
+    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<Checked> {
         self.queue(super::queue_site::TELL).checked(index)
     }
 
@@ -6548,7 +6569,7 @@ mod tests {
         let (w1, w2) = (write(&q, 1), write(&q, 2));
         // Slot 1 uploaded whole at frame 10, looked at again from frame 14;
         // slot 2's memory not there at frame 10.
-        q.recheck(1, w1, 14, (0x1_0000, 4096), 7, 0, 10);
+        q.recheck(1, w1, 14, (0x1_0000, 4096), 7, 0, 10, 0, 0);
         q.later(2, w2, 10, 4);
         let c = q.census(20);
         assert_eq!((c[2], c[5]), (1, 1));
@@ -6960,7 +6981,7 @@ mod tests {
         }
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w31 = write(&q, 31);
-        q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2);
+        q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2, 0, 0);
         let w32 = write(&q, 32);
         q.later(32, w32, 2, 4);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(100);
@@ -6972,6 +6993,20 @@ mod tests {
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
         assert_eq!((order.len(), known.len()), (1, 1));
+    }
+
+    /// The whole-memory look count travels with the slot, so a re-upload
+    /// after an aliased write does not forget that the texture is hot.
+    #[test]
+    fn a_hot_look_is_kept_with_the_slot() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false);
+        let write = q.slots.get(&1).unwrap().write;
+        q.recheck(1, write, 2, (0x1000, 4096), 7, 0, 1, 2, 99);
+        assert_eq!(q.checked(1), Some((0x1000, 4096, 7, 0, 1, 2, 99)));
+        q.recheck(1, write, 3, (0x1000, 4096), 8, 0, 1, 0, 0);
+        assert_eq!(q.checked(1).unwrap().5, 0);
+        assert_eq!(q.checked(1).unwrap().6, 0);
     }
 
     /// What the pass tells of several slots under one take of the lock ends
@@ -6993,7 +7028,7 @@ mod tests {
         let what = [
             (0, Told::Done(None)),
             (1, Told::Done(Some((12, 4096)))),
-            (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10)),
+            (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10, 0, 0)),
             (3, Told::Later(10, 4)),
             (4, Told::Held(30)),
             // A write the queue does not hold any more: dropped.
@@ -7004,7 +7039,7 @@ mod tests {
         assert!(told.is_empty());
         b.texture_slot_done(0, w(0), None);
         b.texture_slot_done(1, w(1), Some((12, 4096)));
-        b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10);
+        b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10, 0, 0);
         b.texture_slot_later(3, w(3), 10, 4);
         b.texture_slot_held(4, w(4), 30);
         b.texture_slot_done(5, 0, None);
@@ -7048,7 +7083,7 @@ mod tests {
         let w2 = write(&q, 2);
         q.later(2, w2, 4, 4);
         q.partly(2, w2, 6, 4096);
-        q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6);
+        q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6, 0, 0);
         q.hold(2, w2, 9);
         assert_eq!(marks.get(2), Some(w2));
         q.remove(2);

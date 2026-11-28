@@ -2043,6 +2043,33 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     u64::from_le_bytes(first) | 1
 }
 
+/// An every-byte fingerprint of `[at, at + len)`, never 0. A picked texture
+/// whose pages the title also shows at other addresses can be painted through
+/// one of those views: the 48 KiB [`fingerprint`] misses most of that write,
+/// so a slot known to be aliased is watched with this instead.
+pub(crate) fn fingerprint_whole(at: u64, len: u64) -> u64 {
+    const CHUNK: usize = 64 << 10;
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut print = 0u128;
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        read.resize(CHUNK, 0);
+        let mut from = 0usize;
+        let len = len as usize;
+        while from < len {
+            let bytes = (len - from).min(CHUNK);
+            read[..bytes].fill(0);
+            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
+            from += bytes;
+        }
+    });
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
+}
+
 /// Whether a title texture has a staging buffer: a list recorded its
 /// upload, and the lists that sample it check it at submission.
 /// For the frame listing: whether a list has uploaded `resource`'s staging
@@ -2829,6 +2856,23 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    /// The short fingerprint only reads three windows; an aliased write in
+    /// between must still be seen by the whole one.
+    #[test]
+    fn a_whole_fingerprint_sees_a_write_the_short_look_misses() {
+        let len = 3 << 20;
+        let mut bytes = vec![0u8; len];
+        let at = bytes.as_ptr() as u64;
+        let before = super::fingerprint(at, len as u64);
+        let whole = super::fingerprint_whole(at, len as u64);
+        assert_ne!(before, 0);
+        assert_ne!(whole, 0);
+        assert_ne!(before, whole);
+        bytes[len / 4] = 0x5a;
+        assert_eq!(super::fingerprint(at, len as u64), before);
+        assert_ne!(super::fingerprint_whole(at, len as u64), whole);
     }
 
     /// What a texture met for the first time costs, by step, in
