@@ -88,9 +88,23 @@ const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
-        && victory_shader::emit::host_settings()[0] == 32
-        && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
+    water_light_left_out_with(
+        *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1")),
+        victory_shader::emit::host_settings()[0],
+        shaders,
+    )
+}
+
+/// The omission as a function of the two things that decide it, so a test can
+/// check its scope without changing a process-wide switch or the host's wave
+/// width. Only the two named programs, only on a host of 32-lane waves, and
+/// only until `VICTORY_WATER_LIGHT=1` asks for them.
+fn water_light_left_out_with(asked: bool, lanes: u32, shaders: &[Arc<Shader>]) -> bool {
+    !asked
+        && lanes == 32
+        && shaders
+            .iter()
+            .any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
 #[derive(Clone, Copy)]
@@ -969,5 +983,41 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &early_screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_world));
+    }
+
+    #[cfg(windows)]
+    fn hashed(hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage: "compute",
+            hash: hash.to_owned(),
+            container: vec![0; 16],
+            ambient: None,
+            translated: OnceLock::new(),
+        })
+    }
+
+    /// The water's tiled light is left out only on a host of 32-lane waves,
+    /// only for its two programs, and only until asked for. A different
+    /// program in the same listing must not be mistaken for it.
+    #[cfg(windows)]
+    #[test]
+    fn water_light_omission_is_narrow() {
+        let water = WATER_LIGHT.iter().map(|h| hashed(h)).collect::<Vec<_>>();
+        let other = hashed("0123456789abcdef");
+        assert!(water_light_left_out_with(false, 32, &water[..1]));
+        assert!(water_light_left_out_with(false, 32, &water[1..]));
+        assert!(water_light_left_out_with(
+            false,
+            32,
+            &[other.clone(), water[0].clone()]
+        ));
+        assert!(!water_light_left_out_with(
+            false,
+            32,
+            std::slice::from_ref(&other)
+        ));
+        assert!(!water_light_left_out_with(false, 64, &water));
+        assert!(!water_light_left_out_with(false, 0, &water));
+        assert!(!water_light_left_out_with(true, 32, &water));
     }
 }

@@ -695,6 +695,28 @@ pub(crate) fn note_miss(note: MissNote) {
     );
 }
 
+/// The twelve root constants [`after`] gives the stand-in's shaders. Kept on
+/// its own so a test can name the depth and surface flags without a device:
+/// word 4 is negative for linear view-space depth, word 0 negative for the
+/// alpha layer of a reflection, and words 6-7 are the depth's dimensions.
+fn constants(role: Role, views: &Views, level: f32, constant: f32) -> [u32; 12] {
+    let [strength, radius] = shade();
+    let signed_level = if role == Role::Miss && views.alpha_surface { -level } else { level };
+    let near = if views.linear_depth { -0.1 } else { 0.1 };
+    let floats = [signed_level, constant, strength, radius, near, 0.45];
+    let mut words = [0u32; 12];
+    for (to, v) in words.iter_mut().zip(floats) {
+        *to = v.to_bits();
+    }
+    words[6] = views.depth_size[0];
+    words[7] = views.depth_size[1];
+    words[8] = 0.04f32.to_bits();
+    words[9] = 4.0f32.to_bits();
+    words[10] = air().to_bits();
+    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
@@ -733,20 +755,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
-    let [strength, radius] = shade();
-    let signed_level = if role == Role::Miss && views.alpha_surface { -level } else { level };
-    let near = if views.linear_depth { -0.1 } else { 0.1 };
-    let floats = [signed_level, constant, strength, radius, near, 0.45];
-    let mut words = [0u32; 12];
-    for (to, v) in words.iter_mut().zip(floats) {
-        *to = v.to_bits();
-    }
-    words[6] = views.depth_size[0];
-    words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
-    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    let words = constants(role, views, level, constant);
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -870,6 +879,56 @@ mod tests {
         }
         // Where the title's light is above the estimate nothing changes.
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    fn views(linear_depth: bool, alpha_surface: bool) -> Views {
+        let none = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 };
+        Views {
+            image: none,
+            depth: none,
+            size: [1920, 1080],
+            slices: 1,
+            depth_size: [3840, 2160],
+            linear_depth,
+            alpha_surface,
+        }
+    }
+
+    /// The stand-in tells its shader how to read the depth by the sign of
+    /// word 4: linear view-space depth in metres is negative, a reversed-Z
+    /// ratio is positive. The depth's own size goes in words 6 and 7, so a
+    /// full-res depth behind a half-res rays' image addresses correctly.
+    #[test]
+    fn reflection_fallback_flags_the_depth_it_reads() {
+        let words = constants(Role::Miss, &views(true, false), 0.8, 0.25);
+        assert_eq!(f32::from_bits(words[4]), -0.1);
+        assert_eq!((words[6], words[7]), (3840, 2160));
+        assert_eq!(f32::from_bits(words[1]), 0.25);
+        let words = constants(Role::Miss, &views(false, false), 0.8, 0.25);
+        assert_eq!(f32::from_bits(words[4]), 0.1);
+    }
+
+    /// Only a reflection's alpha layer negates the share: the stand-in's
+    /// shader reads `level < 0` as "cap sky cubemap reflections, leave
+    /// outdoor wakes alone". A diffuse or air pass keeps a positive share.
+    #[test]
+    fn reflection_fallback_negates_only_the_miss_alpha_share() {
+        assert_eq!(
+            f32::from_bits(constants(Role::Miss, &views(false, true), 0.8, 0.0)[0]),
+            -0.8
+        );
+        assert_eq!(
+            f32::from_bits(constants(Role::Miss, &views(false, false), 0.8, 0.0)[0]),
+            0.8
+        );
+        assert_eq!(
+            f32::from_bits(constants(Role::Resolve, &views(false, true), 0.8, 0.0)[0]),
+            0.8
+        );
+        assert_eq!(
+            f32::from_bits(constants(Role::Air, &views(false, true), 0.8, 0.0)[0]),
+            0.8
+        );
     }
 
     /// The passes compile with the system's compiler and the host takes them.
