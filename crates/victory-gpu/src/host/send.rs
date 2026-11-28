@@ -120,11 +120,19 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() || crate::residency::tight_host_ram() {
-        256 << 20
+    if crate::residency::pressured() || crate::residency::critical_commit() {
+        16 << 20
+    } else if on_card() || crate::residency::tight_host_ram() {
+        48 << 20
     } else {
         768 << 20
     }
+}
+
+/// Releases all idle upload buffers cached in [`SPARE`] when host memory is pressured.
+pub(super) fn trim_spare() {
+    let freed = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(freed);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

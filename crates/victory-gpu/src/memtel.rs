@@ -92,21 +92,84 @@ pub(crate) fn by_site() -> Vec<(String, u64, u64)> {
     out
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProcessMemSnapshot {
+    /// OS Committed Memory (`PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`) in bytes.
+    pub committed_bytes: u64,
+    /// Physical RAM Working Set (`PROCESS_MEMORY_COUNTERS_EX::WorkingSetSize`) in bytes.
+    pub working_set_bytes: u64,
+    /// Cumulative OS page faults (`PageFaultCount`).
+    pub page_faults: u32,
+    /// Delta page faults since previous snapshot.
+    pub page_fault_delta: u32,
+    /// Page fault rate (`faults/sec`) over the elapsed window.
+    pub page_faults_per_sec: u64,
+}
+
+fn compute_fault_delta(prev_faults: Option<u32>, cur_faults: u32, elapsed_ms: u64) -> (u32, u64) {
+    let Some(prev) = prev_faults else {
+        return (0, 0);
+    };
+    let delta = cur_faults.wrapping_sub(prev);
+    let rate = if elapsed_ms > 0 {
+        u64::from(delta).saturating_mul(1000) / elapsed_ms
+    } else {
+        0
+    };
+    (delta, rate)
+}
+
+pub(crate) fn query_process_mem(prev_faults: Option<u32>, elapsed_ms: u64) -> ProcessMemSnapshot {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: zeroed POD struct with `cb` initialized to `PROCESS_MEMORY_COUNTERS_EX`.
+    let mut pmc_ex: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    pmc_ex.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: current process handle and sized struct cast to base `PROCESS_MEMORY_COUNTERS`.
+    unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut pmc_ex as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            pmc_ex.cb,
+        );
+    }
+    let committed = if pmc_ex.PrivateUsage != 0 {
+        pmc_ex.PrivateUsage as u64
+    } else {
+        pmc_ex.PagefileUsage as u64
+    };
+    let (delta, rate) = compute_fault_delta(prev_faults, pmc_ex.PageFaultCount, elapsed_ms);
+    ProcessMemSnapshot {
+        committed_bytes: committed,
+        working_set_bytes: pmc_ex.WorkingSetSize as u64,
+        page_faults: pmc_ex.PageFaultCount,
+        page_fault_delta: delta,
+        page_faults_per_sec: rate,
+    }
+}
+
 /// Logs the process memory and D3D12 buffer breakdown at most every 15 seconds.
+/// Reports OS Committed Memory, Physical Working Set, Dedicated VRAM, and Shared
+/// GPU Memory strictly separately without double-counting system-RAM D3D12 heaps.
 pub(crate) fn log_due() {
     static LAST: AtomicU64 = AtomicU64::new(0);
+    static PREV_FAULTS: AtomicU64 = AtomicU64::new(u64::MAX);
     let now = crate::host::now_ms();
     let last = LAST.load(Relaxed);
     if now < last + 15_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    let mut pmc = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-    // SAFETY: current process handle and sized struct.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    let elapsed_ms = if last == 0 { 0 } else { now.saturating_sub(last) };
+    let prev_f = {
+        let raw = PREV_FAULTS.load(Relaxed);
+        (raw != u64::MAX).then_some(raw as u32)
+    };
+    let snap = query_process_mem(prev_f, elapsed_ms);
+    PREV_FAULTS.store(u64::from(snap.page_faults), Relaxed);
+
     // SAFETY: sized struct.
     let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
@@ -125,18 +188,23 @@ pub(crate) fn log_due() {
     let sites: Vec<String> = by_site().iter().take(14).map(|(s, b, n)| format!("{s} {} MB/{n}", mb(*b))).collect();
 
     tracing::info!(
-        "memory minute: private {} MB, working set {} MB, PC free {} MB, commit_left {} MB; \
-         card {} of {} MB, shared {} MB; host_tex {} ({} MB), pool_tex {} MB, pool_stage {} MB; \
+        "memory minute [non-additive]: os_committed {} MB, phys_working_set {} MB, page_faults {} (+{} delta, {}/s), PC_free_ram {} MB, commit_headroom {} MB | \
+         dedicated_vram {} / {} MB, shared_gpu_mem {} / {} MB (subset of os_committed) | \
+         subsystems: host_tex {} ({} MB), pool_tex {} MB, pool_stage {} MB; \
          staging {} ({} MB, {} kept); detile raw {}/{} MB card {}/{} MB (cpu {}); \
          scratch {} chunks ({} MB, spare {} chunks {} MB), list_other {} MB; \
-         our_d3d12: {} MB upload ({}) + {} MB shared ({}) + {} MB gpu_upload ({}), untracked_shared {} MB",
-        mb(pmc.PagefileUsage as u64),
-        mb(pmc.WorkingSetSize as u64),
+         our_d3d12: {} MB upload ({}) + {} MB shared ({}) + {} MB gpu_upload ({}), driver_shared {} MB",
+        mb(snap.committed_bytes),
+        mb(snap.working_set_bytes),
+        snap.page_faults,
+        snap.page_fault_delta,
+        snap.page_faults_per_sec,
         mb(mem.ullAvailPhys),
         mb(mem.ullAvailPageFile),
         mb(card[1]),
         mb(card[0]),
         mb(card[3]),
+        mb(card[2]),
         host_tex[0],
         mb(host_tex[1]),
         pool_tex,
@@ -210,5 +278,18 @@ mod tests {
         assert_eq!(ALIVE[GPU_UPLOAD].load(Relaxed), before + (128 << 10), "another reference holds it");
         drop(held);
         assert_eq!(ALIVE[GPU_UPLOAD].load(Relaxed), before, "taken off as D3D12 destroys it");
+    }
+
+    #[test]
+    fn process_mem_snapshot_reports_commit_working_set_and_fault_delta_separately() {
+        let snap1 = query_process_mem(None, 0);
+        assert!(snap1.committed_bytes > 0, "OS committed memory must be non-zero");
+        assert!(snap1.working_set_bytes > 0, "Physical working set must be non-zero");
+        assert_eq!(snap1.page_fault_delta, 0);
+        assert_eq!(snap1.page_faults_per_sec, 0);
+
+        let (delta, rate) = compute_fault_delta(Some(1_000), 1_300, 15_000);
+        assert_eq!(delta, 300);
+        assert_eq!(rate, 20);
     }
 }

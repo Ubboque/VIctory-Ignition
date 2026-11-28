@@ -1509,6 +1509,28 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
     }
 }
 
+/// Whether `view` is a sampleable (`Sample*`/`Gather*`) read-only title-filled
+/// texture SRV eligible for Stage 2B sampled-feedback cold eviction. Excludes
+/// buffers, UAVs, host-written render/depth/UAV textures, and integer formats
+/// (`UINT`/`SINT`) accessed exclusively via non-sampled `.Load()`.
+fn is_sampled_evictable_texture(view: &View) -> bool {
+    let srv_fmt = match view {
+        View::Placed(false, resource, d) if resource[0] != 1 => d[0],
+        View::Shader(r, desc) => {
+            let this = *r as crate::object::This;
+            if crate::resource::buffer_bytes(this).is_some() || !crate::resource::title_fills(this) {
+                return false;
+            }
+            desc.as_ref().map_or(0, |d| d[0])
+        }
+        _ => return false,
+    };
+    !matches!(
+        srv_fmt,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64
+    )
+}
+
 /// FirstElement is a 64-bit dword index. Only NumElements can be shortened.
 #[derive(Clone, Copy)]
 struct RawRange {
@@ -1915,12 +1937,21 @@ pub(crate) fn probe_view_limit() {
         } else {
             PORTABLE_VIEWS
         };
+        let fb = crate::feedback::on();
+        let limit = if fb {
+            crate::feedback::set_slot(views - 1);
+            views - 2
+        } else {
+            views - 1
+        };
         tracing::info!(
             views,
+            null_slot = limit,
+            feedback_slot = fb.then_some(views - 1),
             raw_twins = twins,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
-        victory_shader::emit::set_view_heap_limit(views - 1);
+        victory_shader::emit::set_view_heap_limit(limit);
     });
 }
 
@@ -2003,6 +2034,7 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
+        let fb_slot = if sampler { None } else { crate::feedback::slot() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
@@ -2013,7 +2045,8 @@ impl HostHeap {
                 }
             }
         } else {
-            let size = if raw == 0 { null + 1 } else { 2 * raw };
+            let min_size = (null + 1).max(fb_slot.map_or(0, |s| s + 1));
+            let size = if raw == 0 { min_size } else { 2 * raw };
             let fitted = if count + extra <= null {
                 count
             } else {
@@ -2113,8 +2146,62 @@ impl HostHeap {
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
+        if let Some(slot) = fb_slot {
+            h.bind_feedback_uav(slot, size);
+        }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
+    }
+
+    /// Binds the Stage 2B sampled-slot feedback `RWByteAddressBuffer` UAV (or a
+    /// safe null raw UAV fallback) directly at `slot`, outside title/dynamic `kept` ranges.
+    fn bind_feedback_uav(&self, slot: u32, max_slots: u32) {
+        let Some(host) = host() else { return };
+        if let Some((gpu_uav, bytes)) = crate::feedback::ensure_gpu(max_slots) {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: (bytes / 4).max(1) as u32,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: `slot < size` in our view heap and `gpu_uav` is held statically by `feedback::STATE`.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    &gpu_uav,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    self.cpu(slot),
+                );
+            }
+        } else {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 1,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: `slot < size` in our view heap; null resource creates a safe dropped-write raw UAV.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    self.cpu(slot),
+                );
+            }
+        }
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
@@ -3161,6 +3248,86 @@ impl HostHeap {
             }
         }
         evicted.len()
+    }
+
+    /// Lock-free read of the `(generation << 32 | view_idx)` key currently built at `index`.
+    pub(crate) fn made_key(&self, index: u32) -> u64 {
+        self.made.get(index).unwrap_or(0)
+    }
+
+    fn has_pending_flip_for_slot(&self, index: u32) -> bool {
+        let own = std::ptr::from_ref(self) as usize;
+        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.iter().any(|p| p.flip.heap == own && p.flip.index == index) {
+                return true;
+            }
+        }
+        let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        flips.iter().any(|f| f.heap == own && f.index == index)
+    }
+
+    /// Applies one fence-completed Stage 2B sample-feedback epoch:
+    /// - wakes unmade slots whose sample bit fired;
+    /// - unmakes cold sampled read-only title-filled texture SRV slots after
+    ///   re-verifying descriptor generation (`expected_key`) under `made.lock`;
+    /// - unmakes non-tabled slots whose title descriptor was zeroed.
+    pub(crate) fn reclaim_feedback_epoch(
+        &self,
+        heap: &super::Heap,
+        plan: &crate::feedback::EpochPlan,
+        frame: u64,
+    ) -> [usize; 3] {
+        if self.sampler {
+            return [0, 0, 0];
+        }
+        let woken = if !plan.wake_unmade.is_empty() {
+            self.promote_zone_slots(heap, &plan.wake_unmade, frame)
+        } else {
+            0
+        };
+
+        let mut cold_evicted = Vec::new();
+        let mut zeroed_evicted = Vec::new();
+
+        for &(slot, expected_key) in &plan.cold_candidates {
+            if slot >= self.count || expected_key == 0 || self.tabled_lately(slot, frame) {
+                continue;
+            }
+            if self.has_pending_flip_for_slot(slot) {
+                continue;
+            }
+            let current_record = heap.handle(slot).map_or(0, record_key);
+            let _made = self.made.lock(slot);
+            if self.made.get(slot) != Some(expected_key) {
+                continue;
+            }
+            if current_record == 0 {
+                self.unmake(slot);
+                zeroed_evicted.push(slot);
+                continue;
+            }
+            if current_record != expected_key {
+                continue;
+            }
+            let Some(view) = view_at(expected_key as u32, (expected_key >> 32) as u32) else {
+                self.unmake(slot);
+                zeroed_evicted.push(slot);
+                continue;
+            };
+            if is_sampled_evictable_texture(&view) {
+                self.unmake(slot);
+                cold_evicted.push(slot);
+            }
+        }
+
+        if !cold_evicted.is_empty() || !zeroed_evicted.is_empty() {
+            let mut q = self.queue(super::queue_site::STALE);
+            for &slot in cold_evicted.iter().chain(zeroed_evicted.iter()) {
+                q.remove(slot);
+            }
+        }
+        [cold_evicted.len(), zeroed_evicted.len(), woken]
     }
 
     /// Makes the slots whose new view's upload has run

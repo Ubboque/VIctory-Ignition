@@ -94,15 +94,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_POOL_SMALL", "0"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
-    // Stage 2A: GPU texture detiling + automatic ring trimming for 16 GB hosts
+    // Stage 2A + 2B: GPU texture detiling + sampled descriptor feedback + 16 GB ring trimming
     ("VICTORY_GPU_DETILE", "1"),
     ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_SAMPLE_FEEDBACK", "1"),
     ("VICTORY_GPU_DETILE_VERIFY", "25"),
-    ("VICTORY_GPU_DETILE_RAW_MB", "512"),
-    ("VICTORY_GPU_DETILE_OUT_MB", "512"),
+    ("VICTORY_GPU_DETILE_RAW_MB", "256"),
+    ("VICTORY_GPU_DETILE_OUT_MB", "256"),
     ("VICTORY_GPU_DETILE_TRIM", "1"),
     ("VICTORY_GPU_DETILE_SMALL_MB", "64"),
-    ("VICTORY_GPU_DETILE_TRIM_S", "20"),
+    ("VICTORY_GPU_DETILE_TRIM_S", "10"),
     // Skip synchronous MakeResident / map-fence waits on new allocations
     ("VICTORY_WAIT_RESIDENT", "0"),
     // Pipeline compilation, Stage 3 loading readiness & predictive open-world zones

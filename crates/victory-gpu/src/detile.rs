@@ -498,8 +498,10 @@ fn make() -> windows::core::Result<State> {
         })?;
         (root, pso)
     };
-    let raw_size = mb("VICTORY_GPU_DETILE_RAW_MB", 256, 32, 2048);
-    let (raw, raw_data, out, out_size) = make_rings(raw_size, mb("VICTORY_GPU_DETILE_OUT_MB", 192, 32, 1024))?;
+    let default_raw = if crate::residency::tight_host_ram() { 192 } else { 256 };
+    let default_out = if crate::residency::tight_host_ram() { 160 } else { 192 };
+    let raw_size = mb("VICTORY_GPU_DETILE_RAW_MB", default_raw, 32, 2048);
+    let (raw, raw_data, out, out_size) = make_rings(raw_size, mb("VICTORY_GPU_DETILE_OUT_MB", default_out, 32, 1024))?;
     let table_size = mb("VICTORY_GPU_DETILE_TABLE_MB", 32, 4, 256);
     let (tables, table_data) = host.upload_buffer(table_size).ok_or_else(empty)?;
     crate::host::name(&tables, || "detile: tables".into());

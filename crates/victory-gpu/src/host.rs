@@ -2409,6 +2409,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
+                } else if crate::residency::pressured() {
+                    SPARE_MOST.min(16 << 20)
                 } else if crate::residency::tight_host_ram() {
                     SPARE_MOST.min(32 << 20)
                 } else {
@@ -2454,8 +2456,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// Bytes of spare scratch chunks freed by [`allocator_trim`] since startup.
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// Drops spare scratch, send-up, and CPU snapshot buffers kept idle when host memory is pressured.
 fn trim_spare_chunks() {
+    send::trim_spare();
+    crate::shadow::trim_snapshot_pool();
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
@@ -6733,17 +6737,21 @@ impl Host {
         }
     }
 
-    /// 1-descriptor shader-visible CBV/SRV/UAV fallback heap for directly-indexed root signatures.
+    /// Shader-visible CBV/SRV/UAV fallback heap for directly-indexed root signatures
+    /// (extended with a null raw UAV at `feedback::slot()` when Stage 2B feedback is on).
     pub(crate) fn fallback_view_heap(&self) -> Option<&ID3D12DescriptorHeap> {
         self.fallback_view
             .get_or_init(|| {
-                // SAFETY: plain 1-descriptor shader-visible heap + null SRV initialization.
+                crate::descriptor::host::probe_view_limit();
+                let fb_slot = crate::feedback::slot();
+                let total = fb_slot.map_or(1, |s| s + 1);
+                // SAFETY: plain shader-visible heap + null SRV/UAV initialization.
                 unsafe {
                     let heap: ID3D12DescriptorHeap = self
                         .device
                         .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                            NumDescriptors: 1,
+                            NumDescriptors: total,
                             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                             NodeMask: 0,
                         })
@@ -6756,11 +6764,65 @@ impl Host {
                             Buffer: D3D12_BUFFER_SRV::default(),
                         },
                     };
-                    self.device.CreateShaderResourceView(
-                        None,
-                        Some(&desc),
-                        heap.GetCPUDescriptorHandleForHeapStart(),
-                    );
+                    let start = heap.GetCPUDescriptorHandleForHeapStart();
+                    let step = self
+                        .device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                        as usize;
+                    if let Some(slot) = fb_slot {
+                        const BLOCK: u32 = 1 << 16;
+                        if let Ok(cpu_block) = self.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            NumDescriptors: BLOCK,
+                            ..Default::default()
+                        }) {
+                            let bstart = cpu_block.GetCPUDescriptorHandleForHeapStart();
+                            self.device.CreateShaderResourceView(None, Some(&desc), bstart);
+                            let mut filled = 1u32;
+                            while filled < BLOCK {
+                                let n = filled.min(BLOCK - filled);
+                                self.device.CopyDescriptorsSimple(
+                                    n,
+                                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: bstart.ptr + filled as usize * step },
+                                    bstart,
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                );
+                                filled += n;
+                            }
+                            let mut done = 0u32;
+                            while done < slot {
+                                let n = BLOCK.min(slot - done);
+                                self.device.CopyDescriptorsSimple(
+                                    n,
+                                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + done as usize * step },
+                                    bstart,
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                );
+                                done += n;
+                            }
+                        } else {
+                            self.device.CreateShaderResourceView(None, Some(&desc), start);
+                        }
+                        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: 1,
+                                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        self.device.CreateUnorderedAccessView(
+                            None::<&ID3D12Resource>,
+                            None::<&ID3D12Resource>,
+                            Some(&uav_desc),
+                            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot as usize * step },
+                        );
+                    } else {
+                        self.device.CreateShaderResourceView(None, Some(&desc), start);
+                    }
                     Some(heap)
                 }
             })
@@ -10572,6 +10634,7 @@ impl Host {
                 (texture, state_u32),
                 composed && overlay.is_some(),
             );
+            let fb_ticket = crate::feedback::record_present_copy(copy, frame);
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10584,6 +10647,8 @@ impl Host {
                     0
                 }
             };
+            let present_fence = if flown != 0 { flown } else { submissions().0 };
+            crate::feedback::note_present_submitted(fb_ticket, present_fence);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -10626,6 +10691,7 @@ impl Host {
             let frame_draws = drawn_now.saturating_sub(LAST_PRESENT_DRAWN.swap(drawn_now, Ordering::Relaxed));
             crate::ready::tick_present(frame, frame_draws);
             crate::zones::tick_present(frame);
+            crate::feedback::tick_present(frame);
             Some(is_black)
         }
     }
