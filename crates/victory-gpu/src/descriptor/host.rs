@@ -2949,6 +2949,36 @@ impl HostHeap {
         after.iter().any(|&(at, _)| at > finished)
     }
 
+    /// Targeted check for [`State::flush_for_bake_slots`]: returns true only if
+    /// one of the sorted `slots` (or `placed_starts`) actually has an in-flight
+    /// GPU flip or view remake waiting on a submission fence.
+    pub(crate) fn needs_gpu_settle_for_slots(&self, slots: &[u32], placed_starts: &[u64]) -> bool {
+        if slots.is_empty() {
+            return false;
+        }
+        let own = std::ptr::from_ref(self) as usize;
+        let finished = crate::host::submissions().1;
+        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.iter().any(|p| p.flip.heap == own && slots.binary_search(&p.flip.index).is_ok()) {
+                return true;
+            }
+        }
+        {
+            let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            if flips.iter().any(|f| f.heap == own && f.after > finished && slots.binary_search(&f.index).is_ok()) {
+                return true;
+            }
+        }
+        if !placed_starts.is_empty() {
+            let after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+            if after.iter().any(|&(at, start)| at > finished && placed_starts.binary_search(&start).is_ok()) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Drains deferred flips still sitting in unsubmitted command lists for
     /// this heap so a decoration bake can mirror them out of `neutral()`.
     /// Entries that cannot be promoted yet (unmapped memory or deferred
@@ -2961,6 +2991,21 @@ impl HostHeap {
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
             pending.drain(..).partition(|p| p.flip.heap == own);
+        *pending = rest;
+        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+        mine
+    }
+
+    /// Drains deferred flips only for sorted `slots` on this heap, leaving
+    /// unrelated streaming flips untouched on their originating lists.
+    pub(crate) fn take_pending_list_flips_for(&self, slots: &[u32]) -> Vec<PendingListFlip> {
+        if slots.is_empty() || PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let own = std::ptr::from_ref(self) as usize;
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
+            pending.drain(..).partition(|p| p.flip.heap == own && slots.binary_search(&p.flip.index).is_ok());
         *pending = rest;
         PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         mine

@@ -696,6 +696,8 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// Microseconds spent preparing synchronous decoration bakes per frame.
+pub(crate) static BAKE_WAIT_US: AtomicU64 = AtomicU64::new(0);
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
 /// the spans and refreshes of their copies, the texture side.
 #[cfg(feature = "diagnostics")]
@@ -704,23 +706,44 @@ pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
 
+fn heap_round() -> u64 {
+    static ROUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ROUND.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_ROUND")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&r| r >= 1)
+            .unwrap_or(64)
+    })
+}
+
 /// Whether the slots looked at again for no write are a part of them at
-/// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
+/// every pass, each slot at every round (`VICTORY_HEAP_SPREAD=0`: all of
 /// them at every sixteenth pass, as before).
 ///
 /// All at once was some 115 ms on a thread that records the frame, every
 /// sixteenth frame (72,000 slots; run record-1: 11 ms a pass in the lines
 /// without such a pass, 22 in those of ten frames with one). A slot is
-/// looked at as often as before.
+/// looked at as often as configured.
 fn heap_spread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_none_or(|v| v != "0"))
 }
 
-/// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+/// Sparse-set storage of the host copy and range each buffer view slot reads
+/// ([`State::heap_buffers`]), so per-frame span aggregation touches only active
+/// buffer slots rather than scanning 800k+ `None` entries.
+struct HeapRanges<T> {
+    slots: Vec<Option<(T, u64, u64)>>,
+    active: Vec<u32>,
+    pos: Vec<u32>,
+}
+
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new(), active: Vec::new(), pos: Vec::new() }
+    }
+}
 
 /// Descriptor-derived references belong to the heap that produced them.
 pub(crate) struct BufferSweep {
@@ -732,30 +755,70 @@ pub(crate) struct BufferSweep {
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
     }
 }
 
 impl<T> HeapRanges<T> {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.active.clear();
+        self.pos.clear();
+    }
+
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
-        let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
+        let idx = slot as usize;
+        if range.is_none() && idx >= self.slots.len() {
             return;
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
+        if idx >= self.slots.len() {
+            self.slots.resize_with(idx + 1, || None);
+            self.pos.resize(idx + 1, u32::MAX);
         }
-        self.0[slot] = range;
+        match range {
+            Some(val) => {
+                if self.pos[idx] == u32::MAX {
+                    self.pos[idx] = self.active.len() as u32;
+                    self.active.push(slot);
+                }
+                self.slots[idx] = Some(val);
+            }
+            None => {
+                self.slots[idx] = None;
+                let p = self.pos[idx];
+                if p != u32::MAX {
+                    self.pos[idx] = u32::MAX;
+                    let removed = self.active.swap_remove(p as usize);
+                    debug_assert_eq!(removed, slot);
+                    if let Some(&moved) = self.active.get(p as usize) {
+                        self.pos[moved as usize] = p;
+                    }
+                }
+            }
+        }
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        let mut i = 0;
+        while i < self.active.len() {
+            let slot = self.active[i];
+            if slot % parts == part {
+                self.slots[slot as usize] = None;
+                self.pos[slot as usize] = u32::MAX;
+                self.active.swap_remove(i);
+                if let Some(&moved) = self.active.get(i) {
+                    self.pos[moved as usize] = i as u32;
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+        self.active.iter().filter_map(|&slot| self.slots[slot as usize].as_ref())
     }
 }
 
@@ -768,7 +831,7 @@ mod heap_range_tests {
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -779,7 +842,7 @@ mod heap_range_tests {
             let part = (pass % HEAP_ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.slots[slot as usize].is_none(), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
@@ -798,7 +861,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -1175,13 +1238,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let spread = heap_spread();
+    let round = if spread { heap_round() } else { HEAP_ROUND };
+    let all = *passes == 0 || (*passes % round == 0 && !spread);
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
-    } else if heap_spread() {
+    } else if spread {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        let (part, parts) = ((*passes % round) as u32, round as u32);
         ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
@@ -2486,26 +2551,63 @@ impl State {
     fn flush_for_bake(
         &self,
         list: &HostList,
+        heap: Option<&crate::descriptor::Heap>,
         host: &crate::descriptor::host::HostHeap,
+        wanted_slots: Option<&[u32]>,
+        bake_ms: u64,
         mut sync: Option<&mut BakeSync>,
     ) {
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-        let drained = crate::texture::ahead::drain();
+        let mut placed_starts = Vec::new();
+        let drained = match (heap, wanted_slots) {
+            (Some(heap), Some(slots)) => {
+                let mut serials = Vec::new();
+                for &index in slots {
+                    let Some(handle) = heap.handle(index) else { continue };
+                    let Some(view) = crate::descriptor::view(handle) else { continue };
+                    if let View::Placed(_, _, desc) = &view {
+                        placed_starts.push(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                    }
+                    let placed = crate::descriptor::host::placed_texture(&view);
+                    if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view))
+                        && let Some(copy) = crate::resource::made_copy(resource as This)
+                    {
+                        serials.push(copy.serial);
+                    }
+                }
+                serials.sort_unstable();
+                serials.dedup();
+                placed_starts.sort_unstable();
+                placed_starts.dedup();
+                crate::texture::ahead::drain_for(&serials, std::time::Duration::from_millis(bake_ms.max(25)))
+            }
+            _ => crate::texture::ahead::drain(),
+        };
         let mut settled = false;
         let mut flipped = 0usize;
         for _ in 0..4 {
-            let need_settle = host.needs_gpu_settle_for_bake();
+            let need_settle = match wanted_slots {
+                Some(slots) => host.needs_gpu_settle_for_slots(slots, &placed_starts),
+                None => host.needs_gpu_settle_for_bake(),
+            };
             if need_settle {
                 settled = true;
                 crate::host::settle_for_fence();
             }
             flipped += host.texture_views_remade();
             flipped += host.texture_slots_flip();
-            if !need_settle || !host.needs_gpu_settle_for_bake() {
+            let still_need = match wanted_slots {
+                Some(slots) => host.needs_gpu_settle_for_slots(slots, &placed_starts),
+                None => host.needs_gpu_settle_for_bake(),
+            };
+            if !need_settle || !still_need {
                 break;
             }
         }
-        let pending = host.take_pending_list_flips();
+        let pending = match wanted_slots {
+            Some(slots) => host.take_pending_list_flips_for(slots),
+            None => host.take_pending_list_flips(),
+        };
         let mut promoted = 0usize;
         if !pending.is_empty() {
             let this_list = (std::ptr::from_ref(list) as usize, list.epoch());
@@ -2716,9 +2818,9 @@ impl State {
     fn bring_bake_sources(
         &self,
         list: &HostList,
-        p: &HostPipeline,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
+        wanted: &[u32],
         sync: &mut BakeSync,
     ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2727,7 +2829,7 @@ impl State {
         }
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        for &index in wanted {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
@@ -2877,13 +2979,22 @@ impl State {
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                let wanted = exact.then(|| {
+                    let mut slots = self.bake_sources(p, heap);
+                    slots.sort_unstable();
+                    slots.dedup();
+                    slots
+                });
                 crate::texture::BAKING.set(exact);
-                self.flush_for_bake(bake_list, host, Some(&mut sync));
-                // The general queue shares this budget with settling uploads.
-                // Explicit bake inputs below are always prepared independently.
+                self.flush_for_bake(bake_list, Some(heap), host, wanted.as_deref(), bake_ms, Some(&mut sync));
+                // During active open-world gameplay (`active_gameplay`), when
+                // `exact` (`VICTORY_BAKE_SOURCES=1`) already resolves and uploads
+                // every bake source directly below, skip spending up to 40 ms
+                // synchronously uploading unrelated world textures here.
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed))
                     .saturating_sub(began.elapsed().as_millis() as u64);
                 let run_pass = left > 0
+                    && !(exact && crate::host::active_gameplay())
                     && (first
                         || !exact
                         || {
@@ -2919,7 +3030,15 @@ impl State {
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
+                let wanted_fallback;
+                let wanted_slice = match &wanted {
+                    Some(slots) => slots.as_slice(),
+                    None => {
+                        wanted_fallback = self.bake_sources(p, heap);
+                        wanted_fallback.as_slice()
+                    }
+                };
+                if let Some(n) = self.bring_bake_sources(bake_list, heap, host, wanted_slice, &mut sync) {
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
@@ -2939,12 +3058,14 @@ impl State {
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
-                BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let elapsed = began.elapsed();
+                BAKE_WAIT_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                BAKED_MS.fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
                 return;
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
             crate::texture::BAKING.set(exact);
-            self.flush_for_bake(list, host, None);
+            self.flush_for_bake(list, Some(heap), host, None, bake_ms, None);
             crate::texture::BAKING.set(false);
             let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
             if left == 0 {

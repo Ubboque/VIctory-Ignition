@@ -175,6 +175,31 @@ pub(crate) fn drain() -> usize {
     completed
 }
 
+/// Waits only for in-flight copy-queue uploads matching `serials` (sorted),
+/// returning immediately in 0 ns when none of the requested bake inputs are
+/// currently uploading on `ahead`.
+pub(crate) fn drain_for(serials: &[u64], timeout: std::time::Duration) -> usize {
+    if serials.is_empty() || IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let wanted: Vec<u64> = way
+        .iter()
+        .map(|(serial, _)| *serial)
+        .filter(|s| serials.binary_search(s).is_ok())
+        .collect();
+    if wanted.is_empty() {
+        return 0;
+    }
+    let (way, _) = LANDED
+        .wait_timeout_while(way, timeout, |jobs| {
+            jobs.iter().any(|(serial, _)| wanted.contains(serial))
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    let pending = way.iter().filter(|(serial, _)| wanted.contains(serial)).count();
+    wanted.len().saturating_sub(pending)
+}
+
 fn wait_for_current<T>(
     way: std::sync::MutexGuard<'_, Vec<(u64, T)>>,
     landed: &Condvar,

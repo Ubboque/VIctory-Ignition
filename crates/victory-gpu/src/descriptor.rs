@@ -1077,13 +1077,22 @@ impl View {
 /// buffers, however often it moves them).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: std::collections::BTreeMap<View, (u32, u32)>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    next_shard: u32,
 }
+
+const VIEW_SHARD_COUNT: usize = 64;
+const VIEW_SHARD_MASK: u32 = (VIEW_SHARD_COUNT as u32) - 1;
+const VIEW_SHARD_SHIFT: u32 = 6;
+
+/// Read-hot `(Option<View>, generation)` slots sharded 64 ways by `i & 63` so
+/// concurrent recording threads calling [`view_at`] never block behind global
+/// resource creation/release writes on [`VIEWS`].
+static VIEW_SHARDS: [std::sync::RwLock<Vec<(Option<View>, u32)>>; VIEW_SHARD_COUNT] =
+    [const { std::sync::RwLock::new(Vec::new()) }; VIEW_SHARD_COUNT];
 
 /// Placed-view shapes stored separately from [`VIEWS`] so reads of placed
 /// views never block on table entries or resource releases.
@@ -1092,15 +1101,13 @@ struct Shapes {
     shape_index: std::collections::BTreeMap<Shape, u32>,
 }
 
-/// Read far more often than written: every slot a draw reads through a
-/// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry)
-/// and a released resource take it alone.
+/// Write-side deduplication and per-resource reverse index for object/sampler
+/// views; hot slot reads go directly through [`VIEW_SHARDS`].
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    next_shard: 0,
 });
 
 static SHAPES_TABLE: std::sync::RwLock<Shapes> = std::sync::RwLock::new(Shapes {
@@ -1227,37 +1234,68 @@ impl Shapes {
     }
 }
 
+fn shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, Vec<(Option<View>, u32)>> {
+    match VIEW_SHARDS[shard].try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let guard = VIEW_SHARDS[shard].read().unwrap_or_else(|e| e.into_inner());
+            waited(1, started);
+            guard
+        }
+    }
+}
+
+fn shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, Vec<(Option<View>, u32)>> {
+    match VIEW_SHARDS[shard].try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let guard = VIEW_SHARDS[shard].write().unwrap_or_else(|e| e.into_inner());
+            waited(1, started);
+            guard
+        }
+    }
+}
+
 impl Views {
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
-        let &i = self.index.get(view)?;
-        Some([i, self.list[i as usize].1])
+        let &(i, generation) = self.index.get(view)?;
+        Some([i, generation])
     }
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+        if let Some(&(i, generation)) = self.index.get(&view) {
+            return [i, generation];
+        }
+        let (i, generation) = match self.free.pop() {
+            Some(i) => {
+                let shard = (i & VIEW_SHARD_MASK) as usize;
+                let local = (i >> VIEW_SHARD_SHIFT) as usize;
+                let mut list = shard_write(shard);
+                let generation = list[local].1;
+                list[local].0 = Some(view.clone());
+                (i, generation)
+            }
             None => {
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
-                };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
-                }
-                self.index.insert(view, i);
-                i
+                let shard = (self.next_shard & VIEW_SHARD_MASK) as usize;
+                self.next_shard = self.next_shard.wrapping_add(1);
+                let mut list = shard_write(shard);
+                let local = list.len() as u32;
+                list.push((Some(view.clone()), 1));
+                ((local << VIEW_SHARD_SHIFT) | (shard as u32), 1)
             }
         };
-        [i, self.list[i as usize].1]
+        for r in view.resources().into_iter().filter(|&r| r != 0) {
+            self.by_resource.entry(r).or_default().push(i);
+        }
+        self.index.insert(view, (i, generation));
+        [i, generation]
     }
 }
 
@@ -1342,20 +1380,25 @@ pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
     let shapes = shapes_read();
-    let each = size_of::<(View, u32)>() as u64;
+    let each = size_of::<(Option<View>, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
-    let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
-            View::Constant(..) => constants += 1,
-            View::Placed(..) => placed += 1,
-            _ => {}
+    let (mut total, mut cap, mut constants, mut placed) = (0u64, 0u64, 0u64, 0u64);
+    for shard in 0..VIEW_SHARD_COUNT {
+        let list = shard_read(shard);
+        total += list.len() as u64;
+        cap += list.capacity() as u64;
+        for (view, _) in list.iter() {
+            match view {
+                Some(View::Constant(..)) => constants += 1,
+                Some(View::Placed(..)) => placed += 1,
+                _ => {}
+            }
         }
     }
     [
-        views.list.len() as u64,
+        total,
         views.free.len() as u64,
-        views.list.capacity() as u64 * each
+        cap * each
             + views.index.len() as u64 * each * 3 / 2
             + shapes.shapes.capacity() as u64 * shape
             + shapes.shape_index.len() as u64 * shape * 3 / 2,
@@ -1504,15 +1547,27 @@ pub(crate) fn forget(resource: usize) {
         return;
     };
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let shard = (i & VIEW_SHARD_MASK) as usize;
+        let local = (i >> VIEW_SHARD_SHIFT) as usize;
+        let current = {
+            let list = shard_read(shard);
+            list.get(local).and_then(|(v, g)| Some((v.clone()?, *g)))
+        };
+        let Some((view, generation)) = current else {
+            continue;
+        };
         // Entries freed through a view's other resource may hold another
         // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+        if views.index.get(&view).map(|&(idx, _)| idx) != Some(i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        let next_gen = ((generation + 1) & GENERATIONS).max(1);
+        {
+            let mut list = shard_write(shard);
+            list[local] = (None, next_gen);
+        }
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1524,9 +1579,11 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let shard = (i & VIEW_SHARD_MASK) as usize;
+            let local = (i >> VIEW_SHARD_SHIFT) as usize;
+            let list = shard_read(shard);
+            let (view, current) = list.get(local)?;
+            (*current == generation).then(|| view.clone()).flatten()
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => shapes_read().placed_of(i, generation),
@@ -2013,7 +2070,18 @@ mod tests {
             View::Placed(_, r, _) => *r == resource,
             _ => false,
         };
-        let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
+        let entries = || {
+            (0..VIEW_SHARD_COUNT)
+                .map(|s| {
+                    VIEW_SHARDS[s]
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .filter(|(v, _)| v.as_ref().is_some_and(&mine))
+                        .count()
+                })
+                .sum::<usize>()
+        };
         let shapes = || SHAPES_TABLE.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
@@ -2064,6 +2132,42 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+    }
+
+    #[test]
+    fn concurrent_sharded_view_reads_and_churn_keep_generation_safety() {
+        let null = std::ptr::null();
+        let stable_slots: Vec<[u64; 4]> = (0..128).map(|_| [0u64; 4]).collect();
+        for (idx, slot) in stable_slots.iter().enumerate() {
+            let res = (0x8800_0000usize + idx) as This;
+            create_srv(null, res, std::ptr::null(), slot.as_ptr() as u64);
+        }
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let refs = &stable_slots;
+                s.spawn(move || {
+                    for round in 0..500usize {
+                        let idx = (t * 31 + round) & 127;
+                        let at = refs[idx].as_ptr() as u64;
+                        assert_eq!(view(at), Some(View::Shader(0x8800_0000 + idx, None)));
+                    }
+                });
+            }
+            s.spawn(|| {
+                let mut temp = [0u64; 4];
+                let at = temp.as_mut_ptr() as u64;
+                for n in 0..256usize {
+                    let res = 0x8900_0000usize + n;
+                    create_srv(std::ptr::null(), res as This, std::ptr::null(), at);
+                    assert_eq!(view(at), Some(View::Shader(res, None)));
+                    forget(res);
+                    assert_eq!(view(at), None);
+                }
+            });
+        });
+        for idx in 0..128usize {
+            forget(0x8800_0000 + idx);
+        }
     }
 
     /// The title places its shader-visible heap in its own memory

@@ -811,7 +811,7 @@ pub mod known;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
-mod make;
+pub(crate) mod make;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

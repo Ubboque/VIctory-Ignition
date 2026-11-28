@@ -306,6 +306,8 @@ fn screens_first() -> bool {
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Microseconds recording threads spent waiting for pipelines since the last meter line.
+pub(crate) static PIPELINE_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
 /// purpose ([`left_out`]), since the last [`take_left_out`].
@@ -379,8 +381,17 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
+    let gameplay = crate::host::active_gameplay();
     let budget = if screen {
-        if p.scene_input { scene_budget() } else { screen_budget() }
+        if p.scene_input {
+            scene_budget()
+        } else if gameplay {
+            screen_budget().min(Duration::from_millis(25))
+        } else {
+            screen_budget()
+        }
+    } else if gameplay {
+        wait_budget().min(Duration::from_millis(10))
     } else {
         wait_budget()
     };
@@ -437,10 +448,12 @@ fn wait(p: &Pending, frame: u64) {
             }
         }
     }
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    PIPELINE_WAIT_US.fetch_add(elapsed_us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
+        elapsed_us,
     );
 }
 

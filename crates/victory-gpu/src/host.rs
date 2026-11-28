@@ -488,9 +488,22 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
+/// Microseconds spent in [`sweep`] since the last meter line.
+pub(crate) static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draws recorded in the most recently measured 1-second window (or frame),
+/// used to distinguish active high-draw gameplay from loading/menus.
+static LAST_FRAME_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// True during active 3D gameplay (`>= 256` draws/frame), where synchronous
+/// background shader/texture waits must stay tightly bounded to preserve pacing.
+pub(crate) fn active_gameplay() -> bool {
+    LAST_FRAME_DRAWS.load(Ordering::Relaxed) >= 256
+}
+
+/// Staggered 4 x 250 ms maintenance sweep before a submission starts: lets go
+/// of what nothing names any more (copies of windows of title memory, staging
+/// buffers, host copies of textures the title fills) without stacking all
+/// reclamation work onto a single frame.
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
@@ -500,28 +513,42 @@ fn sweep() {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    if now < last + 250
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::residency::refresh();
-    if crate::residency::pressured()
-        || (crate::residency::tight_host_ram() && crate::residency::headroom().is_some_and(|h| h < 6 << 30))
-    {
-        trim_spare_chunks();
+    let started = std::time::Instant::now();
+    let phase = PHASE.fetch_add(1, Ordering::Relaxed) & 3;
+    match phase {
+        0 => {
+            #[cfg(feature = "diagnostics")]
+            crate::book::check();
+            crate::residency::refresh();
+            if crate::residency::pressured()
+                || (crate::residency::tight_host_ram() && crate::residency::headroom().is_some_and(|h| h < 6 << 30))
+            {
+                trim_spare_chunks();
+            }
+            crate::pool::room(host().and_then(|h| h.video_memory()));
+        }
+        1 => {
+            crate::shadow::let_go_idle();
+        }
+        2 => {
+            crate::pipeline::trim_library();
+            crate::texture::let_go_idle();
+        }
+        _ => {
+            crate::resource::let_go_idle();
+        }
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    SWEEP_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -6109,11 +6136,12 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 250 {
+            // Every reclamation pass in `sweep()` checks strong reference counts,
+            // descriptor `kept` ownership, and `retire()` fences (`FINISHED + bury_lag`),
+            // so only diagnostic `upcheck` requires draining in-flight GPU work.
+            if upcheck::on() && now_ms() > SWEPT.load(Ordering::Relaxed) + 4000 {
+                self.settle(&mut submitted, WHY_SYNC);
                 upcheck::at_rest(self);
             }
             sweep();
@@ -9659,7 +9687,7 @@ fn vsync_interval() -> u32 {
 
 #[cfg(test)]
 mod meter_tests {
-    use super::percentile_stats;
+    use super::{frame_time_stats, percentile_stats};
 
     #[test]
     fn computes_one_percent_low_and_p99() {
@@ -9668,6 +9696,11 @@ mod meter_tests {
         let (low_1pct, p99_ms) = percentile_stats(&samples[..50], &samples[50..]);
         assert!((p99_ms - 50.0).abs() < 0.01, "p99_ms={p99_ms}");
         assert!((low_1pct - 20.0).abs() < 0.01, "low_1pct={low_1pct}");
+        let ft = frame_time_stats(&samples[..50], &samples[50..]);
+        assert!((ft.p50_ms - 33.3).abs() < 0.01);
+        assert!((ft.p95_ms - 33.3).abs() < 0.01);
+        assert!((ft.max_ms - 50.0).abs() < 0.01);
+        assert!((ft.low_0_1pct_fps - 20.0).abs() < 0.01);
         assert_eq!(percentile_stats(&[], &[]), (0.0, 0.0));
     }
 }
@@ -9703,9 +9736,19 @@ pub(crate) static METER_P99_MS_TENTHS: std::sync::atomic::AtomicU32 = std::sync:
 
 const METER_WINDOW: usize = 300;
 
-fn percentile_stats(a: &[f64], b: &[f64]) -> (f64, f64) {
+#[derive(Clone, Copy, Default)]
+struct FrameTimeStats {
+    low_1pct_fps: f64,
+    low_0_1pct_fps: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+}
+
+fn frame_time_stats(a: &[f64], b: &[f64]) -> FrameTimeStats {
     if a.is_empty() && b.is_empty() {
-        return (0.0, 0.0);
+        return FrameTimeStats::default();
     }
     let mut sorted: Vec<f64> = a
         .iter()
@@ -9714,16 +9757,31 @@ fn percentile_stats(a: &[f64], b: &[f64]) -> (f64, f64) {
         .filter(|v| v.is_finite() && *v > 0.0)
         .collect();
     if sorted.is_empty() {
-        return (0.0, 0.0);
+        return FrameTimeStats::default();
     }
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();
-    let p99_idx = (n * 99 / 100).min(n - 1);
-    let p99_ms = sorted[p99_idx];
-    let tail_count = (n / 100).max(1);
-    let tail_mean_ms = sorted[n - tail_count..].iter().sum::<f64>() / tail_count as f64;
-    let low_1pct_fps = 1000.0 / tail_mean_ms.max(0.001);
-    (low_1pct_fps, p99_ms)
+    let p50_ms = sorted[(n * 50 / 100).min(n - 1)];
+    let p95_ms = sorted[(n * 95 / 100).min(n - 1)];
+    let p99_ms = sorted[(n * 99 / 100).min(n - 1)];
+    let max_ms = sorted[n - 1];
+    let tail_1 = (n / 100).max(1);
+    let tail_0_1 = (n / 1000).max(1);
+    let mean_1 = sorted[n - tail_1..].iter().sum::<f64>() / tail_1 as f64;
+    let mean_0_1 = sorted[n - tail_0_1..].iter().sum::<f64>() / tail_0_1 as f64;
+    FrameTimeStats {
+        low_1pct_fps: 1000.0 / mean_1.max(0.001),
+        low_0_1pct_fps: 1000.0 / mean_0_1.max(0.001),
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        max_ms,
+    }
+}
+
+fn percentile_stats(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let s = frame_time_stats(a, b);
+    (s.low_1pct_fps, s.p99_ms)
 }
 
 struct Meter {
@@ -9787,11 +9845,13 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let (slices_a, slices_b) = self.history_ms.as_slices();
-        let (low_1pct, p99_ms) = percentile_stats(slices_a, slices_b);
+        let ft = frame_time_stats(slices_a, slices_b);
+        let (low_1pct, p99_ms) = (ft.low_1pct_fps, ft.p99_ms);
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         METER_LOW_1PCT_TENTHS.store((low_1pct * 10.0).round() as u32, Ordering::Relaxed);
         METER_P99_MS_TENTHS.store((p99_ms * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
+        LAST_FRAME_DRAWS.store(draws.round().max(0.0) as u64, Ordering::Relaxed);
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -10140,9 +10200,14 @@ impl Meter {
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             let [drop_null, drop_compiling, drop_translate, drop_refused, drop_bind, drop_builder] =
                 crate::pipeline::take_drop_reasons().map(|n| n as f64 / frames);
+            let pipe_wait_ms = crate::pipeline::make::PIPELINE_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+            let bake_wait_ms = crate::draw::BAKE_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+            let sweep_ms = SWEEP_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+            let fg_fps = fps * f64::from(crate::streamline::shown_per_frame());
+            let (low_0_1, p50_ms, p95_ms, max_ms) = (ft.low_0_1pct_fps, ft.p50_ms, ft.p95_ms, ft.max_ms);
             tracing::info!(
-                "{fps:.1} fps (1% low {low_1pct:.1}), {ms:.1} ms/frame (p99 {p99_ms:.1} ms) ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+                "{fps:.1} native fps (FG {fg_fps:.1} fps, 1% low {low_1pct:.1}, 0.1% low {low_0_1:.1}), {ms:.1} ms/frame [p50 {p50_ms:.1}, p95 {p95_ms:.1}, p99 {p99_ms:.1}, max {max_ms:.1} ms] ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB, pipe_wait {pipe_wait_ms:.1} ms, bake_wait {bake_wait_ms:.1} ms, sweep {sweep_ms:.2} ms; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} [compiling {drop_compiling:.0}, translate {drop_translate:.0}, refused {drop_refused:.0}, null_pso {drop_null:.0}, bind/geom {drop_bind:.0}, bvh_off {drop_builder:.0}] ({making} being made) and \
                  {indirect:.0} indirect (intentionally omitted per frame: configured {configured:.0}, water lighting {water:.0}, \
@@ -10820,8 +10885,12 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if strict_resident() {
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                    } else {
+                        mark_unmapped();
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10915,8 +10984,12 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if strict_resident() {
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                    } else {
+                        mark_unmapped();
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10972,7 +11045,18 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| {
+            let Some(b) = buffer.as_ref() else {
+                return Ok(());
+            };
+            if strict_resident() {
+                resident(&self.device, b)?;
+                mapped(&self.device)
+            } else {
+                mark_unmapped();
+                Ok(())
+            }
+        });
         match made {
             Ok(()) => buffer,
             Err(e) => {
