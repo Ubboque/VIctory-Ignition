@@ -227,6 +227,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Optional raw UAV for observing sampled heap indices in a dispatch.
+    pub feedback_slot: Option<u32>,
+    pub feedback_indices: std::collections::HashMap<V, V>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -283,6 +286,8 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            feedback_slot: None,
+            feedback_indices: Default::default(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -525,7 +530,11 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        let annotated = self.annotate(block, h, props.0, props.1);
+        if self.feedback_slot.is_some() && !sampler {
+            self.feedback_indices.insert(annotated, index);
+        }
+        annotated
     }
 
     /// The finished container.

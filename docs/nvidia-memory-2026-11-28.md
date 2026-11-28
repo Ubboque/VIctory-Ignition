@@ -12,7 +12,7 @@ Under host memory pressure the renderer also inspects up to 128 registered buffe
 
 ## Descriptor and scene preparation
 
-The play profile enables `VICTORY_SLOT_EVICT=1` for dynamic slots owned by completed, detached command lists under memory pressure. The allocator clears the descriptor and its retained resource before making the slot available again. Title-owned bindless slots and lists that can be submitted again require different lifetime evidence. GPU sampled-texture feedback remains outstanding.
+The play profile enables `VICTORY_SLOT_EVICT=1` for dynamic slots owned by completed, detached command lists under memory pressure. The allocator clears the descriptor and its retained resource before making the slot available again. Title-owned bindless slots and lists that can be submitted again require different lifetime evidence. The shader translator can emit a sampled-slot mask into a caller-reserved raw UAV. Two compute fixtures read it back after dispatch and verify the exact masks for slots 0/1 and 31/32, with Microsoft DXIL validation enabled. The renderer still needs a binding on every heap path, including the fallback heap, fence-complete readback, and descriptor-generation tracking before this feedback can drive title-slot retention.
 
 The pipeline scheduler gives known opening-scene and bake producers service alongside requested screen passes. Memory pressure suppresses extra speculative slow compiles. The bake pass accounts for time already spent settling uploads and applies the existing prefetch ceiling to general lookahead. Specific bake inputs still have their own preparation path. A loading-screen release gate across geometry, textures, pipeline readiness, uploads and audio remains outstanding.
 

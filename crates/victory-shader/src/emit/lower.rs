@@ -114,9 +114,30 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_with_feedback(parts, counted, SAMPLE_FEEDBACK_SLOT.get())
+}
+
+thread_local! {
+    static SAMPLE_FEEDBACK_SLOT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scope the binding to one translation, including retries on this thread.
+pub(super) fn with_sample_feedback<R>(slot: u32, translate: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SAMPLE_FEEDBACK_SLOT.set(self.0);
+        }
+    }
+    let _restore = Restore(SAMPLE_FEEDBACK_SLOT.replace(Some(slot)));
+    translate()
+}
+pub(super) fn lower_with_feedback(parts: &Parts, counted: bool, slot: Option<u32>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let mut lower = Lower::new(parts, &bad);
+        lower.s.feedback_slot = slot;
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -11555,6 +11576,26 @@ impl<'a> Lower<'a> {
             return Err("sampling a UAV");
         }
         let h = self.handle(site, src, false, props)?;
+        if sample && op != 81
+            && let Some(slot) = self.s.feedback_slot
+            && let Some(index) = self.s.feedback_indices.get(&h).copied()
+        {
+            let slot = self.s.m.i32(slot);
+            let bits = self.s.heap_handle_at(c, slot, false, false, (0x100b, 0), true);
+            let (five, two, mask, one) = (self.s.m.i32(5), self.s.m.i32(2), self.s.m.i32(31), self.s.m.i32(1));
+            let word = self.s.m.bin(c, Bin::LShr, index, five);
+            let offset = self.s.m.bin(c, Bin::Shl, word, two);
+            let bit = self.s.m.bin(c, Bin::And, index, mask);
+            let bit = self.s.m.bin(c, Bin::Shl, one, bit);
+            let value = if let Some(active) = guard {
+                let zero = self.s.m.i32(0);
+                self.s.m.select(c, active, bit, zero)
+            } else {
+                bit
+            };
+            let undef = self.s.m.undef(self.s.t.i32);
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, self.s.t.i32, 78, &[bits, two, offset, undef, undef, value]);
+        }
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).

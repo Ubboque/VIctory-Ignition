@@ -16,6 +16,10 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
+    build_with_feedback(words, buffers, None)
+}
+
+fn build_with_feedback(words: &[u32], buffers: bool, slot: Option<u32>) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -59,7 +63,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -69,8 +73,11 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })
-    .expect("lower");
+    };
+    let lowered = match slot {
+        Some(slot) => lower::with_sample_feedback(slot, || lower::lower(&parts)),
+        None => lower::lower(&parts),
+    }.expect("lower");
     // One access with each lane's own heap index, no wave operation.
     assert_eq!(lowered.nonuniform_handles, 1);
     assert!(!lowered.wave_ops);
@@ -98,6 +105,10 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    run_output(shader, views, 0, 0)
+}
+
+fn run_output(shader: &HostShader, views: &[View], output: usize, base: u32) -> Vec<(&'static str, Vec<u32>)> {
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -126,11 +137,11 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             Ok(p) => p,
             Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
         };
-        // Both tables start at heap index 0.
+        // Root table addresses are byte offsets. Each view record occupies 32 bytes.
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data {
             assert_eq!(u.root, RootType::Table, "{u:?}");
-            ud[u.index as usize] = 0;
+            ud[u.index as usize] = if u.slot == 0 { base * 32 } else { 0 };
         }
         let words = host
             .dispatch(
@@ -144,11 +155,38 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        out.push((label, words[0].clone()));
+        out.push((label, words[output].clone()));
     }
     out
 }
 
+#[test]
+fn sampled_slot_feedback_records_only_executed_texture_samples() {
+    use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
+    let shader = build_with_feedback(WATERFALL_INDEXED_WAVE32, false, Some(3));
+    let texel = [[1.0, 0.0, 0.0, 1.0]];
+    let texture = || View::Texture(1, 1, &texel);
+    let views = [texture(), texture(), View::RawUav(32), View::RawUav(1), texture()];
+    let results = run_output(&shader, &views, 1, 0);
+    assert!(!results.is_empty());
+    for (adapter, mask) in results {
+        assert_eq!(mask, [3], "{adapter}: sampled slots 0 and 1, unused texture at slot 4");
+    }
+}
+#[test]
+fn sampled_slot_feedback_spans_two_mask_words() {
+    use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
+    let shader = build_with_feedback(WATERFALL_INDEXED_WAVE32, false, Some(3));
+    let texel = [[1.0, 0.0, 0.0, 1.0]];
+    let mut views: Vec<_> = (0..33).map(|_| View::Texture(1, 1, &texel)).collect();
+    views[3] = View::RawUav(2);
+    views.push(View::RawUav(32));
+    let results = run_output(&shader, &views, 0, 31);
+    assert!(!results.is_empty());
+    for (adapter, mask) in results {
+        assert_eq!(mask, [1 << 31, 1], "{adapter}: sampled slots 31 and 32");
+    }
+}
 /// The red channel each lane sampled from two 1x1 textures, red 1.0 at
 /// heap index 0 and 2.0 at 1.
 fn sampled(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {

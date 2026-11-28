@@ -483,6 +483,13 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Translates for a caller that reserves the given slot in each bound view
+/// heap for a raw UAV. Bit i records a sample or gather through heap index
+/// i. Allocate one dword per 32 view slots, clear before recording, and
+/// read after the submission fence. Include the slot in the shader cache key.
+pub fn translate_with_sample_feedback(container: &[u8], slot: u32) -> Result<HostShader, ShaderError> {
+    lower::with_sample_feedback(slot, || translate(container))
+}
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
