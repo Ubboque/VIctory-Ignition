@@ -2228,6 +2228,32 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// Idle rule for the host copies, from the card's use and this host's RAM.
+/// VRAM room alone used to keep them for ten minutes. On a 16 GB host the
+/// copies themselves take gigabytes of system RAM, so pressure (or little
+/// headroom that has not recovered) shortens the wait and bounds this sweep.
+/// Only copies nothing names are released; they are remade from title
+/// memory on the next use.
+#[cfg(windows)]
+fn texture_keep_for(memory: Option<[u64; 4]>, keep: bool, host_reclaim: bool) -> (u64, u64) {
+    const HOST_IDLE_MS: u64 = 25_000;
+    const HOST_SWEEP_BYTES: u64 = 512 << 20;
+    let vram = match memory {
+        Some([budget, used, ..]) if keep => {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            crate::host::vram_keep_below(budget, used, room_line(budget))
+        }
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+    };
+    if host_reclaim {
+        (vram.0.min(HOST_IDLE_MS), vram.1.min(HOST_SWEEP_BYTES))
+    } else {
+        vram
+    }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2249,7 +2275,8 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
-/// Called before a submission starts, by the thread that submits.
+/// Queued from the sweep and run on the bounded `victory-reclaim` thread, not
+/// on the submitting thread; every release is fenced by [`crate::host::retire`].
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
@@ -2274,15 +2301,8 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
-        }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
-    };
+    let host_reclaim = crate::residency::reclaim_host();
+    let (idle_ms, most) = texture_keep_for(memory, keep, host_reclaim);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2362,6 +2382,10 @@ pub(crate) fn let_go_idle() {
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
             bytes += host.bytes;
+            if host_reclaim {
+                HOST_RECLAIM_GONE[0].fetch_add(1, Relaxed);
+                HOST_RECLAIM_GONE[1].fetch_add(host.bytes, Relaxed);
+            }
             if first.is_none() {
                 first = Some(at);
             }
@@ -2373,6 +2397,15 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     if went > 0 {
+        if host_reclaim {
+            tracing::info!(
+                copies = went,
+                mib = bytes >> 20,
+                idle_ms,
+                sweep_cap_mib = most >> 20,
+                "host pressure reclaimed idle texture copies held only for VRAM room"
+            );
+        }
         crate::host::trail(|| {
             format!(
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
@@ -2387,6 +2420,13 @@ pub(crate) fn let_go_idle() {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Since the start: host copies let go, and their bytes, while host RAM was
+/// tight. Reported separately so a memory drop can be attributed to pressure
+/// rather than to the card's own line.
+#[cfg(windows)]
+pub(crate) static HOST_RECLAIM_GONE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the
@@ -3578,6 +3618,35 @@ mod tests {
         // Boundaries: 59 belongs to the preceding family, 66 is unmapped.
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
+    }
+
+    #[test]
+    fn host_reclaim_only_shortens_the_texture_idle_rule() {
+        let gib = 1 << 30;
+        let memory = |used: u64| Some([100 * gib, used, 0, 0]);
+        let roomy = texture_keep_for(memory(70 * gib), true, false);
+        assert_eq!(
+            roomy,
+            (600_000, u64::MAX),
+            "VRAM room keeps them for ten minutes"
+        );
+        let tight = texture_keep_for(memory(70 * gib), true, true);
+        assert_eq!(tight, (25_000, 512 << 20), "host pressure bounds that wait");
+
+        let near = texture_keep_for(memory(92 * gib), true, false);
+        let near_tight = texture_keep_for(memory(92 * gib), true, true);
+        assert_eq!(near.0, 25_000);
+        assert_eq!(near_tight.0, 25_000);
+        assert!(
+            near_tight.1 <= near.1,
+            "host pressure cannot allow more bytes"
+        );
+
+        let high = texture_keep_for(memory(99 * gib), true, false);
+        let high_tight = texture_keep_for(memory(99 * gib), true, true);
+        assert_eq!(high.0, 3_000);
+        assert_eq!(high_tight.0, 3_000);
+        assert!(high_tight.1 <= high.1);
     }
 
     type Release = extern "system" fn(This) -> u32;

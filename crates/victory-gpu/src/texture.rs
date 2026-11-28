@@ -534,7 +534,8 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// those of textures no longer sampled were kept for the run (2,246 of
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
-/// Called before a submission starts, by the thread that submits.
+/// Queued from the sweep and run on the bounded `victory-reclaim` thread, not
+/// on the submitting thread; every release is fenced by [`crate::host::retire`].
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;

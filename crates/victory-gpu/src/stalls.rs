@@ -97,16 +97,19 @@ pub(crate) fn observe(op: &'static str, resource: &str, elapsed: Duration) {
     };
     {
         let mut entries = lock(&ENTRIES);
-        let at = entries.iter().position(|e| e.summary.op == op).unwrap_or_else(|| {
-            entries.push(Entry {
-                summary: Summary {
-                    op,
-                    counts: Counts::default(),
-                    last: None,
-                },
+        let at = entries
+            .iter()
+            .position(|e| e.summary.op == op)
+            .unwrap_or_else(|| {
+                entries.push(Entry {
+                    summary: Summary {
+                        op,
+                        counts: Counts::default(),
+                        last: None,
+                    },
+                });
+                entries.len() - 1
             });
-            entries.len() - 1
-        });
         let entry = &mut entries[at];
         entry.summary.counts.add(ms);
         if ms >= FREEZE_MS {
@@ -126,7 +129,9 @@ fn log(stall: &Stall) {
     let now = crate::host::now_ms();
     let window = LOG_WINDOW.load(Relaxed);
     if now.saturating_sub(window) >= LOG_WINDOW_MS
-        && LOG_WINDOW.compare_exchange(window, now, Relaxed, Relaxed).is_ok()
+        && LOG_WINDOW
+            .compare_exchange(window, now, Relaxed, Relaxed)
+            .is_ok()
     {
         LOGGED.store(0, Relaxed);
     }
@@ -161,7 +166,14 @@ pub(crate) fn log_due() {
     let now = crate::host::now_ms();
     let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
     if now < last + LOG_WINDOW_MS
-        || LAST.compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_err()
+        || LAST
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
     {
         return;
     }
@@ -191,7 +203,10 @@ pub(crate) fn log_due() {
                 )
             })
             .collect();
-        tracing::warn!("stalls [every operation >= {TRACK_MS} ms, exact counts]: {}", lines.join(" | "));
+        tracing::warn!(
+            "stalls [every operation >= {TRACK_MS} ms, exact counts]: {}",
+            lines.join(" | ")
+        );
     }
     let recent = recent();
     if !recent.is_empty() {
@@ -200,7 +215,10 @@ pub(crate) fn log_due() {
             .take(8)
             .map(|s| format!("{} ms on {} in {} ({})", s.ms, s.thread, s.op, s.resource))
             .collect();
-        tracing::warn!("stalls: the most recent major freezes were {}", lines.join("; "));
+        tracing::warn!(
+            "stalls: the most recent major freezes were {}",
+            lines.join("; ")
+        );
     }
 }
 

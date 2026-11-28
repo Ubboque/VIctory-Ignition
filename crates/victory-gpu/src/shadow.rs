@@ -3166,7 +3166,9 @@ fn scan_window_slice<T>(
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
 /// The next read of that memory makes a new copy and copies the window
-/// again. Called before a submission starts, by the thread that submits.
+/// again. Queued from the sweep and run on the bounded `victory-reclaim`
+/// thread, not on the submitting thread; every release is fenced by
+/// [`crate::host::retire`].
 pub(crate) fn let_go_idle() {
     if crate::residency::pressured() || crate::residency::tight_host_ram() {
         trim_backing_copies();

@@ -772,11 +772,14 @@ fn log_memory() {
         mb(kept[4]),
         mb(kept[5]),
     );
+    let host_gone = crate::resource::HOST_RECLAIM_GONE.map(|c| c.load(Relaxed));
     tracing::info!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
          host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
          fills: {} alive {:.0} MB ({} of them placed), {} let go {:.0} MB and {} made again \
-         {:.0} MB since the start; {} host copies made in all; passes that made none for lack of \
+         {:.0} MB since the start; of those let go, {} copies {:.0} MB were idle copies held only \
+          for VRAM room and reclaimed under host-RAM pressure; {} host copies made in all; passes \
+          that made none for lack of \
          room: {}; the card: {:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's memory \
          shared with it in use",
         census[2],
@@ -790,6 +793,8 @@ fn log_memory() {
         mb(kinds[3]),
         kinds[4],
         mb(kinds[5]),
+        host_gone[0],
+        mb(host_gone[1]),
         kinds[6],
         crate::draw::HEAP_TEXTURES_FULL.load(Relaxed),
         mb(card[1]),

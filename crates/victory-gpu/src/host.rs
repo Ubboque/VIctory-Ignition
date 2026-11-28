@@ -533,7 +533,8 @@ fn sweep() {
             crate::book::check();
             crate::residency::refresh();
             if crate::residency::pressured()
-                || (crate::residency::tight_host_ram() && crate::residency::headroom().is_some_and(|h| h < 6 << 30))
+                || (crate::residency::tight_host_ram()
+                    && crate::residency::headroom().is_some_and(|h| h < 6 << 30))
             {
                 trim_spare_chunks();
             }
@@ -541,15 +542,22 @@ fn sweep() {
         }
         _ => reclaim(phase),
     }
-    // Each phase runs on the submitting thread. Attribute a long one by
-    // name so a freeze says which subsystem kept the frame waiting.
+    // Phase 0 runs here; the others only hand a bounded request to the
+    // reclamation worker, which measures its own duration. Attribute either
+    // kind by name so a freeze says which subsystem kept the frame waiting.
     const PHASES: [&str; 4] = [
         "sweep: residency and pools",
         "sweep: shadow windows",
         "sweep: pipeline library and staging",
         "sweep: host texture copies",
     ];
-    crate::stalls::observe(PHASES[phase as usize], PHASES[phase as usize], phase_started.elapsed());
+    let name = PHASES[phase as usize];
+    let (op, resource) = if phase == 0 {
+        (name, name)
+    } else {
+        ("sweep: queue reclamation", name)
+    };
+    crate::stalls::observe(op, resource, phase_started.elapsed());
     crate::stalls::log_due();
     SWEEP_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
@@ -559,18 +567,19 @@ fn sweep() {
 /// submitting thread: it scans thousands of entries and is not needed before
 /// the next submission (every release is fenced by [`retire`]).
 pub(crate) static RECLAIM_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static RECLAIM_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static RECLAIM_DEFERRED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static RECLAIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Takes the single in-flight/waiting slot. A second request is deferred, not
-/// queued: reclamation never builds a backlog that competes with rendering.
+/// Takes the single in-flight slot. A second request is deferred, not queued:
+/// reclamation never builds a backlog that competes with rendering.
 fn take_reclaim_slot(pending: &std::sync::atomic::AtomicBool) -> bool {
     !pending.swap(true, Ordering::AcqRel)
 }
 
-/// Queues one bounded reclamation phase. At most one is running and one is
-/// waiting: a burst of requests cannot build an unbounded backlog or stack
-/// workers on top of the title's threads.
+/// Queues one bounded reclamation phase. At most one is accepted at a time: a
+/// burst cannot build an unbounded backlog or stack workers on the title's
+/// threads. The next sweep asks again when the slot opens.
 fn reclaim(phase: u64) {
     use std::sync::mpsc::{Sender, channel};
     static ASKS: OnceLock<Option<Mutex<Sender<u8>>>> = OnceLock::new();
@@ -603,7 +612,12 @@ fn reclaim(phase: u64) {
     });
     match asks {
         Some(asks) => {
-            if asks.lock().unwrap_or_else(|e| e.into_inner()).send(phase as u8).is_err() {
+            if asks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(phase as u8)
+                .is_err()
+            {
                 RECLAIM_PENDING.store(false, Ordering::Release);
             }
         }
@@ -12301,7 +12315,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         use std::sync::atomic::{AtomicBool, Ordering};
         let pending = AtomicBool::new(false);
         assert!(super::take_reclaim_slot(&pending), "the first phase is taken");
-        // One more may wait, but a third cannot: there is only one slot.
+        // There is only one slot; later sweeps ask again rather than queue.
         assert!(!super::take_reclaim_slot(&pending), "a burst is deferred");
         pending.store(false, Ordering::Release);
         assert!(super::take_reclaim_slot(&pending), "the slot opens after the work");

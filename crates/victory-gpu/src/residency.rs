@@ -154,6 +154,38 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
+/// Host-RAM headroom at which idle copies held for VRAM's sake are reclaimed
+/// anyway. The exit line is higher: a sweep must not toggle its policy while
+/// headroom sits on one boundary.
+const RECLAIM_ENTER: u64 = 6 * GIB;
+const RECLAIM_EXIT: u64 = 8 * GIB;
+static RECLAIM_HOST: AtomicBool = AtomicBool::new(false);
+
+fn next_reclaim_host(was: bool, pressure: bool, tight: bool, headroom: Option<u64>) -> bool {
+    if pressure {
+        return true;
+    }
+    if !tight {
+        return false;
+    }
+    match headroom {
+        Some(h) if was => h < RECLAIM_EXIT,
+        Some(h) => h < RECLAIM_ENTER,
+        None => false,
+    }
+}
+
+/// Whether this host is tight on RAM with little headroom, or in memory
+/// pressure. Unlike [`pressured`], this keeps its state until headroom has
+/// recovered to [`RECLAIM_EXIT`]: reclamation policy must not flip between
+/// two idle limits at one boundary.
+pub(crate) fn reclaim_host() -> bool {
+    let was = RECLAIM_HOST.load(Ordering::Relaxed);
+    let now = next_reclaim_host(was, pressured(), tight_host_ram(), headroom());
+    RECLAIM_HOST.store(now, Ordering::Relaxed);
+    now
+}
+
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
@@ -205,6 +237,21 @@ mod tests {
         assert!(next_pressure_for(true, 3 * GIB - 1, 10 * GIB, true));
         assert!(next_pressure_for(true, 4 * GIB, 6 * GIB - 1, true));
         assert!(!next_pressure_for(true, 3 * GIB, 6 * GIB, true));
+    }
+
+    #[test]
+    fn host_reclaim_waits_for_real_recovery() {
+        assert!(next_reclaim_host(false, false, true, Some(6 * GIB - 1)));
+        assert!(!next_reclaim_host(false, false, true, Some(6 * GIB)));
+        // Once entered, a seven-GiB host is not enough to stop reclaiming.
+        assert!(next_reclaim_host(true, false, true, Some(7 * GIB)));
+        assert!(!next_reclaim_host(true, false, true, Some(8 * GIB)));
+        // A roomy host is never reclaimed for host RAM's sake; pressure wins
+        // on any host and holds until the pressure flag itself clears.
+        assert!(!next_reclaim_host(false, false, false, Some(1 * GIB)));
+        assert!(next_reclaim_host(false, true, false, Some(64 * GIB)));
+        assert!(next_reclaim_host(true, true, false, None));
+        assert!(!next_reclaim_host(false, false, true, None));
     }
 
     #[test]
