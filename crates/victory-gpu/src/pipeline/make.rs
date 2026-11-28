@@ -438,6 +438,8 @@ struct Queue {
     /// Requested passes over the screen: before all others, and drained
     /// first by [`SCREEN_WORKERS`].
     screen: VecDeque<Arc<Pending>>,
+    scene: VecDeque<Arc<Pending>>,
+    last_scene: bool,
     /// Early-warmed screen passes: drained by [`SCREEN_WORKERS`] when
     /// `screen` is empty so cutscene/gameplay transitions pre-compile them.
     early_screen: VecDeque<Arc<Pending>>,
@@ -453,6 +455,8 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            scene: VecDeque::new(),
+            last_scene: false,
             early_screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
@@ -462,7 +466,7 @@ impl Queue {
     }
 
     fn is_foreground_empty(&self) -> bool {
-        self.screen.is_empty() && self.requested.is_empty()
+        self.scene.is_empty() && self.screen.is_empty() && self.requested.is_empty()
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -477,7 +481,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && p.scene_input && screens_first() {
+            self.scene.push_back(p.clone());
+        } else if priority == REQUESTED && p.screen && screens_first() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -496,7 +502,15 @@ impl Queue {
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
-        let mut p = self.screen.pop_front();
+        // Service known scene producers even behind a backlog of ordinary
+        // screen passes. Alternate when both classes are ready.
+        let mut p = if !self.scene.is_empty() && (!self.last_scene || self.screen.is_empty()) {
+            self.last_scene = true;
+            self.scene.pop_front()
+        } else {
+            self.last_scene = false;
+            self.screen.pop_front()
+        };
         if p.is_none() && screens_only {
             p = unclaimed(&mut self.early_screen);
         }
@@ -555,7 +569,7 @@ fn next(screens_only: bool) -> Arc<Pending> {
         let base_slow = slow_limit();
         let effective_slow = if base_slow == usize::MAX {
             usize::MAX
-        } else if queue.is_foreground_empty() {
+        } else if queue.is_foreground_empty() && !crate::residency::pressured() {
             (base_slow * 2).max(2)
         } else {
             base_slow
@@ -785,6 +799,25 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
     }
 
+    #[test]
+    fn scene_producers_and_requested_screen_passes_both_progress() {
+        let mut queue = Queue::new();
+        let add = |queue: &mut Queue, scene| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = true;
+            p.scene_input = scene;
+            let p = Arc::new(p);
+            queue.push_as(&p, REQUESTED, false);
+            p
+        };
+        let screen = add(&mut queue, false);
+        let first = add(&mut queue, true);
+        let second = add(&mut queue, true);
+        for expected in [first, screen, second] {
+            assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &expected));
+        }
+        assert!(queue.is_foreground_empty());
+    }
     #[test]
     fn screen_workers_prewarm_early_screen_pipelines() {
         let of = |screen| {
