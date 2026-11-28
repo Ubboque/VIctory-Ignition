@@ -139,10 +139,16 @@ const MAX_ZONE_PIPELINES: usize = 128;
 const MAX_ZONE_SLOTS: usize = 256;
 const MAX_ZONE_BUFFERS: usize = 128;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ZoneSlot {
+    pub heap: u64,
+    pub index: u32,
+    pub key: u64,
+}
 #[derive(Default)]
 struct ZoneRecord {
     pipelines: HashSet<String>,
-    slots: HashSet<u32>,
+    slots: HashSet<ZoneSlot>,
     buffers: Vec<(u64, u64)>,
     last_active_frame: u64,
     last_submission: u64,
@@ -225,7 +231,7 @@ impl ZoneManager {
         &mut self,
         finished_submission: u64,
         keep_radius: i32,
-    ) -> Vec<(ZoneCoord, Vec<u32>, Vec<(u64, u64)>)> {
+    ) -> Vec<(ZoneCoord, Vec<ZoneSlot>, Vec<(u64, u64)>)> {
         let Some(cur) = self.current else {
             return Vec::new();
         };
@@ -239,7 +245,7 @@ impl ZoneManager {
                 continue;
             }
             rec.deloaded = true;
-            let slots: Vec<u32> = rec.slots.iter().copied().collect();
+            let slots: Vec<ZoneSlot> = rec.slots.iter().copied().collect();
             let buffers = rec.buffers.clone();
             if !slots.is_empty() || !buffers.is_empty() {
                 out.push((coord, slots, buffers));
@@ -322,7 +328,10 @@ pub(crate) fn observe_gbuffer_cbv(frame: u64, address: u64, size: u32) -> bool {
     if !promote_slots.is_empty() {
         let mut promoted = 0usize;
         crate::descriptor::with_all_view_heaps(|heap, host_heap| {
-            promoted += host_heap.promote_zone_slots(heap, &promote_slots, frame);
+            let indices: Vec<_> = promote_slots.iter().filter(|s| s.heap == host_heap.id()
+                && heap.handle(s.index).is_some_and(|h| host_heap.slot_still_at(h, s.key)))
+                .map(|s| s.index).collect();
+            promoted += host_heap.promote_zone_slots(heap, &indices, frame);
         });
         STATS[3].fetch_add(promoted as u64, Ordering::Relaxed);
     }
@@ -354,7 +363,7 @@ pub(crate) fn note_active_pipeline(pipeline: crate::object::This) {
     }
 }
 
-pub(crate) fn note_active_slot(slot: u32) {
+pub(crate) fn note_active_slot(host: &crate::descriptor::host::HostHeap, index: u32) {
     if !on() {
         return;
     }
@@ -368,7 +377,9 @@ pub(crate) fn note_active_slot(slot: u32) {
     let frame = crate::frame::current();
     let rec = mgr.touch_zone(cur, frame, started);
     if rec.slots.len() < MAX_ZONE_SLOTS {
-        rec.slots.insert(slot);
+        if let key @ 1.. = host.made_key(index) {
+            rec.slots.insert(ZoneSlot { heap: host.id(), index, key });
+        }
     }
 }
 
@@ -417,16 +428,16 @@ pub(crate) fn tick_present(frame: u64) {
 
     for (_, mut slots, mut spans) in deloaded {
         STATS[4].fetch_add(1, Ordering::Relaxed);
-        if !slots.is_empty() {
+        if pressured && !slots.is_empty() {
             slots.sort_unstable();
             slots.dedup();
             let mut evicted_slots = 0usize;
-            crate::descriptor::with_all_view_heaps(|_, host_heap| {
-                evicted_slots += host_heap.deload_zone_slots(&slots, frame);
+            crate::descriptor::with_all_view_heaps(|heap, host_heap| {
+                evicted_slots += host_heap.deload_zone_slots(heap, &slots, frame);
             });
             STATS[5].fetch_add(evicted_slots as u64, Ordering::Relaxed);
         }
-        if !spans.is_empty() {
+        if pressured && !spans.is_empty() {
             spans.sort_unstable();
             let (evicted_bufs, evicted_bytes) = crate::shadow::deload_zone_buffers(&spans, 64);
             STATS[6].fetch_add(evicted_bufs as u64, Ordering::Relaxed);
@@ -495,7 +506,7 @@ mod tests {
         let mut mgr = ZoneManager::new();
         let (_, _) = mgr.update_camera([10.0, 10.0, 5.0], 1000, 1, 10, 128.0);
         assert_eq!(mgr.current, Some(ZoneCoord(0, 0)));
-        mgr.zones.get_mut(&ZoneCoord(0, 0)).unwrap().slots.insert(42);
+        mgr.zones.get_mut(&ZoneCoord(0, 0)).unwrap().slots.insert(ZoneSlot { heap: 9, index: 42, key: 1 });
         mgr.zones.get_mut(&ZoneCoord(0, 0)).unwrap().buffers.push((0x1000_0000, 0x1010_0000));
 
         // Drive east at 40 m/s (144 km/h) across 5 zones (`0 -> 5` = 640m).
@@ -513,7 +524,7 @@ mod tests {
         // Once submission 12 finishes, Zone(0, 0) (last seen at step 2 = sub 12) is 5 cells behind (> keep_radius 3) and deloads!
         assert!(mgr.collect_deloadable(11, 3).is_empty());
         let deloaded = mgr.collect_deloadable(12, 3);
-        assert!(deloaded.iter().any(|(z, slots, bufs)| *z == ZoneCoord(0, 0) && slots == &[42] && bufs.len() == 1));
+        assert!(deloaded.iter().any(|(z, slots, bufs)| *z == ZoneCoord(0, 0) && slots == &[ZoneSlot { heap: 9, index: 42, key: 1 }] && bufs.len() == 1));
 
         // A sudden >150 m/s camera cut resets velocity instead of predicting wild zones.
         let _ = mgr.update_camera([8000.0, 8000.0, 5.0], 18_000, 20, 30, 128.0);

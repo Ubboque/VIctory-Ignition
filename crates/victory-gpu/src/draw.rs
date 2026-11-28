@@ -4647,7 +4647,7 @@ impl State {
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
-                crate::zones::note_active_slot(index);
+                crate::zones::note_active_slot(host, index);
             } else {
                 host.slot_tabled(index);
             }

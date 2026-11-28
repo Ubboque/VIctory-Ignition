@@ -2842,6 +2842,10 @@ impl HostHeap {
     /// away `AWAY_MS` after it was first found away
     /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
+        self.texture_slot_gone_if(index, None)
+    }
+
+    fn texture_slot_gone_if(&self, index: u32, expected: Option<(u64, u64)>) -> bool {
         const AWAY_MS: u64 = 3000;
         static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let wait = *WAIT.get_or_init(|| {
@@ -2851,6 +2855,9 @@ impl HostHeap {
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
         };
+        if expected.is_some_and(|(handle, wanted)| key != wanted || !self.slot_still_at(handle, wanted)) {
+            return false;
+        }
         let now = crate::host::now_ms();
         {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
@@ -3220,36 +3227,25 @@ impl HostHeap {
 
     /// Deloads bindless texture slots belonging to a map zone left behind after
     /// all GPU submissions referencing that zone have completed.
-    pub(crate) fn deload_zone_slots(&self, slots: &[u32], frame: u64) -> usize {
-        if self.sampler || slots.is_empty() {
-            return 0;
-        }
-        let mut evicted = Vec::new();
-        for &slot in slots {
-            if slot >= self.count || self.tabled_lately(slot, frame) {
+    pub(crate) fn deload_zone_slots(&self, heap: &super::Heap, slots: &[crate::zones::ZoneSlot], frame: u64) -> usize {
+        let mut count = 0;
+        for slot in slots {
+            if slot.heap != self.id() || self.tabled_lately(slot.index, frame) {
                 continue;
             }
-            let _made = self.made.lock(slot);
-            let Some(key) = self.made.get(slot).filter(|&k| k != 0) else {
+            let Some(handle) = heap.handle(slot.index) else { continue };
+            let Some(View::Placed(false, resource, desc)) = super::view(handle) else { continue };
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let Some(len) = crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc)) else { continue };
+            if crate::texture::mapped_bytes(address as *const u8, len as usize) != 0 {
                 continue;
-            };
-            let is_tex = view_at(key as u32, (key >> 32) as u32)
-                .as_ref()
-                .is_some_and(is_texture_view);
-            if is_tex {
-                self.unmake(slot);
-                evicted.push(slot);
             }
+            // Recheck the actual binding under its writer lock. A recycled
+            // heap slot or a still-mapped texture remains usable after a cut.
+            count += usize::from(self.texture_slot_gone_if(slot.index, Some((handle, slot.key))));
         }
-        if !evicted.is_empty() {
-            let mut q = self.queue(super::queue_site::STALE);
-            for slot in &evicted {
-                q.remove(*slot);
-            }
-        }
-        evicted.len()
+        count
     }
-
     /// Lock-free read of the `(generation << 32 | view_idx)` key currently built at `index`.
     pub(crate) fn made_key(&self, index: u32) -> u64 {
         self.made.get(index).unwrap_or(0)
