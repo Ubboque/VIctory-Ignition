@@ -5884,6 +5884,29 @@ mod window_tests {
         assert_eq!(super::draw_window(&windows, WINDOW, WINDOW, WINDOW + 256), Some(local));
         assert_eq!(super::draw_window(&windows, 0, 0, 256), None);
     }
+    #[test]
+    fn crossing_cell_draw_workload_has_no_duplicate_window_allocations() {
+        let mib = 1 << 20;
+        let run = |cross_cell| {
+            let mut map = std::collections::BTreeMap::new();
+            for group in 0..256 {
+                let base = group * 2 * WINDOW;
+                for (at, len) in [(base + WINDOW - 256, 512), (base + WINDOW, 256)] {
+                    let cell = at & !(WINDOW - 1);
+                    let end = at + len;
+                    let covering = if cross_cell {
+                        super::draw_window(&map, cell, at, end)
+                    } else {
+                        holder(map.range((cell, 0)..=(at, u64::MAX)).map(|(k, _)| *k), at, end)
+                    };
+                    map.insert(covering.unwrap_or_else(|| window_of(at, end, mib)), ());
+                }
+            }
+            (map.len(), map.keys().map(|&(_, bytes)| bytes).sum::<u64>())
+        };
+        assert_eq!(run(false), (512, 768 * mib));
+        assert_eq!(run(true), (256, 512 * mib));
+    }
     /// What windows lie over counts each byte once.
     #[test]
     fn overlapping_windows_cover_their_memory_once() {
