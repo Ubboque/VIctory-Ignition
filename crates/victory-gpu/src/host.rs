@@ -161,8 +161,8 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 /// 85 and 95 %, as [`vram_keep`] was.)
 pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    const SHORT_MS: u64 = 1_500;
+    const IDLE_MS: u64 = 25_000;
+    const SHORT_MS: u64 = 3_000;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
@@ -226,14 +226,63 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
 /// in a new block is a page fault for them until the block is mapped. The
 /// device losses of the night of 2026-11-25 were that (run n08: the fault
 /// lay in a texture made in the same tenth of a second, in a new block).
+pub(crate) fn strict_resident() -> bool {
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var("VICTORY_WAIT_RESIDENT").as_deref() == Ok("strict"))
+}
+
 fn wait_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
-/// The flag memory is made with that [`resident`] waits for.
+/// The flag memory is made with that [`resident`] waits for. Only set under
+/// `VICTORY_WAIT_RESIDENT=strict`; default creation avoids synchronous
+/// `MakeResident` stalls and batches page-table syncs via [`flush_mapped`].
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
-    if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+    if strict_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+}
+
+/// Counts newly created GPU memory allocations that still need a copy-queue
+/// [`flush_mapped`] barrier before shader-visible descriptors or command lists
+/// reference them.
+static DIRTY_MAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SYNCED_MAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records that newly created GPU memory may have pending WDDM page-table work
+/// to be flushed once before GPU execution or descriptor exposure.
+#[inline]
+pub(crate) fn mark_unmapped() {
+    if wait_resident() {
+        DIRTY_MAP.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Whether [`mark_unmapped`] has recorded GPU allocations not yet flushed by
+/// [`flush_mapped`].
+#[inline]
+pub(crate) fn dirty_maps() -> bool {
+    wait_resident() && SYNCED_MAP.load(Ordering::Acquire) != DIRTY_MAP.load(Ordering::Acquire)
+}
+
+/// Flushes any pending WDDM page-table mappings once per batch via [`mapped`]
+/// when [`dirty_maps`] is true.
+pub(crate) fn flush_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    if !dirty_maps() {
+        return Ok(());
+    }
+    let target = DIRTY_MAP.load(Ordering::Acquire);
+    let result = mapped(device);
+    if result.is_ok() {
+        let mut cur = SYNCED_MAP.load(Ordering::Relaxed);
+        while cur < target {
+            match SYNCED_MAP.compare_exchange_weak(cur, target, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    result
 }
 
 /// A queue of its own that new memory is waited for with ([`mapped`]).
@@ -334,7 +383,7 @@ static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    if !wait_resident() {
+    if !strict_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -387,28 +436,39 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    ram_idle_for_host(
+        effective,
+        keep_freed() && !crate::residency::limited_host_ram(),
+        crate::residency::tight_host_ram(),
+    )
 }
 
-fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+fn ram_idle_for_host(avail_phys: Option<u64>, keep: bool, tight: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
         return KEPT_MS;
     }
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
-    const HIGH_MS: u64 = 2_000;
+    let (normal_ms, moderate_ms, high_ms) = if tight {
+        (4_000, 2_000, 1_000)
+    } else {
+        (10_000, 5_000, 2_000)
+    };
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
-        HIGH_MS
+        high_ms
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
     }
+}
+
+#[cfg(test)]
+fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+    ram_idle_for_host(avail_phys, keep, false)
 }
 
 /// How many references are held on a host object (its COM count): ours
@@ -452,7 +512,9 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    if crate::residency::pressured()
+        || (crate::residency::tight_host_ram() && crate::residency::headroom().is_some_and(|h| h < 6 << 30))
+    {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -1237,7 +1299,10 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its command allocator and when it was made (`now_ms`): with
+    /// [`allocator_trim`] a reset periodically swaps in a fresh allocator so
+    /// the peak memory from an earlier large recording can be freed.
+    allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1256,7 +1321,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: OnceLock<Option<(Mutex<(ID3D12CommandAllocator, u64)>, ID3D12GraphicsCommandList)>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1265,7 +1330,7 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    budget: OnceLock<Option<Budget>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -1314,6 +1379,236 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// Whether host command allocators are swapped periodically
+/// (`VICTORY_ALLOCATOR_TRIM=1`; off by default) so allocators that grew during
+/// loading bursts release their peak private commit behind `retire`.
+pub(crate) fn allocator_trim() -> Option<u64> {
+    static S: OnceLock<Option<u64>> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
+            std::env::var("VICTORY_ALLOCATOR_TRIM_S")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(30u64)
+                .clamp(5, 3600)
+        })
+    })
+}
+
+/// Counts since startup: host list allocators and prelude allocators renewed.
+pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With [`allocator_trim`]: replaces `slot` with a fresh command allocator if
+/// its current one is old enough, retiring the old allocator. Caller must ensure
+/// all command lists on `slot` have already completed.
+fn allocator_refresh(slot: &mut (ID3D12CommandAllocator, u64), count: &std::sync::atomic::AtomicU64) -> bool {
+    let Some(secs) = allocator_trim() else {
+        return false;
+    };
+    let now = now_ms();
+    if now.saturating_sub(slot.1) < secs * 1000 {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: plain object creation.
+    let made: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    match made {
+        Ok(fresh) => {
+            let old = std::mem::replace(slot, (fresh, now));
+            retire(old.0);
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            slot.1 = now;
+            false
+        }
+    }
+}
+
+/// Whether host lists' preludes come from one shared pool (`VICTORY_PRELUDE_POOL=1`;
+/// off by default) rather than keeping one allocator and list per `HostList`.
+pub(crate) fn prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_some_and(|v| v == "1"))
+}
+
+const PRELUDE_POOL_IDLE: usize = 64;
+
+struct PooledPrelude(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64);
+
+// SAFETY: D3D12 command allocators and lists are free-threaded; entries are only
+// reused once their submission fence has completed.
+unsafe impl Send for PooledPrelude {}
+
+static PRELUDE_POOL: Mutex<Vec<PooledPrelude>> = Mutex::new(Vec::new());
+
+/// Counts since startup: pooled preludes currently tracked, and total created.
+pub(crate) static PRELUDE_POOL_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Takes a completed prelude from `PRELUDE_POOL`, or creates a new one.
+fn take_prelude() -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList, bool) {
+    let completed = host().map_or(0, |h| h.completed());
+    {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pool.iter().position(|p| p.2 != u64::MAX && p.2 <= completed) {
+            let PooledPrelude(allocator, list, _) = pool.swap_remove(at);
+            return (allocator, list, false);
+        }
+    }
+    let Some((allocator, list)) = host().and_then(|h| h.make_prelude()) else {
+        fail(format_args!("no host list for a state prelude (VICTORY_PRELUDE_POOL=1)"));
+    };
+    PRELUDE_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+    PRELUDE_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    (allocator, list, true)
+}
+
+/// Tags preludes recorded for the current submission with `fence` and drops
+/// excess completed entries past [`PRELUDE_POOL_IDLE`].
+pub(crate) fn prelude_pool_sent(fence: u64) {
+    if !prelude_pool() {
+        return;
+    }
+    let completed = host().map_or(0, |h| h.completed());
+    let gone = {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for p in pool.iter_mut().filter(|p| p.2 == u64::MAX) {
+            p.2 = fence;
+        }
+        let idle = pool.iter().filter(|p| p.2 <= completed).count();
+        let mut extra = idle.saturating_sub(PRELUDE_POOL_IDLE);
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while extra > 0 && i < pool.len() {
+            if pool[i].2 <= completed {
+                gone.push(pool.swap_remove(i));
+                extra -= 1;
+            } else {
+                i += 1;
+            }
+        }
+        gone
+    };
+    PRELUDE_POOL_STATS[0].fetch_sub(gone.len() as u64, Ordering::Relaxed);
+    drop(gone);
+}
+
+/// Whether CPU-mapped indirect budgets share 64 KiB slabs (`VICTORY_BUDGET_PACK=1`;
+/// off by default). Card-only UAV budgets stay unshared so lists never share barriers.
+fn budget_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_some_and(|v| v == "1"))
+}
+
+const BUDGET_SLOT: u64 = 256;
+const BUDGET_SLAB: u64 = 64 << 10;
+
+struct BudgetSlabs(Vec<(ID3D12Resource, usize, u64)>, Vec<(usize, u64)>);
+
+// SAFETY: D3D12 shared buffers and persistent mappings are free-threaded; free slots
+// only return via `retire` after all running submissions finish.
+unsafe impl Send for BudgetSlabs {}
+
+static BUDGET_SLABS: Mutex<BudgetSlabs> = Mutex::new(BudgetSlabs(Vec::new(), Vec::new()));
+
+enum Budget {
+    Own(ID3D12Resource, usize, u64),
+    Packed(BudgetSlot),
+}
+
+struct BudgetSlot {
+    slab: usize,
+    offset: u64,
+    buffer: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+}
+
+// SAFETY: D3D12 buffer handles are free-threaded; slot lifetime is bound by `BUDGET_SLABS`.
+unsafe impl Send for BudgetSlot {}
+// SAFETY: same as above.
+unsafe impl Sync for BudgetSlot {}
+
+struct BudgetFree(usize, u64);
+
+impl Drop for BudgetFree {
+    fn drop(&mut self) {
+        BUDGET_SLABS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .push((self.0, self.1));
+    }
+}
+
+impl Drop for BudgetSlot {
+    fn drop(&mut self) {
+        retire(BudgetFree(self.slab, self.offset));
+    }
+}
+
+impl Budget {
+    fn new() -> Option<Budget> {
+        if !budget_pack() {
+            let (buffer, data) = host()?.shared_buffer(BUDGET_SLOT)?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            return Some(Budget::Own(buffer, data as usize, gpu));
+        }
+        let mut slabs = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if slabs.1.is_empty() {
+            let (buffer, data) = host()?.shared_buffer(BUDGET_SLAB)?;
+            name(&buffer, || "indirect budgets".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let at = slabs.0.len();
+            slabs.0.push((buffer, data as usize, gpu));
+            slabs
+                .1
+                .extend((0..BUDGET_SLAB / BUDGET_SLOT).rev().map(|k| (at, k * BUDGET_SLOT)));
+        }
+        let (slab, offset) = slabs.1.pop()?;
+        let (buffer, data, gpu) = &slabs.0[slab];
+        let (buffer, data, gpu) = (buffer.clone(), data + offset as usize, gpu + offset);
+        // SAFETY: slot's 256 mapped bytes are idle after prior list completion/retire.
+        unsafe { std::ptr::write_bytes(data as *mut u8, 0, BUDGET_SLOT as usize) };
+        Some(Budget::Packed(BudgetSlot {
+            slab,
+            offset,
+            buffer,
+            data,
+            gpu,
+        }))
+    }
+
+    fn data(&self) -> usize {
+        match self {
+            Budget::Own(_, data, _) => *data,
+            Budget::Packed(slot) => slot.data,
+        }
+    }
+
+    fn gpu(&self) -> u64 {
+        match self {
+            Budget::Own(_, _, gpu) => *gpu,
+            Budget::Packed(slot) => slot.gpu,
+        }
+    }
+
+    fn copy_dest(&self) -> (&ID3D12Resource, u64) {
+        match self {
+            Budget::Own(buffer, _, _) => (buffer, 0),
+            Budget::Packed(slot) => (&slot.buffer, slot.offset),
+        }
+    }
+}
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -1997,17 +2292,25 @@ fn scratch_pool() -> bool {
 struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
+    /// Minimum bytes kept since the last [`Spare::trim`], used to release
+    /// surplus chunks that were never requested across the interval.
+    low: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare {
+            kept: Vec::new(),
+            bytes: 0,
+            low: 0,
+        }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
+        self.low = self.low.min(self.bytes);
         Some(self.kept.remove(at).0)
     }
 
@@ -2020,6 +2323,21 @@ impl<T> Spare<T> {
         self.bytes += size;
         self.kept.push((thing, size));
         None
+    }
+
+    /// Removes the oldest kept items up to `self.low` bytes (never requested
+    /// since the last trim).
+    fn trim(&mut self) -> Vec<(T, u64)> {
+        let mut out = Vec::new();
+        let mut left = self.low;
+        while let Some(at) = self.kept.iter().position(|(_, s)| *s <= left) {
+            let (thing, size) = self.kept.remove(at);
+            left -= size;
+            self.bytes -= size;
+            out.push((thing, size));
+        }
+        self.low = self.bytes;
+        out
     }
 }
 
@@ -2060,6 +2378,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
+                } else if crate::residency::tight_host_ram() {
+                    SPARE_MOST.min(32 << 20)
                 } else {
                     SPARE_MOST
                 };
@@ -2080,9 +2400,28 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
+    if allocator_trim().is_some() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms();
+        let last = LAST.load(Ordering::Relaxed);
+        if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let trimmed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim();
+            for (chunk, size) in trimmed {
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                SPARE_TRIMMED.fetch_add(size, Ordering::Relaxed);
+                freed.push(chunk);
+            }
+        }
+    }
     // Freed outside the lock.
     drop(freed);
 }
+
+/// Bytes of spare scratch chunks freed by [`allocator_trim`] since startup.
+pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
@@ -4178,6 +4517,12 @@ impl Host {
         })
     }
 
+    /// Highest fence value completed on the direct queue.
+    pub(crate) fn completed(&self) -> u64 {
+        // SAFETY: plain fence query on a live fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
@@ -4236,8 +4581,8 @@ impl Host {
                 None,
             )?;
             let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+            if !lazy_prelude() && !prelude_pool() {
+                let _ = prelude.set(self.make_prelude().map(|(a, l)| (Mutex::new((a, now_ms())), l)));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4263,7 +4608,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new((allocator, now_ms())),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -5919,6 +6264,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let _ = flush_mapped(&self.device);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -5931,6 +6277,7 @@ impl Host {
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+            prelude_pool_sent(*submitted);
             self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
@@ -5973,6 +6320,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        let _ = flush_mapped(&self.device);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -6024,6 +6372,7 @@ impl Host {
             }
             let _ = (i, started);
         }
+        prelude_pool_sent(*submitted);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -6615,12 +6964,13 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
-            // SAFETY: the list is not executing.
+            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[0]);
+            // SAFETY: the list is not executing; a fresh allocator is new and empty.
             let reset = unsafe {
-                self.allocator
-                    .Reset()
-                    .and_then(|()| self.list.Reset(&self.allocator, None))
+                (if fresh { Ok(()) } else { allocator.0.Reset() }).and_then(|()| self.list.Reset(&allocator.0, None))
             };
+            drop(allocator);
             if let Err(e) = reset {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
@@ -7058,17 +7408,10 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
-            fail(format_args!("no host list for a state prelude"));
-        };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+        // SAFETY (for both pooled and per-list preludes below): the allocator's
+        // last list has already completed on its fence; the textures are live.
+        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
@@ -7088,7 +7431,32 @@ impl HostList {
                 list.Close()
             })
         };
-        if let Err(e) = recorded {
+        if prelude_pool() {
+            let (allocator, list, made) = take_prelude();
+            if let Err(e) = record(&allocator, &list, made) {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            let out = list.cast().ok();
+            PRELUDE_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(PooledPrelude(allocator, list, u64::MAX));
+            return out;
+        }
+        let Some((allocator, list)) = self
+            .prelude
+            .get_or_init(|| {
+                host()
+                    .and_then(|h| h.make_prelude())
+                    .map(|(a, l)| (Mutex::new((a, now_ms())), l))
+            })
+            .as_ref()
+        else {
+            fail(format_args!("no host list for a state prelude"));
+        };
+        let mut allocator = allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[1]);
+        if let Err(e) = record(&allocator.0, list, fresh) {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         list.cast().ok()
@@ -7379,18 +7747,13 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        let budget = self.budget.get_or_init(Budget::new).as_ref()?;
+        let (data, gpu) = (budget.data(), budget.gpu());
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
+            let at = data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
@@ -7415,8 +7778,11 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        // SAFETY: live card UAV buffer if present, otherwise shared CPU-mapped slot.
+        Some(match card {
+            Some(card) => unsafe { card.GetGPUVirtualAddress() },
+            None => gpu,
+        })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -7468,11 +7834,12 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some(card)), Some(Some(budget))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
         };
+        let (mapped, mapped_offset) = budget.copy_dest();
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -7481,7 +7848,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, mapped_offset + 4, card, 4, 16);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -10770,6 +11137,24 @@ mod trail {
 mod spare {
     use super::Spare;
 
+    /// A trim frees only what stayed kept through the whole window since the last one.
+    #[test]
+    fn a_trim_frees_only_what_was_never_asked_for_since_the_last() {
+        let mut spare: Spare<u32> = Spare::new();
+        for (thing, size) in [(1, 4), (2, 4), (3, 4)] {
+            assert_eq!(spare.give(thing, size, 100), None);
+        }
+        assert!(spare.trim().is_empty());
+        assert_eq!(spare.bytes, 12);
+        assert_eq!(spare.take(4), Some(3));
+        assert_eq!(spare.give(3, 4, 100), None);
+        let gone = spare.trim();
+        assert_eq!(gone.iter().map(|g| g.1).sum::<u64>(), 8);
+        assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(spare.bytes, 4);
+        assert_eq!(spare.take(4), Some(3));
+    }
+
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.
     #[test]
@@ -11556,14 +11941,20 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
         // Past it: the longest idle ones, enough to come down to 85 %.
         let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
-        assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
+        assert_eq!((ms, bytes), (25_000, 5 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (3_000, 35 * gib));
+        assert_eq!(vram_keep(0, 7).0, 25_000);
         // Around a line of 93 % instead: kept under 91 %, down to 88 %.
         use super::vram_keep_below;
         assert_eq!(vram_keep_below(100 * gib, 90 * gib, 93 * gib).0, 600_000);
-        assert_eq!(vram_keep_below(100 * gib, 92 * gib, 93 * gib), (5_000, 4 * gib));
-        assert_eq!(vram_keep_below(100 * gib, 99 * gib, 93 * gib), (1_500, 11 * gib));
+        assert_eq!(vram_keep_below(100 * gib, 92 * gib, 93 * gib), (25_000, 4 * gib));
+        assert_eq!(vram_keep_below(100 * gib, 99 * gib, 93 * gib), (3_000, 11 * gib));
+    }
+
+    #[test]
+    fn dirty_maps_tracks_pending_mapping_flushes() {
+        assert!(!super::strict_resident() || super::not_resident() == super::D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT);
+        assert_eq!(super::dirty_maps(), super::SYNCED_MAP.load(std::sync::atomic::Ordering::Acquire) != super::DIRTY_MAP.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
@@ -11584,6 +11975,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+        // Tight host RAM (16 GB PCs) trims idle buffers sooner
+        assert_eq!(super::ram_idle_for_host(Some(8 * gib), false, true), 4_000);
+        assert_eq!(super::ram_idle_for_host(Some(3 * gib), false, true), 2_000);
+        assert_eq!(super::ram_idle_for_host(Some(gib), false, true), 1_000);
     }
 }
 

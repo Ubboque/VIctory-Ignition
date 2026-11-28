@@ -1533,7 +1533,7 @@ struct Workers {
 /// ~50 us kernel condvar wakeup; 0 disables spinning).
 fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(25));
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
     if most == 0 {
         return;
     }
@@ -4223,33 +4223,42 @@ impl Shadow {
                 at = next;
             }
         }
+        const COPY_PIECE: usize = 1 << 20;
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to);
                     continue;
                 }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
-                let mut at = from;
-                while at < to {
-                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
-                    } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                let mut piece_from = from;
+                while piece_from < to {
+                    let piece_to = (piece_from + COPY_PIECE).min(to);
+                    title.resize(piece_to - piece_from, 0);
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), piece_from as *const u8, piece_to - piece_from, false);
+                    let mut at = piece_from;
+                    while at < piece_to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(piece_to);
+                        let slice = &title[at - piece_from..next - piece_from];
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there: no shader's range
+                        // holds it, and the parts of a refresh lie apart.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                        if slice == held {
+                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        } else {
+                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                            held.copy_from_slice(slice);
+                            self.changed(at - start, next - start);
+                            self.card_changed(at - start, next - start);
+                        }
+                        at = next;
                     }
-                    at = next;
+                    piece_from = piece_to;
                 }
+            }
+            if title.capacity() > COPY_PIECE {
+                *title = Vec::new();
             }
         });
         to - from

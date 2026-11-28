@@ -280,15 +280,36 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of upload
+/// memory it keeps, and when it was pushed (`crate::host::now_ms`).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
 #[cfg(windows)]
 unsafe impl Send for Idle {}
+
+/// How long an idle pooled list may sit unused before [`recycle`] trims it
+/// (`VICTORY_LIST_POOL_IDLE_S`, or [`crate::host::allocator_trim`]).
+#[cfg(windows)]
+fn idle_trim() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_IDLE_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&s| s > 0)
+            .or_else(crate::host::allocator_trim)
+    })
+}
+
+/// Counts how many leading elements in `pushed_at` (oldest first) are older
+/// than `max_age_ms` at `now_ms`.
+#[cfg(any(windows, test))]
+fn stale_prefix_len(pushed_at: impl Iterator<Item = u64>, now_ms: u64, max_age_ms: u64) -> usize {
+    pushed_at.take_while(|&ts| now_ms.saturating_sub(ts) > max_age_ms).count()
+}
 
 /// Host lists that have run, reset and ready to record: the host side of
 /// a list a queue held, or of a part of a list cut at a wait, is taken
@@ -324,13 +345,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -344,6 +365,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let now = crate::host::now_ms();
+    let mut trimmed = Vec::new();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -357,10 +380,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
         }
     }
+    if let Some(secs) = idle_trim() {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = stale_prefix_len(idle.0.iter().map(|item| item.2), now, secs * 1000);
+        if stale > 0 {
+            let drained_bytes: u64 = idle.0[..stale].iter().map(|item| item.1).sum();
+            idle.1 -= drained_bytes;
+            trimmed.extend(idle.0.drain(..stale));
+        }
+    }
+    drop(trimmed);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -2516,5 +2549,12 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn stale_prefix_trims_old_pooled_lists() {
+        let times = [1_000, 5_000, 29_999, 30_000, 45_000];
+        assert_eq!(stale_prefix_len(times.iter().copied(), 60_000, 30_000), 3);
+        assert_eq!(stale_prefix_len(times.iter().copied(), 20_000, 30_000), 0);
     }
 }

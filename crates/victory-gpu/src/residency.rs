@@ -95,12 +95,27 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
+pub(crate) fn tight_host_ram() -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB))
+}
+
+fn next_pressure_for(was: bool, physical: u64, commit: u64, tight: bool) -> bool {
+    let (enter_phys, recover_phys, enter_commit, recover_commit) = if tight {
+        (2 * GIB, 3 * GIB, 4 * GIB, 6 * GIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        (3 * GIB, 5 * GIB, 4 * GIB, 6 * GIB)
+    };
+    if was {
+        physical < recover_phys || commit < recover_commit
+    } else {
+        physical <= enter_phys || commit <= enter_commit
     }
+}
+
+#[cfg(test)]
+fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_for(was, physical, commit, false)
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -109,7 +124,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, tight_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -185,6 +200,11 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure_for(false, 2 * GIB, 16 * GIB, true));
+        assert!(!next_pressure_for(false, 3 * GIB, 8 * GIB, true));
+        assert!(next_pressure_for(true, 3 * GIB - 1, 10 * GIB, true));
+        assert!(next_pressure_for(true, 4 * GIB, 6 * GIB - 1, true));
+        assert!(!next_pressure_for(true, 3 * GIB, 6 * GIB, true));
     }
 
     #[test]

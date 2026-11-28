@@ -74,18 +74,31 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
+    ("VICTORY_WINDOW_KB", "1024"),
+    ("VICTORY_WINDOW_TAILS", "1"),
+    // Host command allocator/prelude/budget memory cuts (`victory-memory-stack`)
+    ("VICTORY_ALLOCATOR_TRIM", "1"),
+    ("VICTORY_PRELUDE_POOL", "1"),
+    ("VICTORY_BUDGET_PACK", "1"),
     // Textures
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "16"),
+    ("VICTORY_TEXTURE_STAGE_MS", "12"),
+    ("VICTORY_EARLY_TEXTURES_MS", "8"),
+    ("VICTORY_BAKE_TEXTURES_MS", "40"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
     ("VICTORY_POOL_SMALL", "0"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
+    // Pipeline compilation & smooth transition budgets
+    ("VICTORY_PIPELINE_WAIT_MS", "15"),
+    ("VICTORY_SCREEN_WAIT_MS", "80"),
+    ("VICTORY_SCENE_WAIT_MS", "150"),
+    ("VICTORY_PIPELINE_LOWEST", "0"),
     // Descriptor heaps' records
     ("VICTORY_HEAP_SYNC_FIRST", "1"),
     ("VICTORY_SYNC_IN_PLACE", "1"),
@@ -100,8 +113,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
-    // Constant-ring copies stay ordered with card steps instead of stalling submissions
-    ("VICTORY_PLACED_ORDER", "1"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
 ];
@@ -276,6 +287,10 @@ impl HardwareProfile {
     fn default_fps(self) -> u32 {
         if self.older_rtx { 30 } else { 1000 }
     }
+
+    fn default_pipeline_workers(self) -> Option<&'static str> {
+        (self.logical_cores <= 12).then_some("5")
+    }
 }
 
 /// The settings of a start and whether it is the Series S profile: the
@@ -313,7 +328,7 @@ fn settings(
         || o.more.iter().any(|m| m.trim().starts_with("VICTORY_MFG_UNLOCKER=1"));
     let use_dlss_fg = fg_type == "dlss" || (fg_type == "auto" && (!profile.older_rtx || mfg_on));
     let room_pct = if profile.older_rtx {
-        if framegen { "78" } else { "84" }
+        if framegen { "78" } else { "82" }
     } else if framegen {
         "80"
     } else {
@@ -322,6 +337,9 @@ fn settings(
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    if let Some(workers) = profile.default_pipeline_workers() {
+        set("VICTORY_PIPELINE_WORKERS", workers);
+    }
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
@@ -1046,7 +1064,24 @@ mod tests {
         assert_eq!(get("VICTORY_FRAMEGEN"), None);
         assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
-        assert_eq!(get("VICTORY_PLACED_ORDER"), Some("1"));
+        assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("0"));
+        assert_eq!(get("VICTORY_PLACED_ORDER"), None);
+        assert_eq!(get("VICTORY_WINDOW_KB"), Some("1024"));
+        assert_eq!(get("VICTORY_WINDOW_TAILS"), Some("1"));
+        assert_eq!(get("VICTORY_ALLOCATOR_TRIM"), Some("1"));
+        assert_eq!(get("VICTORY_PRELUDE_POOL"), Some("1"));
+        assert_eq!(get("VICTORY_BUDGET_PACK"), Some("1"));
+        assert_eq!(get("VICTORY_PIPELINE_WAIT_MS"), Some("15"));
+        assert_eq!(get("VICTORY_SCREEN_WAIT_MS"), Some("80"));
+        assert_eq!(get("VICTORY_SCENE_WAIT_MS"), Some("150"));
+        assert_eq!(get("VICTORY_PIPELINE_LOWEST"), Some("0"));
+        assert_eq!(get("VICTORY_TEXTURE_CATCHUP"), Some("0"));
+        assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("12"));
+        assert_eq!(get("VICTORY_EARLY_TEXTURES_MS"), Some("8"));
+        assert_eq!(get("VICTORY_BAKE_TEXTURES_MS"), Some("40"));
+        if profile.logical_cores <= 12 {
+            assert_eq!(get("VICTORY_PIPELINE_WORKERS"), Some("5"));
+        }
 
         // Explicit CLI choices still override the hardware profile.
         o.dlss = Some("performance".to_owned());

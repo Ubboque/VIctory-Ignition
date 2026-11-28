@@ -303,10 +303,6 @@ fn default_thin_threads(logical_cores: usize) -> usize {
     if logical_cores <= 8 {
         (logical_cores / 2).max(2)
     } else if logical_cores <= 12 {
-        // Leave headroom on 6-core/12-thread CPUs (e.g. i5-12400F) for the
-        // title's recording threads, submission line, and helper pools.
-        4
-    } else if logical_cores <= 16 {
         6
     } else {
         8
@@ -998,8 +994,8 @@ mod tests {
     #[test]
     fn default_thin_threads_scales_for_cpu_cores() {
         assert_eq!(default_thin_threads(4), 2);
-        assert_eq!(default_thin_threads(12), 4);
-        assert_eq!(default_thin_threads(16), 6);
+        assert_eq!(default_thin_threads(12), 6);
+        assert_eq!(default_thin_threads(16), 8);
         assert_eq!(default_thin_threads(24), 8);
     }
 }

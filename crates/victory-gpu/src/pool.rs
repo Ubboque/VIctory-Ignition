@@ -43,6 +43,7 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
+    let tight_ram = crate::residency::tight_host_ram();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
@@ -52,14 +53,22 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
+        let staging_limit = staging_spare_limit(limit, pressure, crate::residency::critical_commit(), tight_ram);
         pool.reclaim(tick, staging_limit, true);
+    }
+}
+
+/// Cap idle host-RAM staging blocks (`D3D12_HEAP_TYPE_UPLOAD` in system RAM)
+/// strictly on 16 GB PCs instead of reusing the VRAM block limit (`SPARE_KEPT`).
+fn staging_spare_limit(limit: usize, pressure: bool, critical: bool, tight_ram: bool) -> usize {
+    if critical {
+        0
+    } else if pressure {
+        usize::from(!tight_ram)
+    } else if tight_ram {
+        limit.min(1)
+    } else {
+        limit.min(STAGING_KEPT)
     }
 }
 
@@ -679,11 +688,15 @@ pub(crate) unsafe fn texture(
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
+        if let Some(h) = &heap {
+            if crate::host::strict_resident() {
+                if let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)) {
+                    tracing::warn!(error = %e, "a block of texture memory is not resident");
+                    return None;
+                }
+            } else {
+                crate::host::mark_unmapped();
+            }
         }
         heap
     })?;
@@ -890,5 +903,14 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn staging_spare_limit_caps_16gb_staging() {
+        assert_eq!(staging_spare_limit(SPARE_KEPT, false, true, false), 0);
+        assert_eq!(staging_spare_limit(SPARE_KEPT, true, false, false), 1);
+        assert_eq!(staging_spare_limit(SPARE_KEPT, true, false, true), 0);
+        assert_eq!(staging_spare_limit(SPARE_KEPT, false, false, true), 1);
+        assert_eq!(staging_spare_limit(SPARE_KEPT, false, false, false), STAGING_KEPT);
     }
 }

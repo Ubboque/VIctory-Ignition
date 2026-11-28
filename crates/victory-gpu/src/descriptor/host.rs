@@ -3040,6 +3040,9 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        if !ready.is_empty() && crate::host::dirty_maps() && let Some(host) = host() {
+            let _ = crate::host::flush_mapped(&host.device);
+        }
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {

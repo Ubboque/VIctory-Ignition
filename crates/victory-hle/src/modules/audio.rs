@@ -492,15 +492,19 @@ impl Xma {
         wake_decoder();
     }
 
-    /// Fills every enabled context's output as far as it has room.
-    fn pump(&self) {
+    /// Fills every enabled context's output as far as it has room; returns
+    /// whether any enabled voice wrote output blocks or still had queued PCM.
+    fn pump(&self) -> bool {
         let start = Instant::now();
         let mut active = 0;
+        let mut busy = false;
         for index in 0..self.voices.len() as u32 {
             if let (Some(context), Some(voice)) =
                 (self.context(index), &mut *lock(&self.voices[index as usize]))
             {
-                pump(context, voice);
+                if pump(context, voice) {
+                    busy = true;
+                }
                 active += 1;
             }
         }
@@ -508,14 +512,16 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        busy
     }
 }
 
-fn pump(context: Context, voice: &mut Voice) {
+fn pump(context: Context, voice: &mut Voice) -> bool {
     let size = context.field(0, 22, 5);
     if size == 0 {
-        return;
+        return false;
     }
+    let mut wrote = false;
     while context.field(1, 31, 1) == 1 {
         // A skipped frame or an input boundary can advance the decoder without
         // producing samples. Publish only complete blocks, except the final
@@ -527,20 +533,21 @@ fn pump(context: Context, voice: &mut Voice) {
             }
         }
         if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
-            return;
+            return wrote;
         }
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
         let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
-            return;
+            return wrote;
         };
         for pair in out.as_chunks_mut::<2>().0 {
             let sample = voice.pcm.pop_front().unwrap_or(0);
             voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
             pair.copy_from_slice(&sample.to_le_bytes());
         }
+        wrote = true;
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
@@ -553,6 +560,7 @@ fn pump(context: Context, voice: &mut Voice) {
             context.set_field(1, 31, 1, 0);
         }
     }
+    wrote
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -691,10 +699,24 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    #[cfg(windows)]
+                    // SAFETY: sets this dedicated XMA decoder thread above worker
+                    // threads so scene/pipeline/texture bursts never starve audio rings.
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    }
                     loop {
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        let busy = xma().pump();
+                        if busy {
+                            std::thread::yield_now();
+                        } else {
+                            // A 256-byte stereo 48 kHz output block lasts ~1.33 ms; park
+                            // 1 ms so rings refill reliably even under CPU bursts.
+                            std::thread::park_timeout(std::time::Duration::from_millis(1));
+                        }
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())

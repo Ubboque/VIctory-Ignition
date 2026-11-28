@@ -253,6 +253,18 @@ fn screen_budget() -> Duration {
     })
 }
 
+/// As [`wait_budget`], for confirmed opening-scene / bake producers (`VICTORY_SCENE_WAIT_MS`,
+/// defaults to [`screen_budget`] when unset).
+fn scene_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_SCENE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .map_or_else(screen_budget, Duration::from_millis)
+    })
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero()
@@ -333,7 +345,11 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = if screen {
+        if p.scene_input { scene_budget() } else { screen_budget() }
+    } else {
+        wait_budget()
+    };
     if budget.is_zero() {
         return;
     }
@@ -419,9 +435,12 @@ fn slow_limit() -> usize {
 }
 
 struct Queue {
-    /// Requested passes over the screen: before all others, and the only ones
-    /// [`SCREEN_WORKERS`] take.
+    /// Requested passes over the screen: before all others, and drained
+    /// first by [`SCREEN_WORKERS`].
     screen: VecDeque<Arc<Pending>>,
+    /// Early-warmed screen passes: drained by [`SCREEN_WORKERS`] when
+    /// `screen` is empty so cutscene/gameplay transitions pre-compile them.
+    early_screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -434,11 +453,16 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            early_screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
         }
+    }
+
+    fn is_foreground_empty(&self) -> bool {
+        self.screen.is_empty() && self.requested.is_empty()
     }
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
@@ -457,6 +481,8 @@ impl Queue {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if p.screen && screens_first() {
+            self.early_screen.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
         } else {
@@ -471,8 +497,15 @@ impl Queue {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
+        if p.is_none() && screens_only {
+            p = unclaimed(&mut self.early_screen);
+        }
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self
+                .requested
+                .pop_front()
+                .or_else(|| unclaimed(&mut self.early))
+                .or_else(|| unclaimed(&mut self.early_screen));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -519,7 +552,15 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let base_slow = slow_limit();
+        let effective_slow = if base_slow == usize::MAX {
+            usize::MAX
+        } else if queue.is_foreground_empty() {
+            (base_slow * 2).max(2)
+        } else {
+            base_slow
+        };
+        if let Some(p) = queue.pop(screens_only, effective_slow) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -742,5 +783,24 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn screen_workers_prewarm_early_screen_pipelines() {
+        let of = |screen| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = screen;
+            Arc::new(p)
+        };
+        let (early_world, early_screen, req_screen) = (of(false), of(true), of(true));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&early_world, EARLY), Some(true));
+        assert_eq!(queue.push(&early_screen, EARLY), Some(true));
+        assert_eq!(queue.push(&req_screen, REQUESTED), Some(true));
+        // Requested screen goes first, then early screen, never non-screen work.
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &req_screen));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &early_screen));
+        assert!(queue.pop(true, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early_world));
     }
 }
