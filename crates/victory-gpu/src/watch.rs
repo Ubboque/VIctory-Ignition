@@ -3146,8 +3146,10 @@ pub(crate) fn install() {
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
-        // other reason).
-        for _ in 0..3 {
+        // other reason). Check `writable(at)` under `guards()` too: dropping
+        // the lock before checking let heavy multi-thread re-guarding win all
+        // three retries and fall out into `EXCEPTION_CONTINUE_SEARCH`.
+        for _ in 0..8 {
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
@@ -3175,6 +3177,12 @@ pub(crate) fn install() {
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
                     crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
                 }
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if writable(at) {
+                drop(g);
+                #[cfg(feature = "diagnostics")]
+                crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
