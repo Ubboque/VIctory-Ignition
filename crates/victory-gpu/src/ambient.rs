@@ -252,7 +252,7 @@ fn reflect_turn() -> bool {
     };
     if on {
         let n = HELD.fetch_add(1, Ordering::Relaxed);
-        if n % 300 == 0 {
+        if n.is_multiple_of(300) {
             tracing::warn!(held = n + 1, part = reflect(), "reflections held to the light around");
         }
     }

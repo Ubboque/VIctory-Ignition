@@ -30,3 +30,32 @@ Starting baseline: `d7939eb` (preserving earlier `60c66f0` and `e94e2ea` synchro
 
 - **Write-watch address-reuse & parallel test fix (`crates/victory-gpu/src/watch.rs`):** Cleared stale `g.opened` rest timestamps and `put_count` entries across unmapped/remapped virtual block ranges in `title_memory_changed` (`O(range)` removal instead of retaining `hot.is_zero()` entries across remaps) and guarded the read-only verification loop in `stores_and_copies_of_the_title_leave_the_guard` with `title_memory_reading()`. Verified 5 consecutive parallel runs of all 35 `watch::tests` (`175/175` passed, `0` failures).
 - **Gameplay validation note:** All synthetic, unit, shader-translation, concurrency, and D3D12 device tests on RTX 3060 pass; real open-world driving FPS, frame-time percentiles, and committed RAM under prolonged gameplay still require manual verification using the freshly built `target\release\victory.exe`.
+
+## Checkpoint 6 (`b8bdc03`, `f1ab2c2`, `0908d7b`) — Frame-generation snapshot lifetime
+
+- **Stable FG inputs (`crates/victory-gpu/src/streamline.rs`, `streamline/fsr.rs`):** Depth and motion vectors are cloned into a three-slot ring instead of being taken from the next frame's live textures; HUDless colour gets its own three-slot ring so next-frame rendering cannot overwrite what FSR is interpolating. Superseded rings are moved to `FG_RETIRED_RINGS` and are released only in `retire()`, after FidelityFX has stopped calling its context and `DISPATCH_WAIT_FOR_PRESENTS_DX12` has waited for presents in flight. Current rings are intentionally never cleared early.
+- **Unsafe snapshot flags removed:** Cloned snapshots are created with `D3D12_RESOURCE_FLAG_NONE`; a depth format used only as a non-pixel-shader SRV needs no depth-stencil flag. This avoids relying on a live texture's snapshot lifetime or flags.
+- **History reset:** `reset_history()` also resets on severe frame-time spikes (`>125 ms`), in addition to camera cuts and render-size changes.
+- **Pure tests:** slot cycling, HUDless ring cycling, `fg_ring_stale` invalidation, and frame-time reset. Targeted run: `cargo test -p victory-gpu --locked --lib streamline::` — 19 passed, 0 failed.
+
+## Checkpoint 7 (`898cc4e`) — Steep-angle water and indoor reflection fallbacks
+
+- **Water light (`crates/victory-gpu/src/pipeline/make.rs`, `host/menu.rs`, `README.md`):** The two omitted tiled transmission kernels (`5dc3b25986622949`, `6f225b641c5b0708`) run by default. Omission leaves the transmission UAV unwritten, which makes steep-angle water black when the sky's Fresnel term fades; it is now an explicit opt-out, `VICTORY_WATER_LIGHT=0`, and the menu says so. The wave-wide translation is **not** claimed fixed: repository evidence says it is slower and can leave dark tiles.
+- **Synthetic water fixture:** A CPU-only UAV fixture shows omission leaves transmission zero while the default kernels write nonzero transmission. This is policy/fixture evidence, not a gameplay visual result.
+- **Indoor soft shoulders (`crates/victory-gpu/src/ambient.rs`, `apps/victory/src/play.rs`):** Hard luminance clamps were replaced by soft shoulders (`c /= 1.0 + dot(c, LUMA)`, `found /= 1.0 + dot(found, LUMA)/0.16`, alpha room cap `clamp(dot(found, LUMA), 1e-4, 0.08)`), and `VICTORY_AMBIENT_SPECULAR` defaults to `0.22` instead of `1`. These bound sunlit-window glare on glossy indoor floors without adding a tint.
+
+## Checkpoint 8 (`5b3f599`) — Last-write reflection hold (user-supplied patch integrated)
+
+- **User patch applied on top, without removing earlier work (`ambient.rs`, `draw.rs`, `pipeline.rs`, `play.rs`):** Adds `Role::Reflect`, a `VICTORY_AMBIENT_REFLECT=<part>` hold that caps the final reflection write to a part of the room light, and `VICTORY_REFLECT_SCREEN=1` to follow `CS_ResolveScreenSpace` rather than the made-but-not-dispatched `CS_CombinedReflections`. Both are enabled in play defaults (`1` and `1`), and `VICTORY_AMBIENT_REFLECT_TURNS=<seconds>` allows A/B by turns.
+- **Two hold shaders:** A packed R9G9B9E5 hold and a typed R11G11B10_FLOAT hold are compiled as pipelines; the existing `REFLECT` miss-shader macro is preserved and the new kernels use `HOLD`/`HOLDF` so nothing was overwritten. The D3D12 device test `ambient::tests::the_passes_build` compiled both new pipelines successfully.
+- **Hooks:** Direct and indirect dispatches can reach the hold; optional `VICTORY_LOG_PASSES=<word,...>` logs named passes and dispatch rates for diagnosing which reflection program actually runs.
+- **Integration adaptations:** The patch's `REFLECT`/`REFLECTF` shader macros are `HOLD`/`HOLDF` here so the existing `REFLECT` miss-shader macro stays intact; root constants grew from 12 to 13 so the existing `once` word is preserved. Its `CS_UpdateHistory` role test was omitted because the patch's own role matcher names `CS_CombinedReflections` and `CS_ResolveScreenSpace_ed816b5d`, not `CS_UpdateHistory`.
+
+## Validation status
+
+- Targeted: FG 19 passed; ambient 8 passed; water 2 passed; menu 3 passed. `ambient::tests::the_passes_build` compiles the HOLD/HOLDF pipelines on the device.
+- `cargo test -p victory-gpu --locked --lib`: 471 passed, 0 failed, 37 ignored after the rendering edits, after the reflection-hold patch, and after the final clippy-style adjustments.
+- `cargo test --workspace --locked`: exit 0; aggregate 1117 passed, 0 failed, 48 ignored after the reflection-hold patch.
+- `watch::tests`: 5 consecutive runs of all 35 tests passed. One earlier full parallel suite had a transient `what_the_kernel_writes_through_is_not_guarded_for_another_view` assertion failure (`Some([25111917])` vs `Some([])`); three clean full reruns and all targeted reruns followed. No watch code was changed for this build.
+- `cargo xtask policy`: 293 files ok. `cargo clippy --workspace --locked`: exit 0 with 25 warnings, all pre-existing; the patch's initial `n % 300` and `sort_by` were changed to `is_multiple_of`/`sort_by_key` so no new warning remains. `cargo fmt --all -- --check` still reports pre-existing repository-wide drift; targeted comparison shows the new FG lines were formatted and no new formatting class was added by the reflection patch.
+- **Not runtime-verified:** Real FG artifacts, black water, floor reflections, FPS/P95/P99, committed RAM, and page faults require the user's gameplay run. Synthetic fixtures and unit tests do not prove visual correctness or frame-rate gains.

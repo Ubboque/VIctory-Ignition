@@ -380,7 +380,7 @@ pub(crate) fn count_named(pipeline: usize, container: &[u8]) {
     if since.elapsed().as_secs() >= 10 {
         let secs = since.elapsed().as_secs_f64();
         let mut all: Vec<_> = counts.drain().collect();
-        all.sort_by(|a, b| b.1.cmp(&a.1));
+        all.sort_by_key(|a| std::cmp::Reverse(a.1));
         let line = all
             .iter()
             .take(40)
