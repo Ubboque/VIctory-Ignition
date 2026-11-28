@@ -539,16 +539,7 @@ fn sweep() {
             }
             crate::pool::room(host().and_then(|h| h.video_memory()));
         }
-        1 => {
-            crate::shadow::let_go_idle();
-        }
-        2 => {
-            crate::pipeline::trim_library();
-            crate::texture::let_go_idle();
-        }
-        _ => {
-            crate::resource::let_go_idle();
-        }
+        _ => reclaim(phase),
     }
     // Each phase runs on the submitting thread. Attribute a long one by
     // name so a freeze says which subsystem kept the frame waiting.
@@ -561,6 +552,94 @@ fn sweep() {
     crate::stalls::observe(PHASES[phase as usize], PHASES[phase as usize], phase_started.elapsed());
     crate::stalls::log_due();
     SWEEP_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Microseconds reclamation took on its own thread, and requests left waiting
+/// for it, since the last frame line. Reclamation no longer runs on the
+/// submitting thread: it scans thousands of entries and is not needed before
+/// the next submission (every release is fenced by [`retire`]).
+pub(crate) static RECLAIM_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static RECLAIM_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECLAIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Takes the single in-flight/waiting slot. A second request is deferred, not
+/// queued: reclamation never builds a backlog that competes with rendering.
+fn take_reclaim_slot(pending: &std::sync::atomic::AtomicBool) -> bool {
+    !pending.swap(true, Ordering::AcqRel)
+}
+
+/// Queues one bounded reclamation phase. At most one is running and one is
+/// waiting: a burst of requests cannot build an unbounded backlog or stack
+/// workers on top of the title's threads.
+fn reclaim(phase: u64) {
+    use std::sync::mpsc::{Sender, channel};
+    static ASKS: OnceLock<Option<Mutex<Sender<u8>>>> = OnceLock::new();
+    if !take_reclaim_slot(&RECLAIM_PENDING) {
+        RECLAIM_DEFERRED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let asks = ASKS.get_or_init(|| {
+        let (send, ask) = channel::<u8>();
+        let spawned = std::thread::Builder::new()
+            .name("victory-reclaim".into())
+            .spawn(move || {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                for phase in ask {
+                    reclaim_work(u64::from(phase));
+                    // Reset only after the work: the queue stays bounded and
+                    // a slow pass cannot pile more passes onto the worker.
+                    RECLAIM_PENDING.store(false, Ordering::Release);
+                }
+            });
+        if spawned.is_err() {
+            None
+        } else {
+            Some(Mutex::new(send))
+        }
+    });
+    match asks {
+        Some(asks) => {
+            if asks.lock().unwrap_or_else(|e| e.into_inner()).send(phase as u8).is_err() {
+                RECLAIM_PENDING.store(false, Ordering::Release);
+            }
+        }
+        None => {
+            // A thread could not be made: do the work here rather than
+            // silently keeping everything for the rest of the run.
+            RECLAIM_PENDING.store(false, Ordering::Release);
+            reclaim_work(phase);
+        }
+    }
+}
+
+/// A reclamation phase, on the background worker. Each phase keeps its own
+/// locks and every object it drops goes through [`retire`], so a submission
+/// that starts while this runs still holds its resources.
+fn reclaim_work(phase: u64) {
+    let began = std::time::Instant::now();
+    let op = match phase {
+        1 => {
+            crate::shadow::let_go_idle();
+            "sweep: shadow windows"
+        }
+        2 => {
+            crate::pipeline::trim_library();
+            crate::texture::let_go_idle();
+            "sweep: pipeline library and staging"
+        }
+        3 => {
+            crate::resource::let_go_idle();
+            "sweep: host texture copies"
+        }
+        _ => "sweep: unknown",
+    };
+    let elapsed = began.elapsed();
+    RECLAIM_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    crate::stalls::observe(op, op, elapsed);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -10273,11 +10352,14 @@ impl Meter {
             let pipe_wait_ms = crate::pipeline::make::PIPELINE_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
             let bake_wait_ms = crate::draw::BAKE_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
             let sweep_ms = SWEEP_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+            let reclaim_us = RECLAIM_US.swap(0, Ordering::Relaxed);
+            let reclaim_ms = reclaim_us as f64 / 1000.0 / frames;
+            let reclaim_deferred = RECLAIM_DEFERRED.swap(0, Ordering::Relaxed);
             let fg_fps = fps * f64::from(crate::streamline::shown_per_frame());
             let (low_0_1, p50_ms, p95_ms, max_ms) = (ft.low_0_1pct_fps, ft.p50_ms, ft.p95_ms, ft.max_ms);
             tracing::info!(
                 "{fps:.1} native fps (FG {fg_fps:.1} fps, 1% low {low_1pct:.1}, 0.1% low {low_0_1:.1}), {ms:.1} ms/frame [p50 {p50_ms:.1}, p95 {p95_ms:.1}, p99 {p99_ms:.1}, max {max_ms:.1} ms] ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB, pipe_wait {pipe_wait_ms:.1} ms, bake_wait {bake_wait_ms:.1} ms, sweep {sweep_ms:.2} ms; {gpu:.1} on the \
+                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB, pipe_wait {pipe_wait_ms:.1} ms, bake_wait {bake_wait_ms:.1} ms, sweep {sweep_ms:.2} ms, reclaim {reclaim_ms:.2} ms off-thread ({reclaim_deferred} deferred); {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} [compiling {drop_compiling:.0}, translate {drop_translate:.0}, refused {drop_refused:.0}, null_pso {drop_null:.0}, bind/geom {drop_bind:.0}, bvh_off {drop_builder:.0}] ({making} being made) and \
                  {indirect:.0} indirect (intentionally omitted per frame: configured {configured:.0}, water lighting {water:.0}, \
@@ -12212,6 +12294,17 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::ram_idle_for_host(Some(8 * gib), false, true), 4_000);
         assert_eq!(super::ram_idle_for_host(Some(3 * gib), false, true), 2_000);
         assert_eq!(super::ram_idle_for_host(Some(gib), false, true), 1_000);
+    }
+
+    #[test]
+    fn reclaim_has_one_slot_so_a_burst_cannot_pile_work_on_the_title() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pending = AtomicBool::new(false);
+        assert!(super::take_reclaim_slot(&pending), "the first phase is taken");
+        // One more may wait, but a third cannot: there is only one slot.
+        assert!(!super::take_reclaim_slot(&pending), "a burst is deferred");
+        pending.store(false, Ordering::Release);
+        assert!(super::take_reclaim_slot(&pending), "the slot opens after the work");
     }
 }
 
