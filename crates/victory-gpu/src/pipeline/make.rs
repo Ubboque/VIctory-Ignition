@@ -512,6 +512,9 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if waited.as_millis() as u64 >= crate::stalls::TRACK_MS {
+        crate::stalls::observe("pipeline wait", &hashes(p), waited);
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

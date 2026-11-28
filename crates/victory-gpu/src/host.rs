@@ -526,6 +526,7 @@ fn sweep() {
     }
     let started = std::time::Instant::now();
     let phase = PHASE.fetch_add(1, Ordering::Relaxed) & 3;
+    let phase_started = started;
     match phase {
         0 => {
             #[cfg(feature = "diagnostics")]
@@ -549,6 +550,16 @@ fn sweep() {
             crate::resource::let_go_idle();
         }
     }
+    // Each phase runs on the submitting thread. Attribute a long one by
+    // name so a freeze says which subsystem kept the frame waiting.
+    const PHASES: [&str; 4] = [
+        "sweep: residency and pools",
+        "sweep: shadow windows",
+        "sweep: pipeline library and staging",
+        "sweep: host texture copies",
+    ];
+    crate::stalls::observe(PHASES[phase as usize], PHASES[phase as usize], phase_started.elapsed());
+    crate::stalls::log_due();
     SWEEP_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
@@ -3904,7 +3915,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
     let waiting = std::time::Instant::now();
-    let _waiting = crate::timeline::span(match why {
+    let why_name = match why {
         WHY_SYNC => "waiting for landings: everything (a present, the sweep)",
         WHY_VALUE => "waiting for landings: a memory value",
         WHY_STALE => "waiting for landings: title memory changed under shader writes",
@@ -3912,14 +3923,17 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         WHY_MOST => "waiting for landings: lists in the air",
         WHY_FENCE => "waiting for landings: a blocking fence wait",
         _ => "waiting for landings: another reason",
-    });
+    };
+    let _waiting = crate::timeline::span(why_name);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    let resource = format!("fence target {}, reason {why}, {} late entries", line.target, line.line.len());
     drop(line);
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    crate::stalls::observe(why_name, &resource, std::time::Duration::from_micros(us));
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
