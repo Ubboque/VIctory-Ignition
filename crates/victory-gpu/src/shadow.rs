@@ -5402,6 +5402,15 @@ fn holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> 
         .max_by_key(|&(start, bytes)| (bytes, std::cmp::Reverse(start)))
 }
 
+/// Prefer the existing draw binding in this cell. On a miss, look for a
+/// spanning allocation nearby before making another copy of the same bytes.
+fn draw_window<T>(map: &BTreeMap<(u64, u64), T>, cell: u64, address: u64, end: u64) -> Option<(u64, u64)> {
+    let local = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+    holder(local, address, end).or_else(|| {
+        let previous = map.range((cell.saturating_sub(WINDOW), 0)..(cell, 0)).rev().take(16);
+        holder(previous.map(|(key, _)| *key), address, end)
+    })
+}
 /// Whether windows may be smaller than their 4 MiB cell (a finer grid, or
 /// tails): only then is there more than one window to choose from.
 fn fine() -> bool {
@@ -5544,11 +5553,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
         } else if any && fine() && !unsized_ask {
-            // The windows that begin in the ask's cell at or below the ask (one
-            // that begins in a cell below and reaches this far is passed over:
-            // the ask then makes its own).
-            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            holder(there, address, end).unwrap_or(named)
+            draw_window(map, cell, address, end).unwrap_or(named)
         } else {
             named
         }
@@ -5814,6 +5819,22 @@ mod window_tests {
         assert_eq!(holder(two.into_iter(), ask, end), Some((cell + 0x4_0000, 0x8_0000)));
     }
 
+    #[test]
+    fn sized_draws_reuse_a_window_across_a_cell_boundary() {
+        let mut windows = std::collections::BTreeMap::new();
+        let mib = 1 << 20;
+        let spanning = (3 * mib, 2 * mib);
+        windows.insert(spanning, ());
+        for offset in [0, 256, mib - 256] {
+            let address = WINDOW + offset;
+            assert_eq!(super::draw_window(&windows, WINDOW, address, address + 256), Some(spanning));
+        }
+        assert_eq!(super::draw_window(&windows, WINDOW, 5 * mib - 128, 5 * mib + 128), None);
+        let local = (WINDOW, mib);
+        windows.insert(local, ());
+        assert_eq!(super::draw_window(&windows, WINDOW, WINDOW, WINDOW + 256), Some(local));
+        assert_eq!(super::draw_window(&windows, 0, 0, 256), None);
+    }
     /// What windows lie over counts each byte once.
     #[test]
     fn overlapping_windows_cover_their_memory_once() {
