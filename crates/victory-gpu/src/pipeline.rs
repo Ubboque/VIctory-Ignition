@@ -163,6 +163,48 @@ fn record_gone(gone: [u64; 4], warmed: usize) {
     );
 }
 
+/// Reads a translated shader's disk entry, warming the OS page cache, and
+/// says whether it is readable. No translation happens here: a miss leaves
+/// the in-memory shader alone. This lives here, not in `shader_cache.rs`,
+/// because `build.rs` fingerprints that file into the cache key: adding a
+/// read-only helper there would invalidate every cached translation.
+#[cfg(windows)]
+fn warm(fingerprint: &[u8; 32], container: &[u8]) -> bool {
+    use victory_pipeline::{Cache, CacheKey, Converter};
+
+    struct Probe;
+    impl Converter for Probe {
+        fn id(&self) -> &'static str {
+            "shader.dxil"
+        }
+        fn version(&self) -> u32 {
+            // The build fingerprint in the input does the versioning.
+            1
+        }
+        fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+    let Some(pipelines) = library::folder() else {
+        return false;
+    };
+    let Ok(cache) = Cache::open(pipelines.with_file_name("shaders")) else {
+        return false;
+    };
+    let input = [fingerprint.as_slice(), container].concat();
+    let Ok(bytes) = std::fs::read(cache.path_for(&CacheKey::new(&Probe, &input))) else {
+        return false;
+    };
+    // Entries are published by rename, so a complete file is one `cached()`
+    // reads. The magic and DXIL length keep a truncated file from passing;
+    // anything deeper that fails is removed and translated again on use.
+    if !bytes.starts_with(b"VSH1") || bytes.len() < 12 {
+        return false;
+    }
+    let dxil = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    dxil > 0 && 12usize.saturating_add(dxil) <= bytes.len()
+}
+
 /// The work of [`trim_shaders`], on the sweep's background thread. Only a few
 /// shaders are checked at a time: each check reads a disk entry to warm the
 /// OS's page cache, and a burst of them would compete with the title's loads.
@@ -188,7 +230,7 @@ fn sweep_cold_shaders() {
     };
     let warmed: Vec<[u8; 32]> = candidates
         .iter()
-        .filter(|(_, shader)| crate::shader_cache::warm(&fingerprint, &shader.container))
+        .filter(|(_, shader)| warm(&fingerprint, &shader.container))
         .map(|(key, _)| *key)
         .collect();
     if warmed.is_empty() {
@@ -1051,6 +1093,42 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert!(Arc::ptr_eq(map.get(&[1u8; 32]).unwrap(), &held));
         assert_eq!(drop_cold_shaders(&mut map, &cold_keys), [0; 4]);
+    }
+
+    /// The warm check must name exactly the entry [`super::host_shader`]
+    /// reads, without translating, and must refuse a missing or truncated
+    /// entry. It must not change the fingerprinted `shader_cache.rs` to do it.
+    #[cfg(windows)]
+    #[test]
+    fn a_warm_check_finds_only_a_complete_disk_entry() {
+        use victory_pipeline::{Cache, CacheKey, Converter};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("shaders")).unwrap();
+        super::library::use_pipeline_cache(dir.path().join("pipelines"));
+        let fingerprint = [7u8; 32];
+        let container = b"a console container".as_slice();
+        assert!(!warm(&fingerprint, container), "nothing cached yet");
+
+        struct Probe;
+        impl Converter for Probe {
+            fn id(&self) -> &'static str {
+                "shader.dxil"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(Vec::new())
+            }
+        }
+        let input = [fingerprint.as_slice(), container].concat();
+        let path = cache.path_for(&CacheKey::new(&Probe, &input));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"VSH1\x00\x00\x00\x00\x04\x00\x00\x00dxil").unwrap();
+        assert!(warm(&fingerprint, container));
+        assert!(!warm(&fingerprint, b"another container"));
+        std::fs::write(&path, b"VSH1\x00\x00\x00\x00\xff\xff\xff\x7f").unwrap();
+        assert!(!warm(&fingerprint, container), "a truncated entry is refused");
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {

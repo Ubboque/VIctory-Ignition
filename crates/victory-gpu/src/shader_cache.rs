@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use victory_pipeline::{Cache, CacheKey, Converter};
+use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
@@ -144,35 +144,6 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }
-}
-
-/// Warms the disk entry for `container` and says whether it reads back. No
-/// translation happens here: a miss leaves the in-memory shader alone so the
-/// next use keeps its compiled code. Called on the shader sweep's background
-/// thread, so a page-cache miss costs that thread, not the title's submission.
-pub(crate) fn warm(fingerprint: &[u8; 32], container: &[u8]) -> bool {
-    struct Probe;
-    impl Converter for Probe {
-        fn id(&self) -> &'static str {
-            "shader.dxil"
-        }
-        fn version(&self) -> u32 {
-            // The build fingerprint in the input does the versioning.
-            1
-        }
-        fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
-            Ok(Vec::new())
-        }
-    }
-    let Some(cache) = CACHE.get() else {
-        return false;
-    };
-    let input = [fingerprint.as_slice(), container].concat();
-    let path = cache.path_for(&CacheKey::new(&Probe, &input));
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| decode(&bytes))
-        .is_some()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -466,37 +437,6 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
-    }
-
-    #[test]
-    fn warm_finds_the_disk_entry_without_translating() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::open(dir.path()).unwrap();
-        let _ = CACHE.set(cache.clone());
-        let fingerprint = [7u8; 32];
-        let container = b"a console container".as_slice();
-        assert!(!warm(&fingerprint, container), "nothing cached yet");
-        let runs = AtomicU64::new(0);
-        let translate = |_: &[u8]| {
-            runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
-        };
-        assert_eq!(
-            cached(&cache, &fingerprint, container, translate),
-            Ok(shader())
-        );
-        assert_eq!(runs.load(Ordering::Relaxed), 1);
-        assert!(warm(&fingerprint, container), "the entry reads back");
-        assert_eq!(
-            runs.load(Ordering::Relaxed),
-            1,
-            "warming must not translate"
-        );
-        assert!(
-            !warm(&fingerprint, b"another container"),
-            "another miss is not warmed"
-        );
-        assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
