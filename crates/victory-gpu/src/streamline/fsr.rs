@@ -285,6 +285,7 @@ struct Live {
     /// interface (unknown: none was known).
     framegen: Option<(Box<Context>, [u32; 2], [u32; 2], DXGI_FORMAT, u32, DXGI_FORMAT)>,
     frame_id: u64,
+    last_render: Option<[u32; 2]>,
     /// The frame generation context could not be made for these sizes.
     refused: Option<([u32; 2], [u32; 2])>,
 }
@@ -436,7 +437,7 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
-    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
+    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, last_render: None, refused: None });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
@@ -493,6 +494,7 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
         (ffx.destroy)(&mut *context, std::ptr::null());
     }
     live.refused = None;
+    live.last_render = None;
     ON.store(false, Relaxed);
     true
 }
@@ -616,7 +618,7 @@ pub(crate) fn before_present(
             jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
             motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
             frame_time_delta: clamp_frame_ms(inputs.frame_ms),
-            reset: camera.reset,
+            reset: reset_history(camera.reset, live.last_render, camera.render),
             // Nearer plane first unless VICTORY_FSR_RAW_PLANES=1.
             camera_near: camera.near,
             camera_far: camera.far,
@@ -679,6 +681,7 @@ pub(crate) fn before_present(
         once!(warn, code, "FSR 3 frame generation: the configuration failed");
     }
     let on = on && code == OK;
+    live.last_render = fresh.as_ref().filter(|_| on).map(|inputs| inputs.camera.render);
     if ON.swap(on, Relaxed) != on {
         tracing::info!(on, frame_id, "FSR 3 frame generation switched");
     }
@@ -761,6 +764,9 @@ fn async_workloads() -> bool {
 }
 
 /// Orders camera planes with the nearer plane first unless `VICTORY_FSR_RAW_PLANES=1`.
+fn reset_history(camera_cut: bool, previous: Option<[u32; 2]>, current: [u32; 2]) -> bool {
+    camera_cut || previous != Some(current)
+}
 fn prepare_camera(camera: &plan::Camera) -> plan::Camera {
     static RAW: OnceLock<bool> = OnceLock::new();
     if *RAW.get_or_init(|| std::env::var("VICTORY_FSR_RAW_PLANES").is_ok_and(|v| v.trim() == "1")) {
@@ -876,6 +882,14 @@ pub(crate) fn line_counts() -> Option<(u64, u64, u64, u64)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn interpolation_history_requires_consecutive_matching_render_sizes() {
+        let size = [1280, 720];
+        assert!(reset_history(false, None, size));
+        assert!(reset_history(false, Some([960, 540]), size));
+        assert!(reset_history(true, Some(size), size));
+        assert!(!reset_history(false, Some(size), size));
+    }
     #[test]
     fn layouts_match_the_headers() {
         // x64 sizes of the C structures (FidelityFX SDK 2.x headers).
