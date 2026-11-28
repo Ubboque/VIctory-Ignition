@@ -338,10 +338,12 @@ struct Trace {
     /// Samples per channel written to the ring.
     produced: usize,
     /// Blocks the title took (command 18), how often, and how often it
-    /// found the ring less than full.
+    /// requested fewer blocks than the ring capacity.
     taken: usize,
     takes: u32,
     partial_takes: u32,
+    /// Requested output blocks beyond the readable ring depth.
+    short_blocks: u64,
     frames: u32,
     bad_frames: u32,
     /// The loudest sample written.
@@ -433,6 +435,7 @@ impl Xma {
                 taken: 0,
                 takes: 0,
                 partial_takes: 0,
+                short_blocks: 0,
                 frames: 0,
                 bad_frames: 0,
                 peak: 0,
@@ -458,6 +461,7 @@ impl Xma {
             taken = t.taken * SAMPLES_PER_BLOCK / context.channels(),
             takes = t.takes,
             partial_takes = t.partial_takes,
+            short_blocks = t.short_blocks,
             frames = t.frames,
             bad_frames = t.bad_frames,
             peak = t.peak,
@@ -475,9 +479,14 @@ impl Xma {
         };
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
-        let size = context.field(0, 22, 5).max(1);
+        let size = context.field(0, 22, 5);
         // The count is the title's: reduced first, so the sum stays small.
-        let read = (context.field(9, 0, 5) + blocks % size) % size;
+        let previous = context.field(9, 0, 5);
+        if let Some(voice) = slot.as_mut() {
+            let available = readable_blocks(size, previous, context.field(0, 27, 5), context.field(1, 31, 1) == 1);
+            voice.trace.short_blocks += u64::from(blocks.saturating_sub(available));
+        }
+        let read = (previous + blocks % size.max(1)) % size.max(1);
         context.set_field(9, 0, 5, read);
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
@@ -514,6 +523,15 @@ impl Xma {
         }
         busy
     }
+}
+
+/// Equal cursors denote a full ring after the decoder clears the writable bit.
+fn readable_blocks(size: u32, read: u32, write: u32, writable: bool) -> u32 {
+    if size == 0 {
+        return 0;
+    }
+    let depth = (write % size + size - read % size) % size;
+    if depth == 0 && !writable { size } else { depth }
 }
 
 fn pump(context: Context, voice: &mut Voice) -> bool {
@@ -1133,6 +1151,15 @@ mod tests {
         assert!(ring[0x200..].iter().all(|&b| b == 0x55));
     }
 
+    #[test]
+    fn xma_ring_depth_distinguishes_wrap_full_and_empty() {
+        assert_eq!(readable_blocks(0, 0, 0, false), 0);
+        assert_eq!(readable_blocks(4, 3, 1, true), 2);
+        assert_eq!(readable_blocks(4, 6, 2, false), 4);
+        assert_eq!(readable_blocks(4, 6, 2, true), 0);
+        assert_eq!(readable_blocks(4, 0, 3, true), 3);
+    }
+
     /// A write block past the end of the ring (6 on a ring of four) is block
     /// 2 of it: blocks 2, 3 and 0 are filled, up to the read block (1). It
     /// used to write block 6 first, past the ring's end.
@@ -1338,6 +1365,7 @@ mod tests {
                 taken: 0,
                 takes: 0,
                 partial_takes: 0,
+                short_blocks: 0,
                 frames: 0,
                 bad_frames: 0,
                 peak: 0,
