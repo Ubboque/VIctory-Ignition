@@ -96,7 +96,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Stage 2A: GPU texture detiling + automatic ring trimming for 16 GB hosts
     ("VICTORY_GPU_DETILE", "1"),
-    ("VICTORY_GPU_DETILE_VERIFY", "0"),
+    ("VICTORY_GPU_DETILE_VERIFY", "25"),
     ("VICTORY_GPU_DETILE_RAW_MB", "512"),
     ("VICTORY_GPU_DETILE_OUT_MB", "512"),
     ("VICTORY_GPU_DETILE_TRIM", "1"),
