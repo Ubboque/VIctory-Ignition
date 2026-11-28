@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    pub(crate) container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -298,6 +298,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            log_named(stage, bytes);
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -311,6 +312,127 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             })
         })
         .clone()
+}
+
+/// (Whiplash) `VICTORY_LOG_PASSES=<word>,<word>`: names of the title's
+/// programs (`CS_…`, `PS_…`) whose name holds one of the words, logged once
+/// when first seen, with the stage and our hash: which passes a frame runs.
+pub(crate) fn named_words_on() -> bool {
+    !named_words().is_empty()
+}
+
+fn named_words() -> &'static Vec<String> {
+    static WORDS: OnceLock<Vec<String>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        std::env::var("VICTORY_LOG_PASSES")
+            .map(|v| {
+                v.split(',')
+                    .map(|w| w.trim().to_ascii_lowercase())
+                    .filter(|w| !w.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// (Whiplash) The first program name in `bytes` holding one of the
+/// `VICTORY_LOG_PASSES` words.
+pub(crate) fn named_pass(bytes: &[u8]) -> Option<String> {
+    let words = named_words();
+    let mut at = 0;
+    while at + 3 < bytes.len() {
+        let rest = &bytes[at..];
+        if [b"CS_".as_slice(), b"PS_", b"VS_", b"MS_"]
+            .iter()
+            .any(|p| rest.starts_with(p))
+        {
+            let len = rest
+                .iter()
+                .take(160)
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                .count();
+            let name = String::from_utf8_lossy(&rest[..len]).into_owned();
+            let lower = name.to_ascii_lowercase();
+            if len > 6 && words.iter().any(|w| lower.contains(w.as_str())) {
+                return Some(name);
+            }
+            at += len.max(1);
+        } else {
+            at += 1;
+        }
+    }
+    None
+}
+
+/// (Whiplash) Dispatches per second of the named passes (`VICTORY_LOG_PASSES`),
+/// logged every 10 s: which of them a frame really runs.
+pub(crate) fn count_named(pipeline: usize, container: &[u8]) {
+    use std::collections::HashMap;
+    static NAMES: Mutex<Option<(HashMap<usize, Option<String>>, HashMap<String, u64>, std::time::Instant)>> =
+        Mutex::new(None);
+    let mut g = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let (names, counts, since) =
+        g.get_or_insert_with(|| (HashMap::new(), HashMap::new(), std::time::Instant::now()));
+    let name = names.entry(pipeline).or_insert_with(|| named_pass(container)).clone();
+    if let Some(name) = name {
+        *counts.entry(name).or_default() += 1;
+    }
+    if since.elapsed().as_secs() >= 10 {
+        let secs = since.elapsed().as_secs_f64();
+        let mut all: Vec<_> = counts.drain().collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1));
+        let line = all
+            .iter()
+            .take(40)
+            .map(|(n, c)| format!("{n} {:.1}/s", *c as f64 / secs))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::warn!("named passes dispatched (VICTORY_LOG_PASSES): {line}");
+        *since = std::time::Instant::now();
+    }
+}
+
+fn log_named(stage: &str, bytes: &[u8]) {
+    static WORDS: OnceLock<Vec<String>> = OnceLock::new();
+    let words = WORDS.get_or_init(|| {
+        std::env::var("VICTORY_LOG_PASSES")
+            .map(|v| {
+                v.split(',')
+                    .map(|w| w.trim().to_ascii_lowercase())
+                    .filter(|w| !w.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if words.is_empty() {
+        return;
+    }
+    let mut at = 0;
+    while at + 3 < bytes.len() {
+        let rest = &bytes[at..];
+        let starts = [b"CS_".as_slice(), b"PS_", b"VS_", b"MS_"]
+            .iter()
+            .any(|p| rest.starts_with(p));
+        if starts {
+            let len = rest
+                .iter()
+                .take(160)
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                .count();
+            let name = String::from_utf8_lossy(&rest[..len]);
+            let lower = name.to_ascii_lowercase();
+            if len > 6 && words.iter().any(|w| lower.contains(w.as_str())) {
+                let role = (stage == "compute")
+                    .then(|| crate::ambient::role(bytes))
+                    .flatten();
+                tracing::warn!(stage, name = %name, ?role, "a named pass (VICTORY_LOG_PASSES)");
+                return;
+            }
+            at += len.max(1);
+        } else {
+            at += 1;
+        }
+    }
 }
 
 /// A translated shader and the console resources its code reads.

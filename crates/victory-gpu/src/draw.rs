@@ -3926,6 +3926,11 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if crate::pipeline::named_words_on()
+            && let Some(s) = p.stages.first()
+        {
+            crate::pipeline::count_named(self.pipeline, &s.shader.container);
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -3940,11 +3945,55 @@ impl State {
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{
             AIR, DEPTH, LIGHT, MISS_ALPHA, MISS_DEPTH, MISS_LIGHT, MISS_LINEAR_DEPTH, MISS_OPAQUE, MissNote,
-            RADIANCE, Role, Views,
+            RADIANCE, REFLECTIONS, REFLECTIONS_SCREEN, Role, Views,
         };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
+        if role == Role::Reflect {
+            static REACHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if REACHED.fetch_add(1, Ordering::Relaxed) < 3 {
+                tracing::warn!(heap = self.heaps[0] != 0, pipeline = p.name, "reflections: the hold's hook reached");
+            }
+            // (Whiplash) Where the combined reflections are written: every
+            // unordered view the program uses, once per pipeline, to find the
+            // slot ([`REFLECTIONS`]).
+            static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&(self.pipeline as u64)) && seen.len() < 16 {
+                seen.push(self.pipeline as u64);
+                for u in t.used.iter().filter(|u| {
+                    matches!(u.kind, ResourceType::Uav | ResourceType::Srv) && u.root == RootType::Table
+                }) {
+                    let desc = match self.roots_ref(true).get(usize::from(u.slot)) {
+                        Some(Root::Table(table)) => {
+                            crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                                .and_then(|v| match v {
+                                    View::Shader(r, _) | View::Unordered(r, ..) => {
+                                        crate::resource::host_resource(r as This)
+                                    }
+                                    _ => None,
+                                })
+                                // SAFETY: a live resource.
+                                .map(|h| unsafe { h.GetDesc() })
+                        }
+                        _ => None,
+                    };
+                    tracing::warn!(
+                        pipeline = format_args!("{:#x}", self.pipeline as u64),
+                        slot = u.slot,
+                        offset = u.table_offset_dwords,
+                        format = desc.map(|d| d.Format.0),
+                        width = desc.map(|d| d.Width),
+                        height = desc.map(|d| d.Height),
+                        dimension = desc.map(|d| d.Dimension.0),
+                        uav = u.kind == ResourceType::Uav,
+                        name = p.name,
+                        "combined reflections: an unordered view it uses"
+                    );
+                }
+            }
+        }
         // Which surfaces the miss program's rays are of (its first root
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
@@ -4009,6 +4058,8 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Reflect if crate::ambient::reflect_screen() => REFLECTIONS_SCREEN,
+            Role::Reflect => REFLECTIONS,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -4156,7 +4207,7 @@ impl State {
                     }
                     found
                 }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Reflect => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4195,7 +4246,11 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = match role {
+            Role::Reflect if crate::ambient::reflect_screen() => 26,
+            Role::Resolve | Role::Reflect => 42,
+            _ => 26,
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -5607,6 +5662,22 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if crate::pipeline::named_words_on()
+                && let Some(s) = p.stages.first()
+            {
+                crate::pipeline::count_named(self.pipeline, &s.shader.container);
+            }
+            // (Whiplash) The title dispatches its combined reflections
+            // indirectly: the reflection hold follows them here too (the
+            // other roles keep to direct dispatches, as before).
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                && matches!(role, crate::ambient::Role::Reflect)
+                && crate::ambient::on()
+                && self.ambient(list, p, role)
+            {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

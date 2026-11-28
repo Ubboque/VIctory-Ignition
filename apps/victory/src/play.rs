@@ -132,6 +132,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT_ONCE", "1"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "0.22"),
+    // (Whiplash) Hold last-write reflections to the room's light; follow the
+    // screen-space resolve, where the title's reflections land when rays miss.
+    ("VICTORY_AMBIENT_REFLECT", "1"),
+    ("VICTORY_REFLECT_SCREEN", "1"),
     // Streamline per-present garbage collection hook when DLSS SR runs without DLSS-G
     ("VICTORY_STREAMLINE_PRESENT", "1"),
     // Pixel programs keep the console's early depth test
