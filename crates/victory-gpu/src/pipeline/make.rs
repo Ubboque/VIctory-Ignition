@@ -41,6 +41,7 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    foreground_pending: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -187,6 +188,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            foreground_pending: AtomicBool::new(false),
         }
     }
 
@@ -202,7 +204,11 @@ impl Pending {
             made
         });
         let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.foreground_pending.swap(false, Ordering::Relaxed) {
+            counts.0 -= 1;
+            counts.1 += u64::from(self.made.get().is_some_and(Option::is_some));
+        }
         done.notify_all();
     }
 }
@@ -262,7 +268,9 @@ pub(crate) fn hashes(p: &Pending) -> String {
 }
 
 /// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+// Outstanding foreground requests and successful foreground completions.
+// A worker claiming a request does not satisfy it.
+static DONE: (Mutex<(usize, u64)>, Condvar) = (Mutex::new((0, 0)), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -405,45 +413,23 @@ pub(crate) fn promote_zone_keys(keys: &[String]) -> usize {
 /// Number of high-priority foreground pipelines (`scene + screen + requested`)
 /// still queued for compilation.
 pub(crate) fn foreground_waiting() -> usize {
-    let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    q.scene.len() + q.screen.len() + q.requested.len()
+    DONE.0.lock().unwrap_or_else(|e| e.into_inner()).0
 }
 
-/// Bounded Stage 3 readiness drain: wakes pipeline workers and waits up to
-/// `budget` for foreground (and predicted-zone / early-screen) pipelines,
-/// yielding immediately under host RAM pressure.
+/// Wait for foreground compilation. Zone predictions and other speculative
+/// work continue asynchronously while the menu or loading screen is visible.
 pub(crate) fn drain_foreground(budget: Duration) -> (usize, bool) {
-    if budget.is_zero() || WAITING.load(Ordering::Relaxed) == 0 {
-        return (0, true);
-    }
-    AVAILABLE.notify_all();
-    let before = super::library::MADE.load(Ordering::Relaxed) + super::library::LOADED.load(Ordering::Relaxed);
     let started = Instant::now();
     let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if crate::residency::critical_commit() || crate::residency::pressured() {
-            break;
-        }
-        let empty = {
-            let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            q.is_foreground_empty() && q.zone.is_empty() && q.early_screen.is_empty()
-        };
-        if empty || WAITING.load(Ordering::Relaxed) == 0 {
-            break;
-        }
-        let rest = budget.saturating_sub(started.elapsed()).min(Duration::from_millis(20));
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    let mut counts = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let before = counts.1;
+    while counts.0 != 0 && !crate::residency::pressured() && !crate::residency::critical_commit() {
+        let left = budget.saturating_sub(started.elapsed()).min(Duration::from_millis(20));
+        if left.is_zero() { break; }
+        counts = done.wait_timeout(counts, left).unwrap_or_else(|e| e.into_inner()).0;
     }
-    drop(held);
-    let after = super::library::MADE.load(Ordering::Relaxed) + super::library::LOADED.load(Ordering::Relaxed);
-    let fg_empty = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_foreground_empty();
-    (after.saturating_sub(before) as usize, fg_empty)
+    ((counts.1 - before) as usize, counts.0 == 0)
 }
-
 /// Whether the frame's budget is one for all threads together: a thread
 /// that waits takes what is left of it and gives back what it did not
 /// use. Counted only when a wait had ended, the budget was one per thread:
@@ -677,6 +663,12 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    if priority == REQUESTED && !p.foreground_pending.load(Ordering::Relaxed) {
+        let mut counts = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_none() && !p.foreground_pending.swap(true, Ordering::Relaxed) {
+            counts.0 += 1;
+        }
+    }
     if p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
@@ -757,14 +749,19 @@ fn workers() -> bool {
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
                     let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
+                    let mut last_priority = None;
                     loop {
                         let p = next(screens_only);
+                        let speculative = !p.scene_input && !p.foreground_pending.load(Ordering::Relaxed);
+                        let yield_cpu = lowest || (speculative && crate::queue::queued() > 1);
+                        if last_priority != Some(yield_cpu) {
+                            use windows::Win32::System::Threading::*;
+                            let priority = if yield_cpu { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                            // SAFETY: changes only the current worker's scheduling priority.
+                            if unsafe { SetThreadPriority(GetCurrentThread(), priority) }.is_ok() {
+                                last_priority = Some(yield_cpu);
+                            }
+                        }
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
