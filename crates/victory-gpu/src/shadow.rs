@@ -2997,6 +2997,41 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// Under memory pressure, release cold, reconstructible backing copies.
+/// Keep registrations so the next lookup rebuilds from live title memory.
+fn trim_backing_copies() {
+    use std::ops::Bound::{Excluded, Unbounded};
+    static CURSOR: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+    let mut gone = Vec::new();
+    {
+        let mut cursor = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+        // Invalidate lock-free lookups before examining reference counts.
+        let mut map = buffers();
+        let start = cursor.map_or(Unbounded, Excluded);
+        let mut scanned = 0;
+        for (key, entry) in map.range_mut((start, Unbounded)).take(128) {
+            scanned += 1;
+            *cursor = Some(*key);
+            if let Some(s) = &entry.shadow
+                && Arc::strong_count(s) == 1 && s.card.is_none() && !s.mapped && s.place.is_none() && !s.written()
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), 30_000, 30)
+                && crate::host::references(&s.buffer) == 1
+            {
+                gone.extend(entry.shadow.take());
+            }
+        }
+        if scanned < 128 {
+            *cursor = None;
+        }
+    }
+    if !gone.is_empty() {
+        tracing::info!(count = gone.len(), bytes = gone.iter().map(|s| s.len).sum::<u64>(),
+            "idle title buffer copies retired under memory pressure");
+    }
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3012,6 +3047,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    if crate::residency::pressured() {
+        trim_backing_copies();
+    }
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -5183,6 +5221,17 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let shadow = lookup_inner(address, len, any)?;
+    if !shadow.window {
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+    }
+    Some(shadow)
+}
+
+fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
