@@ -2998,19 +2998,38 @@ pub(crate) fn window_use() -> [u64; 8] {
 }
 
 /// Called under the registration write lock after invalidating cached lookups.
+/// Read-only card-backed buffers (`s.card.is_some()` with `!s.written()`) are
+/// also safe to discard once no command list, descriptor slot, or dirty send
+/// references them: their `Entry` registration stays in `buffers()`, so a
+/// future draw re-entering that zone rebuilds the copy from live title memory.
 fn backing_is_discardable(s: &Arc<Shadow>) -> bool {
-    Arc::strong_count(s) == 1
-        && s.card.is_none()
-        && !s.mapped
-        && s.place.is_none()
-        && !s.written()
-        && crate::host::references(&s.buffer) == 1
+    if Arc::strong_count(s) != 1
+        || s.mapped
+        || s.place.is_some()
+        || s.written()
+        || crate::host::references(&s.buffer) != 1
+    {
+        return false;
+    }
+    if let Some(card) = &s.card {
+        if card.touched.load(Ordering::Relaxed)
+            || crate::host::references(&card.staging) != 1
+            || !card.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
+            return false;
+        }
+    }
+    true
 }
-/// Under memory pressure, release cold, reconstructible backing copies.
+/// Under memory pressure or on 16 GB RAM hosts, release cold, reconstructible
+/// backing copies (including read-only card-backed streaming buffers).
 /// Keep registrations so the next lookup rebuilds from live title memory.
 fn trim_backing_copies() {
     use std::ops::Bound::{Excluded, Unbounded};
     static CURSOR: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+    let pressured = crate::residency::pressured();
+    let idle_ms = if pressured { 5_000 } else { 15_000 };
+    let scan_budget = if pressured { 256 } else { 128 };
     let mut gone = Vec::new();
     {
         let mut cursor = CURSOR.lock().unwrap_or_else(|e| e.into_inner());
@@ -3018,27 +3037,87 @@ fn trim_backing_copies() {
         let mut map = buffers();
         let start = cursor.map_or(Unbounded, Excluded);
         let mut scanned = 0;
-        for (key, entry) in map.range_mut((start, Unbounded)).take(128) {
+        for (key, entry) in map.range_mut((start, Unbounded)).take(scan_budget) {
             scanned += 1;
             *cursor = Some(*key);
             if let Some(s) = &entry.shadow
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), 30_000, 30)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 15)
                 && backing_is_discardable(s)
             {
                 gone.extend(entry.shadow.take());
             }
         }
-        if scanned < 128 {
+        if scanned < scan_budget {
             *cursor = None;
         }
     }
     if !gone.is_empty() {
         tracing::info!(count = gone.len(), bytes = gone.iter().map(|s| s.len).sum::<u64>(),
-            "idle title buffer copies retired under memory pressure");
+            "idle title buffer copies retired");
     }
     for shadow in gone {
         crate::host::retire(shadow);
     }
+}
+
+/// Evicts discardable buffer shadows and loose windows overlapping a deloaded
+/// map zone's `[start, end)` virtual address spans behind completed GPU fences.
+pub(crate) fn deload_zone_buffers(spans: &[(u64, u64)], max_evict: usize) -> (usize, u64) {
+    if spans.is_empty() || max_evict == 0 {
+        return (0, 0);
+    }
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers();
+        for &(from, to) in spans {
+            if gone.len() >= max_evict {
+                break;
+            }
+            for (_, entry) in map.range_mut((from, 0)..=(to, usize::MAX)) {
+                if gone.len() >= max_evict {
+                    break;
+                }
+                if let Some(s) = &entry.shadow
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), 1_500, 4)
+                    && backing_is_discardable(s)
+                {
+                    gone.extend(entry.shadow.take());
+                }
+            }
+        }
+    }
+    if gone.len() < max_evict {
+        let mut loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut remove_keys = Vec::new();
+        for &(from, to) in spans {
+            for (&key, s) in loose.range((from.saturating_sub(window()), 0)..=(to, u64::MAX)) {
+                if gone.len() + remove_keys.len() >= max_evict {
+                    break;
+                }
+                if key.0 < to
+                    && key.0.saturating_add(s.len) > from
+                    && Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), 1_500, 4)
+                    && crate::host::references(&s.buffer) == 1
+                {
+                    remove_keys.push(key);
+                }
+            }
+        }
+        for key in remove_keys {
+            if let Some(s) = loose.remove(&key) {
+                LET_GO[0].fetch_add(1, Ordering::Relaxed);
+                LET_GO[1].fetch_add(s.len, Ordering::Relaxed);
+                gone.push(s);
+            }
+        }
+    }
+    let count = gone.len();
+    let bytes: u64 = gone.iter().map(|s| s.len).sum();
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    (count, bytes)
 }
 /// Visits at most a slice of the window table during one submission sweep.
 /// A removed cursor key still denotes the same exclusive lower bound.
@@ -3072,7 +3151,7 @@ fn scan_window_slice<T>(
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    if crate::residency::pressured() {
+    if crate::residency::pressured() || crate::residency::tight_host_ram() {
         trim_backing_copies();
     }
     const IDLE_FRAMES: u64 = 4;

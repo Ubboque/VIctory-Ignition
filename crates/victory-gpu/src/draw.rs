@@ -1870,6 +1870,12 @@ impl State {
             crate::pipeline::count_drop_bind();
             return false;
         }
+        if self.depth != 0 && self.targets.len() >= 4 {
+            let frame = crate::frame::current();
+            if crate::zones::needs_camera_sample(frame) {
+                self.sample_zone_camera(frame, p);
+            }
+        }
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -1885,6 +1891,10 @@ impl State {
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 continue;
             };
+            if slot == 0 {
+                let (s_start, s_len) = shadow.span();
+                crate::zones::note_active_buffer(s_start, s_len);
+            }
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
@@ -2049,6 +2059,7 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
+            crate::zones::note_active_pipeline(self.pipeline as This);
         }
         for (stage, made) in p.stages.iter().zip(stage_tables) {
             let t = stage.translated();
@@ -4595,6 +4606,31 @@ impl State {
         }
     }
 
+    fn sample_zone_camera(&self, frame: u64, p: &HostPipeline) {
+        let roots = self.roots_ref(false);
+        for stage in &p.stages {
+            let t = stage.translated();
+            for &(slot, _) in &stage.root_cbvs {
+                if let Some(&Root::View(address)) = roots.get(usize::from(slot))
+                    && crate::zones::observe_gbuffer_cbv(frame, address, 512)
+                {
+                    return;
+                }
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
+                let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                if let Some(View::Constant(address, size)) =
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                    && crate::zones::observe_gbuffer_cbv(frame, address, size)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -4611,6 +4647,7 @@ impl State {
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
+                crate::zones::note_active_slot(index);
             } else {
                 host.slot_tabled(index);
             }

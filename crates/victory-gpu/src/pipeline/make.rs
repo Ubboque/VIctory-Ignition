@@ -359,10 +359,89 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
+    if !p.key.is_empty() {
+        let mut live = LIVE_BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
+        if live.len() >= 8192 {
+            live.retain(|_, w| w.strong_count() > 0);
+        }
+        live.insert(p.key.clone(), Arc::downgrade(p));
+    }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
+}
+
+pub(crate) fn key(p: &Pending) -> &str {
+    &p.key
+}
+
+static LIVE_BY_KEY: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::sync::Weak<Pending>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Promotes pipelines associated with a predicted upcoming map zone ahead of
+/// cold background `EARLY` shaders without preempting active `REQUESTED` draws.
+pub(crate) fn promote_zone_keys(keys: &[String]) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let found: Vec<Arc<Pending>> = {
+        let live = LIVE_BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
+        keys.iter()
+            .filter_map(|k| live.get(k)?.upgrade())
+            .filter(|p| p.made.get().is_none() && p.left_out.is_none())
+            .collect()
+    };
+    let mut promoted = 0;
+    for p in found {
+        if p.queue_state.load(Ordering::Relaxed) < ZONE {
+            start(&p, ZONE);
+            promoted += 1;
+        }
+    }
+    promoted
+}
+
+/// Number of high-priority foreground pipelines (`scene + screen + requested`)
+/// still queued for compilation.
+pub(crate) fn foreground_waiting() -> usize {
+    let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.scene.len() + q.screen.len() + q.requested.len()
+}
+
+/// Bounded Stage 3 readiness drain: wakes pipeline workers and waits up to
+/// `budget` for foreground (and predicted-zone / early-screen) pipelines,
+/// yielding immediately under host RAM pressure.
+pub(crate) fn drain_foreground(budget: Duration) -> (usize, bool) {
+    if budget.is_zero() || WAITING.load(Ordering::Relaxed) == 0 {
+        return (0, true);
+    }
+    AVAILABLE.notify_all();
+    let before = super::library::MADE.load(Ordering::Relaxed) + super::library::LOADED.load(Ordering::Relaxed);
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if crate::residency::critical_commit() || crate::residency::pressured() {
+            break;
+        }
+        let empty = {
+            let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.is_foreground_empty() && q.zone.is_empty() && q.early_screen.is_empty()
+        };
+        if empty || WAITING.load(Ordering::Relaxed) == 0 {
+            break;
+        }
+        let rest = budget.saturating_sub(started.elapsed()).min(Duration::from_millis(20));
+        if rest.is_zero() {
+            break;
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    let after = super::library::MADE.load(Ordering::Relaxed) + super::library::LOADED.load(Ordering::Relaxed);
+    let fg_empty = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_foreground_empty();
+    (after.saturating_sub(before) as usize, fg_empty)
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -459,8 +538,9 @@ fn wait(p: &Pending, frame: u64) {
 
 const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+pub(crate) const ZONE: u8 = 2;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -487,6 +567,8 @@ struct Queue {
     screen: VecDeque<Arc<Pending>>,
     scene: VecDeque<Arc<Pending>>,
     last_scene: bool,
+    /// Predicted upcoming map-zone pipelines: drained ahead of cold `early`.
+    zone: VecDeque<Arc<Pending>>,
     /// Early-warmed screen passes: drained by [`SCREEN_WORKERS`] when
     /// `screen` is empty so cutscene/gameplay transitions pre-compile them.
     early_screen: VecDeque<Arc<Pending>>,
@@ -504,6 +586,7 @@ impl Queue {
             screen: VecDeque::new(),
             scene: VecDeque::new(),
             last_scene: false,
+            zone: VecDeque::new(),
             early_screen: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
@@ -534,6 +617,8 @@ impl Queue {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == ZONE {
+            self.zone.push_back(p.clone());
         } else if p.screen && screens_first() {
             self.early_screen.push_back(p.clone());
         } else if slow {
@@ -545,9 +630,9 @@ impl Queue {
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        // An early entry can have been promoted and claimed already.
-        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+        // An early or zone entry can have been promoted and claimed already.
+        let unclaimed = |list: &mut VecDeque<Arc<Pending>>, level: u8| {
+            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == level)
         };
         // Service known scene producers even behind a backlog of ordinary
         // screen passes. Alternate when both classes are ready.
@@ -559,16 +644,17 @@ impl Queue {
             self.screen.pop_front()
         };
         if p.is_none() && screens_only {
-            p = unclaimed(&mut self.early_screen);
+            p = unclaimed(&mut self.early_screen, EARLY);
         }
         if p.is_none() && !screens_only {
             p = self
                 .requested
                 .pop_front()
-                .or_else(|| unclaimed(&mut self.early))
-                .or_else(|| unclaimed(&mut self.early_screen));
+                .or_else(|| unclaimed(&mut self.zone, ZONE))
+                .or_else(|| unclaimed(&mut self.early, EARLY))
+                .or_else(|| unclaimed(&mut self.early_screen, EARLY));
             if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
+                p = unclaimed(&mut self.slow, EARLY);
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);
                     self.slow_now += 1;

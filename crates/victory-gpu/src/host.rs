@@ -494,10 +494,11 @@ pub(crate) static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// used to distinguish active high-draw gameplay from loading/menus.
 static LAST_FRAME_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// True during active 3D gameplay (`>= 256` draws/frame), where synchronous
-/// background shader/texture waits must stay tightly bounded to preserve pacing.
+/// True during active 3D gameplay (`>= 256` draws/frame and outside a Stage 3
+/// loading burst), where synchronous background shader/texture waits must stay
+/// tightly bounded to preserve frame pacing.
 pub(crate) fn active_gameplay() -> bool {
-    LAST_FRAME_DRAWS.load(Ordering::Relaxed) >= 256
+    LAST_FRAME_DRAWS.load(Ordering::Relaxed) >= 256 && !crate::ready::in_loading_burst()
 }
 
 /// Staggered 4 x 250 ms maintenance sweep before a submission starts: lets go
@@ -10615,9 +10616,17 @@ impl Host {
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            let is_black = probe.is_some_and(|b| crate::capture::black(&b));
             #[cfg(not(feature = "diagnostics"))]
-            Some(false)
+            let is_black = false;
+            drop(back);
+            drop(presenter);
+            static LAST_PRESENT_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let drawn_now = crate::draw::drawn();
+            let frame_draws = drawn_now.saturating_sub(LAST_PRESENT_DRAWN.swap(drawn_now, Ordering::Relaxed));
+            crate::ready::tick_present(frame, frame_draws);
+            crate::zones::tick_present(frame);
+            Some(is_black)
         }
     }
 

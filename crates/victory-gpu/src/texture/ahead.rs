@@ -163,6 +163,19 @@ pub(crate) fn send(job: &Arc<Job>) {
 /// and run its completion callbacks (queuing slot flips into `FLIPS`).
 /// Returns the number of original jobs whose callbacks actually completed.
 /// Later speculative uploads do not extend this readiness barrier.
+pub(crate) fn in_flight() -> usize {
+    IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Bounded wait for Stage 3 loading readiness slices without bake-deadline warnings.
+pub(crate) fn drain_bounded(timeout: std::time::Duration) -> (usize, usize) {
+    if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 || timeout.is_zero() {
+        return (0, 0);
+    }
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    wait_for_current(way, &LANDED, timeout)
+}
+
 pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;

@@ -459,6 +459,14 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+#[cfg(windows)]
+pub(crate) fn with_key<R>(this: This, f: impl FnOnce(&str) -> R) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    Some(f(make::key(&pipeline(this).host)))
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

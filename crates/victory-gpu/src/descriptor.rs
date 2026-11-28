@@ -399,6 +399,21 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
 }
 
+/// Visits every live shader-visible view heap and its initialized [`host::HostHeap`].
+#[cfg(windows)]
+pub(crate) fn with_all_view_heaps(mut f: impl FnMut(&Heap, &host::HostHeap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host_heap)) = heap.host.get()
+        {
+            f(heap, host_heap);
+        }
+    }
+}
+
 #[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {

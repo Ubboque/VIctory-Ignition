@@ -105,11 +105,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_GPU_DETILE_TRIM_S", "20"),
     // Skip synchronous MakeResident / map-fence waits on new allocations
     ("VICTORY_WAIT_RESIDENT", "0"),
-    // Pipeline compilation & smooth transition budgets
+    // Pipeline compilation, Stage 3 loading readiness & predictive open-world zones
     ("VICTORY_PIPELINE_WAIT_MS", "15"),
     ("VICTORY_SCREEN_WAIT_MS", "80"),
     ("VICTORY_SCENE_WAIT_MS", "150"),
     ("VICTORY_PIPELINE_LOWEST", "0"),
+    ("VICTORY_STAGE3_READY", "1"),
+    ("VICTORY_READY_SLICE_MS", "200"),
+    ("VICTORY_READY_MAX_MS", "6000"),
+    ("VICTORY_ZONES", "1"),
+    ("VICTORY_ZONE_METERS", "128"),
     // Descriptor heaps' records
     ("VICTORY_HEAP_SYNC_FIRST", "1"),
     ("VICTORY_SYNC_IN_PLACE", "1"),

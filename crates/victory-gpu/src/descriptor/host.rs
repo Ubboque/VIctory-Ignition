@@ -3072,6 +3072,97 @@ impl HostHeap {
         published
     }
 
+    /// Promotes texture slots associated with an upcoming predicted map zone to
+    /// immediate `due = frame` priority in `TextureQueue`, and proactively
+    /// kicks off up to 12 async copy-queue `ahead` uploads when host RAM has room.
+    pub(crate) fn promote_zone_slots(&self, heap: &super::Heap, slots: &[u32], frame: u64) -> usize {
+        if self.sampler || slots.is_empty() {
+            return 0;
+        }
+        let mut candidates = Vec::new();
+        {
+            let mut q = self.queue(super::queue_site::MADE_DUE);
+            for &slot in slots {
+                if slot < self.count && !self.tabled_lately(slot, frame) {
+                    q.changed(slot, frame, frame);
+                    candidates.push(slot);
+                }
+            }
+        }
+        if !crate::residency::pressured() && !crate::residency::critical_commit() {
+            let mut kicked = 0usize;
+            for &slot in &candidates {
+                if kicked >= 12 {
+                    break;
+                }
+                let Some(handle) = heap.handle(slot) else { continue };
+                if self.texture_slot_made_from(slot, handle) {
+                    continue;
+                }
+                let Some(view) = super::view(handle) else { continue };
+                let placed = placed_texture(&view);
+                let mut first = 0;
+                let mut there = u64::MAX;
+                if let View::Placed(false, desc_words, desc) = &view {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    first = crate::resource::first_mip(desc);
+                    let len = crate::resource::placed_bytes_from(desc_words, first).unwrap_or(1);
+                    let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                    if mapped == 0 {
+                        continue;
+                    }
+                    there = mapped;
+                }
+                if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view))
+                    && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
+                    && let Some(taken) = crate::texture::ahead::take(resource as crate::object::This, first, there)
+                {
+                    let job = match &taken {
+                        crate::texture::ahead::Taken::New(j) | crate::texture::ahead::Taken::Known(j) => j,
+                    };
+                    self.texture_slot_show_ahead(job, slot, handle);
+                    if let crate::texture::ahead::Taken::New(j) = taken {
+                        crate::texture::ahead::send(&j);
+                    }
+                    kicked += 1;
+                }
+            }
+        }
+        candidates.len()
+    }
+
+    /// Deloads bindless texture slots belonging to a map zone left behind after
+    /// all GPU submissions referencing that zone have completed.
+    pub(crate) fn deload_zone_slots(&self, slots: &[u32], frame: u64) -> usize {
+        if self.sampler || slots.is_empty() {
+            return 0;
+        }
+        let mut evicted = Vec::new();
+        for &slot in slots {
+            if slot >= self.count || self.tabled_lately(slot, frame) {
+                continue;
+            }
+            let _made = self.made.lock(slot);
+            let Some(key) = self.made.get(slot).filter(|&k| k != 0) else {
+                continue;
+            };
+            let is_tex = view_at(key as u32, (key >> 32) as u32)
+                .as_ref()
+                .is_some_and(is_texture_view);
+            if is_tex {
+                self.unmake(slot);
+                evicted.push(slot);
+            }
+        }
+        if !evicted.is_empty() {
+            let mut q = self.queue(super::queue_site::STALE);
+            for slot in &evicted {
+                q.remove(*slot);
+            }
+        }
+        evicted.len()
+    }
+
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
