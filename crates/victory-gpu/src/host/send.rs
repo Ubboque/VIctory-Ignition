@@ -199,7 +199,7 @@ pub(super) struct Own {
 }
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+const RUNS_AT_A_TIME: usize = 512;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -241,16 +241,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
+        let mut to = to as *mut u64;
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
+                // ranges) and inside the memory, which is 16-byte aligned and
+                // has room for every `(offset, word)` pair.
                 unsafe {
                     let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
+                    to.write(u64::from(offset as u32) | (u64::from(word) << 32));
                     to = to.add(1);
                 }
             }

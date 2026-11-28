@@ -186,11 +186,13 @@ pub(crate) fn reclaim_host() -> bool {
     now
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
+/// True when OS commit headroom is critically low (< 512 MiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// (1536 MiB false-triggered throughout normal 16 GB gameplay and choked GPU-detiled
+/// bindless texture uploads to 16 MiB/frame while 5+ GiB of VRAM sat free.)
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 512 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The

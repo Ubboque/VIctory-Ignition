@@ -75,8 +75,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
-    ("VICTORY_WINDOW_KB", "1024"),
+    ("VICTORY_WINDOW_KB", "512"),
     ("VICTORY_WINDOW_TAILS", "1"),
+    ("VICTORY_WINDOWS_BAR_MB", "1536"),
     // Host command allocator/prelude/budget memory cuts (`victory-memory-stack`)
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_PRELUDE_POOL", "1"),
@@ -85,9 +86,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "12"),
-    ("VICTORY_EARLY_TEXTURES_MS", "8"),
+    ("VICTORY_TEXTURE_CATCHUP", "1"),
+    ("VICTORY_TEXTURE_STAGE_MS", "45"),
+    ("VICTORY_EARLY_TEXTURES_MS", "20"),
     ("VICTORY_BAKE_TEXTURES_MS", "40"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
@@ -1090,8 +1091,9 @@ mod tests {
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
         assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("0"));
         assert_eq!(get("VICTORY_PLACED_ORDER"), Some("1"));
-        assert_eq!(get("VICTORY_WINDOW_KB"), Some("1024"));
+        assert_eq!(get("VICTORY_WINDOW_KB"), Some("512"));
         assert_eq!(get("VICTORY_WINDOW_TAILS"), Some("1"));
+        assert_eq!(get("VICTORY_WINDOWS_BAR_MB"), Some("1536"));
         assert_eq!(get("VICTORY_ALLOCATOR_TRIM"), Some("1"));
         assert_eq!(get("VICTORY_PRELUDE_POOL"), Some("1"));
         assert_eq!(get("VICTORY_BUDGET_PACK"), Some("1"));
@@ -1099,9 +1101,9 @@ mod tests {
         assert_eq!(get("VICTORY_SCREEN_WAIT_MS"), Some("80"));
         assert_eq!(get("VICTORY_SCENE_WAIT_MS"), Some("150"));
         assert_eq!(get("VICTORY_PIPELINE_LOWEST"), Some("0"));
-        assert_eq!(get("VICTORY_TEXTURE_CATCHUP"), Some("0"));
-        assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("12"));
-        assert_eq!(get("VICTORY_EARLY_TEXTURES_MS"), Some("8"));
+        assert_eq!(get("VICTORY_TEXTURE_CATCHUP"), Some("1"));
+        assert_eq!(get("VICTORY_TEXTURE_STAGE_MS"), Some("45"));
+        assert_eq!(get("VICTORY_EARLY_TEXTURES_MS"), Some("20"));
         assert_eq!(get("VICTORY_BAKE_TEXTURES_MS"), Some("40"));
         if profile.logical_cores <= 12 {
             assert_eq!(get("VICTORY_PIPELINE_WORKERS"), Some("5"));

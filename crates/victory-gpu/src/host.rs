@@ -3762,6 +3762,21 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    if !ahead.is_empty() && flying() {
+        // Dispatch ready GPU work (`ahead`) immediately rather than gluing a
+        // `Placed` copy or flight-blocked submission (`next`) onto an unblocked
+        // batch and starving the GPU while `next` plans or waits on landings.
+        if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_)))) {
+            return false;
+        }
+        let flight_written = line().written.clone();
+        if !flight_written.is_empty()
+            && blocked_by(&flight_written, next, false).is_some()
+            && blocked_by(&flight_written, &ahead, false).is_none()
+        {
+            return false;
+        }
+    }
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
     for list in &ahead {
         let deferred = list.deferred();
@@ -9230,15 +9245,21 @@ impl Batch {
                 crate::watch::ask_ahead_ranges(spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)));
             }
             FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-            crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-                // The textures first: they are the longer pieces.
-                let Some(i) = i.checked_sub(due.len()) else {
-                    due[i].refresh();
-                    return;
-                };
-                let (shadow, from, to) = &spans[i];
-                Self::update(shadow, *from, *to);
-            });
+            if due.is_empty() && spans.len() < 4 {
+                for (shadow, from, to) in &spans {
+                    Self::update(shadow, *from, *to);
+                }
+            } else {
+                crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+                    // The textures first: they are the longer pieces.
+                    let Some(i) = i.checked_sub(due.len()) else {
+                        due[i].refresh();
+                        return;
+                    };
+                    let (shadow, from, to) = &spans[i];
+                    Self::update(shadow, *from, *to);
+                });
+            }
             if ahead {
                 crate::watch::ask_ahead_done();
             }

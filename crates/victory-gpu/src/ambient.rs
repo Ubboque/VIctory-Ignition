@@ -275,7 +275,12 @@ void mean() {
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    // Sky texels (`p.z >= 999.0`) seen through indoor windows are not local bounce
+    // surfaces (`area = 0`), and distant outdoor geometry area weight caps at 25 m
+    // so outdoor sky/horizon never floods nearby indoor floors with 1e6x weight.
+    float z_area = min(p.z, 25.0);
+    float area = p.z >= 999.0 ? 0.0 : z_area * z_area;
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, area);
 }
 #endif
 
@@ -381,24 +386,23 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // Radiance from the first moments: three times the direction's share
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 3.0 * all);
+    found = clamp(found, 0.1 * all, 1.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * share_level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     if (alpha_surface) {
-        // Transparent surfaces (indoor windows vs outdoor water/shoreline wakes):
-        // only cap sky cubemap reflections inside dim indoor rooms (`mean_luma < 0.22`
-        // and nearby geometry `c.z < 30 m`) so outdoor water and wakes keep full blue sky.
-        float mean_luma = dot(cells[CELLS].rgb, LUMA);
-        if (mean_luma < 0.22 && c.z < 30.0) {
-            float room_luma = max(dot(found, LUMA), mean_luma * 1.5);
-            if (has > room_luma * 1.25) {
-                float excess = saturate(1.0 - room_luma / max(has, 1e-6));
-                float3 capped = was * (room_luma / max(has, 1e-6));
-                reflected[at.xy] = lerp(capped, found, excess * 0.85);
-            }
+        // Transparent surfaces (`MISS_ALPHA`, layer 1: indoor glass, floor decals,
+        // dust/wetness overlays; note open water is layer 2 `MissNote::Water` and is
+        // already left untouched by `draw.rs`): always cap bright sky cubemap
+        // reflections to local bounce luminance `found` so indoor rooms with bright
+        // sunlit windows never reflect cyan sky on floors or glass.
+        float room_luma = max(dot(found, LUMA), 1e-4);
+        if (has > room_luma * 1.15) {
+            float excess = saturate(1.0 - room_luma / max(has, 1e-6));
+            float3 capped = was * (room_luma / max(has, 1e-6));
+            reflected[at.xy] = lerp(capped, found, excess * 0.9);
         }
         return;
     }
@@ -934,7 +938,8 @@ mod tests {
         );
         // Outdoor transparent water/wakes (`mean_luma >= 0.22` or `c.z >= 30.0`) must keep
         // sky cubemap reflections uncrushed while dim indoor rooms stay clamped.
-        assert!(SOURCE.contains("mean_luma < 0.22 && c.z < 30.0"));
+        assert!(SOURCE.contains("p.z >= 999.0 ? 0.0 : z_area * z_area"));
+        assert!(SOURCE.contains("float room_luma = max(dot(found, LUMA), 1e-4);"));
     }
 
     /// The passes compile with the system's compiler and the host takes them.

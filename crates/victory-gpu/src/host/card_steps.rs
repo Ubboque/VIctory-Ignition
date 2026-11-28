@@ -478,22 +478,60 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
         return None;
     }
-    // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
-    if first + 1 == runs.len() {
+    let has_hazard = runs.iter().enumerate().any(|(idx, l)| {
+        l.deferred().copies.iter().any(|s| match s {
+            Step::Placed(_) => true,
+            Step::Run(_) | Step::Texture(..) | Step::Host(..) | Step::Plane(..) => idx > 0,
+            _ => false,
+        })
+    });
+    if !has_hazard {
         return None;
     }
-    let written = line().written.clone();
+    let (written, copies) = {
+        let line = line();
+        if line.written.is_empty() {
+            return None;
+        }
+        (line.written.clone(), copies(&line))
+    };
     blocked_by(&written, runs, false)?;
-    let (does, steps, _) = does_of(&written, runs);
-    let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    if copied_read(&copies, runs) {
         return None;
     }
-    let (placed, reader) = behind?;
+    let (does, steps, _) = does_of(&written, runs);
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
-    let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    let mut behind = None;
+    match plan(&does, stage(), true, &mut behind) {
+        Ok(_) => None,
+        Err(BEHIND_PLACED) => {
+            let (placed, reader) = behind?;
+            let (p_list, r_list) = (place(placed)?, place(reader)?);
+            if r_list > p_list {
+                Some(p_list + 1)
+            } else if p_list > 0 {
+                // `Placed` and its reader share `p_list`: send `runs[..p_list]`
+                // to the GPU first instead of holding earlier lists back.
+                Some(p_list)
+            } else {
+                None
+            }
+        }
+        Err(_) => {
+            let blocker = does.iter().enumerate().find_map(|(i, d)| match *d {
+                Does::Run | Does::Read { asked: true, .. } | Does::Fill { asked: true, to: false, .. } => place(i),
+                _ => None,
+            })?;
+            if blocker == 0 {
+                return None;
+            }
+            let prefix_len = steps
+                .iter()
+                .take_while(|&&(ptr, _)| runs[..blocker].iter().any(|l| std::ptr::from_ref::<HostList>(l) as usize == ptr))
+                .count();
+            plan(&does[..prefix_len], stage(), true, &mut None).ok().map(|_| blocker)
+        }
+    }
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
