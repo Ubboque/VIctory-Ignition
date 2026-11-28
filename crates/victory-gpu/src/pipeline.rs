@@ -78,8 +78,17 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// kept and the bytes of their host code. The sweep in [`trim_shaders`] takes
+/// off those no pipeline holds, so these are live counts, not totals since
+/// the start.
+static KEPT: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// What the sweep let go since the start: containers, their bytes,
+/// translations, their bytes. Reported with the memory line.
+#[cfg(windows)]
+static LET_GO: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
@@ -98,6 +107,141 @@ pub(crate) fn kept() -> [u64; 7] {
         library::SAVED.load(Relaxed),
         library::TRIMMED_BYTES.load(Relaxed),
     ]
+}
+
+/// Containers, container bytes, translations and translation bytes of `shader`.
+#[cfg(windows)]
+fn gone_bytes(shader: &Shader) -> [u64; 4] {
+    let mut gone = [0u64; 4];
+    gone[0] = 1;
+    gone[1] = shader.container.len() as u64;
+    if let Some(Some(translation)) = shader.translated.get() {
+        gone[2] = 1;
+        gone[3] = translation.host.dxil.len() as u64;
+    }
+    gone
+}
+
+/// Removes these entries if the map holds them alone. A pipeline, a pending
+/// pipeline or a known-shader record keeps its own reference, so those are
+/// never touched. Returns containers, container bytes, translations and
+/// translation bytes.
+#[cfg(windows)]
+fn drop_cold_shaders(shaders: &mut HashMap<[u8; 32], Arc<Shader>>, keys: &[[u8; 32]]) -> [u64; 4] {
+    let mut gone = [0u64; 4];
+    for &key in keys {
+        let Some(shader) = shaders.remove(&key) else {
+            continue;
+        };
+        // A use between choosing and removing took its own reference.
+        if Arc::strong_count(&shader) != 1 {
+            shaders.insert(key, shader);
+            continue;
+        }
+        for (at, bytes) in gone.iter_mut().zip(gone_bytes(&shader)) {
+            *at += bytes;
+        }
+    }
+    gone
+}
+
+/// Records what the sweep let go and why it was safe to let go.
+#[cfg(windows)]
+fn record_gone(gone: [u64; 4], warmed: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (i, (kept, let_go)) in KEPT.iter().zip(LET_GO.iter()).enumerate() {
+        kept.fetch_sub(gone[i], Relaxed);
+        let_go.fetch_add(gone[i], Relaxed);
+    }
+    tracing::info!(
+        shaders = gone[0],
+        container_mb = gone[1] >> 20,
+        translations = gone[2],
+        translation_mb = gone[3] >> 20,
+        warmed,
+        "let go of shader containers and translations whose disk entries are warm"
+    );
+}
+
+/// The work of [`trim_shaders`], on the sweep's background thread. Only a few
+/// shaders are checked at a time: each check reads a disk entry to warm the
+/// OS's page cache, and a burst of them would compete with the title's loads.
+#[cfg(windows)]
+fn sweep_cold_shaders() {
+    if !crate::residency::pressured()
+        && !(crate::residency::tight_host_ram()
+            && crate::residency::headroom().is_some_and(|h| h < 6 << 30))
+    {
+        return;
+    }
+    const PER_SWEEP: usize = 128;
+    let fingerprint = crate::shader_cache::translation();
+    let candidates: Vec<([u8; 32], Arc<Shader>)> = {
+        let lock = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shaders) = lock.as_ref() else { return };
+        shaders
+            .iter()
+            .filter(|(_, shader)| Arc::strong_count(shader) == 1)
+            .take(PER_SWEEP)
+            .map(|(&key, shader)| (key, shader.clone()))
+            .collect()
+    };
+    let warmed: Vec<[u8; 32]> = candidates
+        .iter()
+        .filter(|(_, shader)| crate::shader_cache::warm(&fingerprint, &shader.container))
+        .map(|(key, _)| *key)
+        .collect();
+    if warmed.is_empty() {
+        return;
+    }
+    let gone = {
+        let mut lock = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shaders) = lock.as_mut() else { return };
+        drop_cold_shaders(shaders, &warmed)
+    };
+    if gone[0] != 0 {
+        let count = warmed.len();
+        record_gone(gone, count);
+    }
+}
+
+/// Queues a cold-shader sweep without doing any disk work on the caller.
+/// [`trim_library`] calls this from the host's periodic sweep, on the
+/// submission thread: reading the cache there could stall a frame. A
+/// low-priority thread warms each entry first; only shaders with a readable
+/// copy on disk are let go. `shader_cache::tests::translations_come_back_from_the_cache`
+/// proves a later use is a disk hit, not a recompile.
+#[cfg(windows)]
+pub(crate) fn trim_shaders() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Sender, channel};
+
+    static ASKS: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let asks = ASKS.get_or_init(|| {
+        let (send, ask) = channel::<()>();
+        let spawned = std::thread::Builder::new()
+            .name("victory-shader-sweep".into())
+            .spawn(move || {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                for () in ask {
+                    PENDING.store(false, Ordering::Release);
+                    sweep_cold_shaders();
+                }
+            });
+        if spawned.is_err() {
+            PENDING.store(false, Ordering::Release);
+        }
+        Mutex::new(send)
+    });
+    let _ = asks.lock().unwrap_or_else(|e| e.into_inner()).send(());
 }
 
 /// The shared container for `bytes`.
@@ -826,6 +970,15 @@ pub(crate) mod make;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+    trim_shaders();
+}
+
+/// Containers and translations let go by [`trim_shaders`] since the start.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn let_go() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [0, 1, 2, 3].map(|i| LET_GO[i].load(Relaxed))
 }
 
 /// The pipeline library's part of the report when the host device is
@@ -862,6 +1015,43 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    fn test_shader(bytes: Vec<u8>) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage: "compute",
+            hash: "0000000000000000".into(),
+            container: bytes,
+            ambient: None,
+            translated: OnceLock::new(),
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_shaders_are_let_go_but_those_a_pipeline_holds_stay() {
+        const BYTES: usize = 64 << 10;
+        const COLD: usize = 64;
+        let mut map = HashMap::new();
+        let held = test_shader(vec![7u8; BYTES]);
+        map.insert([1u8; 32], held.clone());
+        for i in 0..COLD {
+            let mut key = [0u8; 32];
+            key[0] = i as u8;
+            key[1] = 2;
+            map.insert(key, test_shader(vec![9u8; BYTES]));
+        }
+        let cold_keys: Vec<[u8; 32]> = map
+            .keys()
+            .copied()
+            .filter(|&key| key != [1u8; 32])
+            .collect();
+        let gone = drop_cold_shaders(&mut map, &cold_keys);
+        assert_eq!(gone, [COLD as u64, (COLD * BYTES) as u64, 0, 0]);
+        assert_eq!(map.len(), 1);
+        assert!(Arc::ptr_eq(map.get(&[1u8; 32]).unwrap(), &held));
+        assert_eq!(drop_cold_shaders(&mut map, &cold_keys), [0; 4]);
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)

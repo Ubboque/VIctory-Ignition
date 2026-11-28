@@ -754,13 +754,21 @@ fn log_memory() {
         }
     }
     let kept = crate::pipeline::kept();
+    let shader_gone = crate::pipeline::let_go();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB; the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
+         {:.0} MB (the sweep let go {} containers and {} translations: {} bytes reclaimed exactly, \
+         {} container bytes + {} translation bytes, all kept on disk for the next use); \
+         the pipeline library's file {:.0} MB (its last save wrote {:.0} MB)",
         kept[0],
         mb(kept[1]),
         kept[2],
         mb(kept[3]),
+        shader_gone[0],
+        shader_gone[2],
+        shader_gone[1] + shader_gone[3],
+        shader_gone[1],
+        shader_gone[3],
         mb(kept[4]),
         mb(kept[5]),
     );
