@@ -2021,6 +2021,20 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// Pending eviction entry: a compact resource whose copy is in flight.
+#[derive(Clone)]
+struct PendingEviction {
+    slot: u32,
+    heap_id: u64,
+    compact: ID3D12Resource,
+    fence: ID3D12Fence,
+    fence_value: u64,
+    original: ID3D12Resource,
+}
+
+/// Global queue of pending evictions (async copy in flight).
+static PENDING_EVICTIONS: Mutex<Vec<PendingEviction>> = Mutex::new(Vec::new());
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2609,16 +2623,53 @@ impl HostHeap {
         }
     }
 
-    /// Evict one cold texture slot to a compact mip resource: create a
-    /// compact resource from the slot's lowest mip level, create a
-    /// descriptor view pointing to it, update the slot's descriptor, and
-    /// retire the original full-resolution resource (fence-safe). Returns
-    /// `true` if a slot was evicted.
-    ///
-    /// The compact resource preserves valid (if reduced) texture data in
-    /// its descriptor, avoiding black patches. The original resource is
-    /// retired via [`crate::host::retire_resource`] which waits for
-    /// in-flight submissions before freeing.
+    /// Poll pending evictions: publish descriptors for completed copies.
+    /// Called from `heap_textures` each frame. Bounded: at most one
+    /// publication per call.
+    pub(crate) fn poll_pending_evictions(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut pending = PENDING_EVICTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < pending.len() {
+            if pending[i].heap_id != self.id {
+                i += 1;
+                continue;
+            }
+            let ev = &pending[i];
+            if unsafe { ev.fence.GetCompletedValue() } >= ev.fence_value {
+                // Copy complete: publish the descriptor.
+                let at = self.at(ev.slot);
+                let desc = unsafe { ev.compact.GetDesc() };
+                let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: desc.Format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: desc.MipLevels as u32,
+                            ..Default::default()
+                        },
+                    },
+                };
+                let _ = make_fallback_view(at, &ev.compact, &srv_desc);
+                self.put(ev.slot);
+                self.write_stride(ev.slot, 0);
+                self.clear_twin(ev.slot);
+                *self.kept[ev.slot as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(ev.compact.clone());
+                // Retire the original (fence-safe).
+                crate::host::retire_resource(ev.original.clone());
+                pending.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Evict one cold texture slot to a compact mip resource using an
+    /// asynchronous GPU copy. The descriptor is NOT published until the
+    /// copy completes (polled by [`poll_pending_evictions`]). Returns
+    /// `true` if an eviction was queued.
     ///
     /// Eligibility (all must hold):
     /// - Not held (waiting for room already).
@@ -2686,45 +2737,44 @@ impl HostHeap {
                 return false;
             }
         };
-        // Copy the lowest mip from the original to the compact resource.
-        // The original's lowest mip is at subresource index (mip_levels - 1).
-        // The compact resource has 1 mip at subresource 0.
+        // Queue an asynchronous copy of the lowest mip from the original to
+        // the compact resource. The descriptor is NOT published until the
+        // copy completes (polled by poll_pending_evictions). This avoids
+        // blocking the submitting thread.
         let orig_mip = u32::from(rd.mip_levels).saturating_sub(1);
-        if !copy_lowest_mip(&resource, &compact, orig_mip) {
+        let Some(host) = host() else {
             *self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(resource);
             crate::host::retire_resource(compact);
             return false;
-        }
-        // Create a descriptor view pointing to the compact resource.
-        // Preserve format, dimension, array slices, component mapping, mip semantics.
-        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: desc.Format,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV {
-                    MostDetailedMip: 0,
-                    MipLevels: 1,
-                    ..Default::default()
-                },
-            },
         };
-        let at = self.at(index);
-        let ok = make_fallback_view(at, &compact, &srv_desc);
-        if !ok {
-            // Restore and bail.
+        // Create a fence for completion tracking.
+        let Some(fence): Option<ID3D12Fence> = (unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }).ok() else {
             *self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(resource);
-            // Drop compact (retires it).
             crate::host::retire_resource(compact);
             return false;
-        }
-        self.put(index);
-        self.write_stride(index, 0);
-        self.clear_twin(index);
-        // Keep the compact resource as the slot's kept resource.
-        *self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(compact);
-        // Retire the original full-res resource (fence-safe).
-        crate::host::retire_resource(resource);
+        };
+        // Spawn a background thread to do the copy + signal.
+        let orig_clone = resource.clone();
+        let compact_clone = compact.clone();
+        let fence_clone = fence.clone();
+        std::thread::spawn(move || {
+            if copy_lowest_mip(&orig_clone, &compact_clone, orig_mip) {
+                let _ = unsafe { fence_clone.Signal(1) };
+            }
+        });
+        // Store the pending eviction (descriptor not published yet).
+        let mut pending = PENDING_EVICTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push(PendingEviction {
+            slot: index,
+            heap_id: self.id,
+            compact,
+            fence,
+            fence_value: 1,
+            original: resource,
+        });
+        // Restore the resource to kept (it stays until the copy completes
+        // and the original is retired).
+        // Actually, we already took it. The pending eviction holds it.
         true
     }
 

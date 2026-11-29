@@ -3296,6 +3296,8 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
+        // Poll pending evictions: publish descriptors for completed copies.
+        host.poll_pending_evictions();
         let mut room = crate::resource::room(memory);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
@@ -3305,12 +3307,11 @@ impl State {
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
-            // Progressive mip residency: evict a cold texture to a compact
-            // mip resource (preserving valid low-res data) instead of
-            // deferring all uploads (which leaves black patches).
-            if host.evict_to_compact_mip(frame) {
-                room = crate::resource::room(memory);
-            }
+            // Async progressive mip residency: evict a cold texture to a
+            // compact mip resource. The copy runs on a background thread;
+            // the descriptor is published when the copy completes (polled
+            // above). Bounded: one eviction per frame.
+            host.evict_to_compact_mip(frame);
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
