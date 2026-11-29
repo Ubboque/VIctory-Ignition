@@ -14,6 +14,7 @@ The project focuses on making the compatibility layer more efficient, particular
 - **Improved Loading System** — Prepares rendering resources during loading transitions.
 - **Asynchronous GPU Resource Management** — Reduces unnecessary blocking operations.
 - **Reduced CPU Lock Contention** — Improves parallel resource processing.
+- **Native GameInput Keyboard/Mouse** — Raw Input mouse movement and wheel axes, persistent mouse device and printable keyboard characters. Implemented in source; pending the next candidate exe.
 - **GPU-Accelerated Texture Detiling** — Offloads supported texture conversion workloads to the GPU.
 - **Shader and Pipeline Optimisation** — Improves compilation scheduling and cache utilisation.
 - **Detailed Performance Telemetry** — Helps identify CPU, GPU, memory and synchronisation bottlenecks.
@@ -95,6 +96,14 @@ Ignition is actively being developed and is not currently considered a stable re
 Initial shader compilation may temporarily affect performance and rendering quality. Improvements have been observed in resource streaming and synchronisation overhead, but further validation is required.
 
 ## 📋 Roadmap
+
+### In source, pending next candidate exe
+
+These are implemented after the currently uploaded `artifacts/victory.exe`; they are not in that exe's hash yet.
+
+- [x] Native GameInput mouse using Raw Input, with vertical/horizontal wheel axes and a persistent idle device
+- [x] Native GameInput keyboard with scan codes, virtual keys and printable characters
+- [x] Focus/menu-safe mouse deltas and `VICTORY_NATIVE_MOUSE=0` legacy fallback
 
 ### Included in this candidate build
 
