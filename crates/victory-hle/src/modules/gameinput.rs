@@ -1,8 +1,10 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard and mouse are devices
+//! of their own too: native mouse uses Raw Input deltas and wheel axes, with
+//! cursor-capture sampling as the fallback. A poll thread turns host state
+//! into readings (a new one per change) and runs device callbacks on connect
+//! and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -111,7 +113,7 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
-/// GameInput v0: cumulative motion; scroll axes are not sampled.
+/// GameInput v0: cumulative motion and scroll axes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct MouseState {
@@ -129,15 +131,19 @@ const _: () = assert!(size_of::<MouseState>() == 40);
 /// no camera jump and no disconnect/reconnect churn).
 fn apply_mouse_sample(
     mouse: &mut MouseState,
-    (dx, dy): (i64, i64),
+    (dx, dy, wheel_x, wheel_y): (i64, i64, i64, i64),
     buttons: u32,
     menu_open: bool,
 ) -> MouseState {
     if menu_open {
+        // Keep the device connected and its position stable: closing the
+        // settings menu must not jump the camera or replay queued scrolls.
         mouse.buttons = 0;
     } else {
         mouse.position_x += dx;
         mouse.position_y += dy;
+        mouse.wheel_x += wheel_x;
+        mouse.wheel_y += wheel_y;
         mouse.buttons = buttons;
     }
     *mouse
@@ -925,8 +931,7 @@ extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRES
     }
     // SAFETY: checked non-null; the title passes a device id.
     let id = unsafe { &*id };
-    match hub(this).devices.iter().find(|d| d.info.id == *id
-        && (d.index != MOUSE || hub(this).state().slots[MOUSE].connected)) {
+    match hub(this).devices.iter().find(|d| d.info.id == *id) {
         Some(device) => {
             // SAFETY: checked non-null.
             unsafe { out.write((device as *const Device).cast()) };
@@ -1174,7 +1179,8 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, GetKeyboardState, HKL, MAPVK_VK_TO_VSC_EX,
+        MapVirtualKeyW, ToUnicodeEx,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1227,6 +1233,36 @@ mod host {
         }
     }
 
+    /// The printable character a key produces in `layout`, or 0. `ToUnicodeEx`
+    /// can consume dead keys, so it gets the caller's copy of the state.
+    fn code_point(vk: u8, scan_code: u32, state: &[u8; 256], layout: HKL) -> u32 {
+        let mut wide = [0_u16; 2];
+        // SAFETY: fixed arrays; the returned string is ours to inspect.
+        unsafe {
+            let count = ToUnicodeEx(
+                u32::from(vk),
+                scan_code,
+                state.as_ptr(),
+                wide.as_mut_ptr(),
+                wide.len() as i32,
+                0,
+                layout,
+            );
+            if count == 1 {
+                return u32::from(wide[0]);
+            }
+            if count == 2
+                && (0xD800..=0xDBFF).contains(&wide[0])
+                && (0xDC00..=0xDFFF).contains(&wide[1])
+            {
+                return 0x1_0000
+                    + ((u32::from(wide[0]) - 0xD800) << 10)
+                    + (u32::from(wide[1]) - 0xDC00);
+            }
+        }
+        0
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
@@ -1254,7 +1290,6 @@ mod host {
 
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
-            let delta = crate::modules::lifecycle::captured_mouse_delta()?;
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
             let buttons = if menu_open {
                 0
@@ -1263,7 +1298,20 @@ mod host {
                     // SAFETY: virtual-key state query.
                     .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i)
             };
-            Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
+            if let Some((dx, dy, wheel_x, wheel_y)) =
+                crate::modules::lifecycle::native_mouse_sample()
+            {
+                return Some(super::apply_mouse_sample(
+                    &mut self.mouse,
+                    (dx, dy, wheel_x, wheel_y),
+                    buttons,
+                    menu_open,
+                ));
+            }
+            // `VICTORY_NATIVE_MOUSE=0`, or before a title window exists: the
+            // earlier cursor-capture path still works, without wheel axes.
+            let (dx, dy) = crate::modules::lifecycle::captured_mouse_delta()?;
+            Some(super::apply_mouse_sample(&mut self.mouse, (dx, dy, 0, 0), buttons, menu_open))
         }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // XInput first; HID PS5 pads take the slots XInput leaves free (`VICTORY_DUALSENSE`: 0 off, 1 both).
@@ -1298,7 +1346,16 @@ mod host {
                 return Vec::new();
             }
             let mut down = scripted();
+            let mut keyboard = [0_u8; 256];
+            let mut layout: HKL = std::ptr::null_mut();
+            let mut translated = false;
             if focused() {
+                // One layout/state snapshot per poll, not one per key.
+                // SAFETY: fixed state array.
+                translated = unsafe { GetKeyboardState(keyboard.as_mut_ptr()) } != 0;
+                if translated {
+                    layout = unsafe { GetKeyboardLayout(0) };
+                }
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1309,13 +1366,15 @@ mod host {
                 down.extend(held);
             }
             down.into_iter()
-                .map(|vk| KeyState {
+                .map(|vk| {
                     // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                    virtual_key: vk,
-                    // shortcut: no characters (code point 0);
-                    // the title reads scan codes and virtual keys only.
-                    ..Default::default()
+                    let scan_code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+                    KeyState {
+                        scan_code,
+                        code_point: if translated { code_point(vk, scan_code, &keyboard, layout) } else { 0 },
+                        virtual_key: vk,
+                        ..Default::default()
+                    }
                 })
                 .collect()
         }
@@ -1683,6 +1742,16 @@ mod tests {
             assert!(get(r, &mut got));
             assert_eq!(got, sample);
             assert!(!get(r, std::ptr::null_mut()));
+            // Native mode keeps the device connected while the mouse is
+            // still. The zero sample is a state change, so it gets its own
+            // reading but must not disconnect the device.
+            host.lock().unwrap().mouse = Some(MouseState::default());
+            hub.poll();
+            let idle = current(hub, MOUSE_KIND, MOUSE).unwrap();
+            let mut got_idle = MouseState::default();
+            assert!(get(idle, &mut got_idle));
+            assert_eq!(got_idle, MouseState::default());
+            release(idle);
             release(r);
             host.lock().unwrap().mouse = None;
             hub.poll();
@@ -1694,16 +1763,17 @@ mod tests {
     #[test]
     fn mouse_motion_and_buttons_are_suppressed_while_settings_menu_is_open() {
         let mut mouse = MouseState::default();
-        let active = apply_mouse_sample(&mut mouse, (12, -5), 0b11, false);
-        assert_eq!(active, MouseState { position_x: 12, position_y: -5, buttons: 0b11, ..Default::default() });
+        let active = apply_mouse_sample(&mut mouse, (12, -5, 0, 120), 0b11, false);
+        assert_eq!(active, MouseState { position_x: 12, position_y: -5, wheel_y: 120, buttons: 0b11, ..Default::default() });
 
-        // Opening the F1 menu drops motion deltas and clears buttons while keeping position.
-        let paused = apply_mouse_sample(&mut mouse, (40, 25), 0b01, true);
-        assert_eq!(paused, MouseState { position_x: 12, position_y: -5, buttons: 0, ..Default::default() });
+        // Opening the F1 menu drops motion and scroll deltas and clears
+        // buttons while keeping position.
+        let paused = apply_mouse_sample(&mut mouse, (40, 25, 0, 120), 0b01, true);
+        assert_eq!(paused, MouseState { position_x: 12, position_y: -5, wheel_y: 120, buttons: 0, ..Default::default() });
 
         // Closing the F1 menu resumes cleanly from the preserved position with no jump.
-        let resumed = apply_mouse_sample(&mut mouse, (3, 4), 0b10, false);
-        assert_eq!(resumed, MouseState { position_x: 15, position_y: -1, buttons: 0b10, ..Default::default() });
+        let resumed = apply_mouse_sample(&mut mouse, (3, 4, -120, 0), 0b10, false);
+        assert_eq!(resumed, MouseState { position_x: 15, position_y: -1, wheel_x: -120, wheel_y: 120, buttons: 0b10, ..Default::default() });
     }
 
     #[test]

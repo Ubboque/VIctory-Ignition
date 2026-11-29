@@ -9,6 +9,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -16,6 +17,10 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RAWINPUTDEVICE,
+    RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -149,6 +154,130 @@ struct MouseCapture {
 }
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
+
+/// Raw mouse deltas, accumulated between GameInput polls. The title sees a
+/// persistent mouse device in native mode; a poll takes what arrived since
+/// the last one instead of relying on cursor position at poll time.
+#[derive(Default)]
+struct NativeMouse {
+    dx: i64,
+    dy: i64,
+    wheel_x: i64,
+    wheel_y: i64,
+    absolute: Option<(i32, i32)>,
+}
+static NATIVE_MOUSE: std::sync::LazyLock<Mutex<NativeMouse>> =
+    std::sync::LazyLock::new(|| Mutex::new(NativeMouse::default()));
+static NATIVE_MOUSE_READY: AtomicBool = AtomicBool::new(false);
+
+/// Raw Input button flags we care about; `RI_MOUSE_*` is absent from
+/// `windows-sys` 0.61.
+const RI_MOUSE_WHEEL: u16 = 0x0400;
+const RI_MOUSE_HWHEEL: u16 = 0x0800;
+
+/// Native mouse is on by default. `VICTORY_NATIVE_MOUSE=0` restores the old
+/// cursor-capture-only path for anyone who needs it.
+fn native_mouse_enabled() -> bool {
+    std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
+}
+
+/// Signed value of a raw wheel notification's 16-bit payload.
+fn signed_word(value: u16) -> i64 {
+    i16::from_ne_bytes(value.to_ne_bytes()) as i64
+}
+
+/// Registers for mouse Raw Input on the title's top-level window. No
+/// `RIDEV_NOLEGACY`: the title's own Win32 mouse messages keep arriving.
+fn register_native_mouse(hwnd: HWND) {
+    if !native_mouse_enabled() {
+        return;
+    }
+    let mouse = RAWINPUTDEVICE {
+        usUsagePage: 1, // Generic Desktop
+        usUsage: 2,     // Mouse
+        dwFlags: 0,
+        hwndTarget: hwnd,
+    };
+    // SAFETY: one valid device registration for a window this thread owns.
+    let ok = unsafe { RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0;
+    if ok {
+        NATIVE_MOUSE_READY.store(true, Ordering::Release);
+        tracing::info!("native mouse input enabled");
+    } else {
+        NATIVE_MOUSE_READY.store(false, Ordering::Release);
+        tracing::warn!("could not register native mouse input");
+    }
+}
+
+/// Reads one `WM_INPUT` mouse packet and adds it to the next GameInput sample.
+fn read_raw_mouse(lparam: LPARAM, state: &mut NativeMouse) {
+    // SAFETY: `lparam` is an HRAWINPUT for the duration of this message.
+    unsafe {
+        let header = size_of::<RAWINPUTHEADER>() as u32;
+        let mut size = 0;
+        GetRawInputData(lparam as HRAWINPUT, RID_INPUT, std::ptr::null_mut(), &mut size, header);
+        if size == 0 || size > (size_of::<RAWINPUT>() as u32).saturating_mul(4) {
+            return;
+        }
+        // u64 gives `RAWINPUT` its natural alignment.
+        let mut bytes = vec![0_u64; (size as usize).div_ceil(size_of::<u64>())];
+        let got = GetRawInputData(
+            lparam as HRAWINPUT,
+            RID_INPUT,
+            bytes.as_mut_ptr().cast(),
+            &mut size,
+            header,
+        );
+        if got != size {
+            return;
+        }
+        let input = &*bytes.as_ptr().cast::<RAWINPUT>();
+        if input.header.dwType != RIM_TYPEMOUSE {
+            return;
+        }
+        let mouse = &input.data.mouse;
+        if mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
+            let point = (mouse.lLastX, mouse.lLastY);
+            if let Some(last) = state.absolute {
+                state.dx += i64::from(point.0) - i64::from(last.0);
+                state.dy += i64::from(point.1) - i64::from(last.1);
+            }
+            state.absolute = Some(point);
+        } else {
+            state.dx += i64::from(mouse.lLastX);
+            state.dy += i64::from(mouse.lLastY);
+            state.absolute = None;
+        }
+        let buttons = mouse.Anonymous.Anonymous.usButtonFlags;
+        let data = mouse.Anonymous.Anonymous.usButtonData;
+        if buttons & RI_MOUSE_WHEEL != 0 {
+            state.wheel_y += signed_word(data);
+        }
+        if buttons & RI_MOUSE_HWHEEL != 0 {
+            state.wheel_x += signed_word(data);
+        }
+    }
+}
+
+/// Takes the raw input accumulated since the last GameInput poll.
+pub(super) fn native_mouse_sample() -> Option<(i64, i64, i64, i64)> {
+    if !native_mouse_enabled() || !NATIVE_MOUSE_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut state = NATIVE_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    let sample = (state.dx, state.dy, state.wheel_x, state.wheel_y);
+    state.dx = 0;
+    state.dy = 0;
+    state.wheel_x = 0;
+    state.wheel_y = 0;
+    Some(sample)
+}
+
+/// Focus changes must not turn mouse movement while away into a camera jump.
+fn clear_native_mouse() {
+    let mut state = NATIVE_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    *state = NativeMouse::default();
+}
 
 fn capture_mouse(hwnd: HWND, active: bool) {
     if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
@@ -351,6 +480,7 @@ fn hook(hwnd: HWND) {
             fullscreen(hwnd);
             english_input();
             capture_mouse(hwnd, true);
+            register_native_mouse(hwnd);
         }
     }
 }
@@ -365,10 +495,26 @@ extern "system" fn window_proc(
         english_input();
     }
     match message {
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
-        wm::WM_ACTIVATE => capture_mouse(hwnd, wparam & 0xffff != wm::WA_INACTIVE as usize),
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {
+            capture_mouse(hwnd, false);
+            clear_native_mouse();
+            if message == wm::WM_NCDESTROY {
+                NATIVE_MOUSE_READY.store(false, Ordering::Release);
+            }
+        }
+        wm::WM_ACTIVATE => {
+            let active = wparam & 0xffff != wm::WA_INACTIVE as usize;
+            capture_mouse(hwnd, active);
+            if !active {
+                clear_native_mouse();
+            }
+        }
         wm::WM_SETFOCUS | wm::WM_MOVE | wm::WM_SIZE => capture_mouse(hwnd, true),
         _ => {}
+    }
+    if message == wm::WM_INPUT && native_mouse_enabled() {
+        let mut state = NATIVE_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        read_raw_mouse(lparam, &mut state);
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
@@ -529,6 +675,12 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_wheel_payloads_are_signed() {
+        assert_eq!(signed_word(120), 120);
+        assert_eq!(signed_word((-120_i16) as u16), -120);
+    }
 
     #[test]
     fn mouse_reference_handles_focus_reset_and_warp() {
