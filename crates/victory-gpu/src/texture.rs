@@ -2015,59 +2015,79 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
-pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
+/// through the kernel, so a page that is away fails the look instead of
+/// passing as zeros: sparse zero-filled reads made hot rechecks call
+/// unchanged textures "uploaded again", which then uploaded black texels.
+/// `None` means the memory could not be read whole at this moment.
+pub(crate) fn fingerprint(at: u64, len: u64) -> Option<u64> {
     const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
+    if len == 0 {
+        return Some(1);
+    }
     let mut print = 0u128;
-    READ.with(|read| {
+    let ok = READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
+        let mut take = |from: usize, bytes: usize| -> bool {
             read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            if !crate::host::read_into((at as usize + from) as *const u8, &mut read[..bytes]) {
+                return false;
+            }
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
+            true
         };
         if len <= 3 * WINDOW {
-            take(0, len);
+            take(0, len)
         } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
+            take(0, WINDOW) && take((len / 2) & !0xfff, WINDOW) && take(len - WINDOW, WINDOW)
         }
     });
+    if !ok {
+        return None;
+    }
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    Some(u64::from_le_bytes(first) | 1)
 }
 
 /// An every-byte fingerprint of `[at, at + len)`, never 0. A picked texture
 /// whose pages the title also shows at other addresses can be painted through
 /// one of those views: the 48 KiB [`fingerprint`] misses most of that write,
-/// so a slot known to be aliased is watched with this instead.
-pub(crate) fn fingerprint_whole(at: u64, len: u64) -> u64 {
+/// so a slot known to be aliased is watched with this instead. As with the
+/// short look, incomplete reads return `None` rather than hashing zeros.
+pub(crate) fn fingerprint_whole(at: u64, len: u64) -> Option<u64> {
     const CHUNK: usize = 64 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let len = len as usize;
+    if len == 0 {
+        return Some(1);
+    }
     let mut print = 0u128;
-    READ.with(|read| {
+    let ok = READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(CHUNK, 0);
         let mut from = 0usize;
-        let len = len as usize;
         while from < len {
             let bytes = (len - from).min(CHUNK);
             read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
+            if !crate::host::read_into((at as usize + from) as *const u8, &mut read[..bytes]) {
+                return false;
+            }
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
             from += bytes;
         }
+        true
     });
+    if !ok {
+        return None;
+    }
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    Some(u64::from_le_bytes(first) | 1)
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -2822,7 +2842,7 @@ mod allocation_costs {
             println!("{mb} MB, just trimmed from the working set: {worst:.1} us");
             let began = std::time::Instant::now();
             for _ in 0..N {
-                std::hint::black_box(super::fingerprint(at as u64, len as u64));
+                std::hint::black_box(super::fingerprint(at as u64, len as u64).unwrap());
             }
             println!("{mb} MB: a fingerprint, {:.1} us", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
         }
@@ -2865,14 +2885,28 @@ mod allocation_costs {
         let len = 3 << 20;
         let mut bytes = vec![0u8; len];
         let at = bytes.as_ptr() as u64;
-        let before = super::fingerprint(at, len as u64);
-        let whole = super::fingerprint_whole(at, len as u64);
+        let before = super::fingerprint(at, len as u64).unwrap();
+        let whole = super::fingerprint_whole(at, len as u64).unwrap();
         assert_ne!(before, 0);
         assert_ne!(whole, 0);
         assert_ne!(before, whole);
         bytes[len / 4] = 0x5a;
-        assert_eq!(super::fingerprint(at, len as u64), before);
-        assert_ne!(super::fingerprint_whole(at, len as u64), whole);
+        assert_eq!(super::fingerprint(at, len as u64).unwrap(), before);
+        assert_ne!(super::fingerprint_whole(at, len as u64).unwrap(), whole);
+    }
+
+    /// Unreadable pages must fail a fingerprint, never hash as zeros: that
+    /// false change made rechecks upload black textures.
+    #[test]
+    fn an_unreadable_fingerprint_fails() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // SAFETY: one page of our own, committed but deliberately unreadable.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT, PAGE_NOACCESS) };
+        assert!(!at.is_null());
+        assert_eq!(super::fingerprint(at as u64, 4096), None);
+        assert_eq!(super::fingerprint_whole(at as u64, 4096), None);
+        // SAFETY: the one page allocated above.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
     }
 
     /// What a texture met for the first time costs, by step, in

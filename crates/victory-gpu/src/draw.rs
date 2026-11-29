@@ -917,10 +917,40 @@ const HOT_RECHECK_LOOKS: u8 = 3;
 /// look with the short fingerprint from the upload would find a change every
 /// time and upload the texture again on every look.
 fn recheck_look(at: u64, len: u64, hot: u8, short: u64, whole: u64) -> (u64, u64) {
-    if hot > 0 && whole != 0 {
-        (crate::texture::fingerprint_whole(at, len), whole)
-    } else {
-        (crate::texture::fingerprint(at, len), short)
+    recheck_look_with(
+        at,
+        len,
+        hot,
+        short,
+        whole,
+        || crate::texture::fingerprint_whole(at, len),
+        || crate::texture::fingerprint(at, len),
+    )
+}
+
+/// The comparison with fingerprint reads injected, so the incomplete-read
+/// behavior can be tested without depending on an unreadable address. A look
+/// that cannot read the memory is not a change: the kernel's sparse fallback
+/// zero-fills missing pages, which used to look like a rewritten texture and
+/// put black texels on the card. When a whole look fails, the cheap short
+/// look is still used if it can be read; otherwise the slot is left alone.
+fn recheck_look_with(
+    _at: u64,
+    _len: u64,
+    hot: u8,
+    short: u64,
+    whole: u64,
+    whole_look: impl FnOnce() -> Option<u64>,
+    short_look: impl FnOnce() -> Option<u64>,
+) -> (u64, u64) {
+    if hot > 0 && whole != 0
+        && let Some(looked) = whole_look()
+    {
+        return (looked, whole);
+    }
+    match short_look() {
+        Some(looked) => (looked, short),
+        None => (short, short),
     }
 }
 
@@ -3697,10 +3727,13 @@ impl State {
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = rest(2, || {
                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| {
-                        let print = crate::texture::fingerprint(at, len);
-                        let whole = if hot > 0 { crate::texture::fingerprint_whole(at, len) } else { 0 };
-                        (at, len, print, whole)
+                    memory.and_then(|(at, len)| {
+                        let print = crate::texture::fingerprint(at, len)?;
+                        // A whole baseline that cannot be read now is left
+                        // unset: rechecks fall back to the short look rather
+                        // than treating sparse zeros as a changed texture.
+                        let whole = if hot > 0 { crate::texture::fingerprint_whole(at, len).unwrap_or(0) } else { 0 };
+                        Some((at, len, print, whole))
                     })
                 });
                 tells.tell(index, write, match memory {
@@ -3826,10 +3859,10 @@ impl State {
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let memory = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
-                memory.map(|(at, len)| {
-                    let print = crate::texture::fingerprint(at, len);
-                    let whole = if hot > 0 { crate::texture::fingerprint_whole(at, len) } else { 0 };
-                    (at, len, print, whole)
+                memory.and_then(|(at, len)| {
+                    let print = crate::texture::fingerprint(at, len)?;
+                    let whole = if hot > 0 { crate::texture::fingerprint_whole(at, len).unwrap_or(0) } else { 0 };
+                    Some((at, len, print, whole))
                 })
             });
             rest(6, || crate::texture::unstage(resource));
@@ -6227,7 +6260,7 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{recheck_look, staging_budget_per_frame};
+    use super::{recheck_look, recheck_look_with, staging_budget_per_frame};
 
     /// A hot slot is compared with its whole-memory baseline, not with the
     /// short fingerprint from the upload: the two never match, and a texture
@@ -6237,13 +6270,33 @@ mod tests {
         let bytes = vec![7u8; 1 << 20];
         let at = bytes.as_ptr() as u64;
         let len = bytes.len() as u64;
-        let short = crate::texture::fingerprint(at, len);
-        let whole = crate::texture::fingerprint_whole(at, len);
+        let short = crate::texture::fingerprint(at, len).unwrap();
+        let whole = crate::texture::fingerprint_whole(at, len).unwrap();
         assert_ne!(short, whole);
         assert_eq!(recheck_look(at, len, 1, short, whole), (whole, whole));
         assert_eq!(recheck_look(at, len, 0, short, whole), (short, short));
         // No whole baseline: the short one is still safe to compare with.
         assert_eq!(recheck_look(at, len, 1, short, 0), (short, short));
+    }
+
+    /// A look that cannot read the memory must not report a change: sparse
+    /// zero-filled reads made unchanged textures be uploaded again as black.
+    #[test]
+    fn an_incomplete_recheck_is_not_a_change() {
+        // Whole read fails, short read succeeds: the short baseline is used.
+        assert_eq!(
+            recheck_look_with(0, 0, 1, 7, 9, || None, || Some(7)),
+            (7, 7)
+        );
+        // Both fail: the slot is left alone, since zeros are not content.
+        assert_eq!(
+            recheck_look_with(0, 0, 1, 7, 9, || None, || None),
+            (7, 7)
+        );
+        assert_eq!(
+            recheck_look_with(0, 0, 0, 7, 9, || Some(9), || None),
+            (7, 7)
+        );
     }
 
     #[test]
