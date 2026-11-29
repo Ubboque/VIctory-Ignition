@@ -27,6 +27,69 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE3_READY").is_none_or(|v| v != "0"))
 }
 
+/// The texture queue's census, kept as states rather than one opaque "due"
+/// count. A slot uploaded whole and waiting for a later look is already
+/// renderable; only slots still waiting for memory or a partial upload can
+/// block a frame. Counts come from `HEAP_TEXTURES_QUEUE`:
+/// `[slots, due, looked/waiting, partly mapped, oldest wait, uploaded/recheck]`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct TextureState {
+    due: u64,
+    waiting_memory: u64,
+    partly_uploaded: u64,
+    uploaded_recheck: u64,
+}
+
+impl TextureState {
+    fn from_queue() -> Self {
+        let q = &crate::draw::HEAP_TEXTURES_QUEUE;
+        Self {
+            due: q[1].load(Ordering::Relaxed),
+            waiting_memory: q[2].load(Ordering::Relaxed),
+            partly_uploaded: q[3].load(Ordering::Relaxed),
+            uploaded_recheck: q[5].load(Ordering::Relaxed),
+        }
+    }
+
+    /// Slots that cannot be drawn yet. Recheck slots are deliberately absent:
+    /// their texture has been uploaded whole and only needs a later write check.
+    fn unusable(&self) -> u64 {
+        self.waiting_memory.saturating_add(self.partly_uploaded)
+    }
+
+    fn streaming(&self) -> bool {
+        self.unusable() != 0
+    }
+}
+
+/// All preparation work relevant to the loading gate at one frame.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct WorkState {
+    fg_pipelines: usize,
+    total_pipelines: u64,
+    textures: TextureState,
+    ahead_in_flight: usize,
+}
+
+impl WorkState {
+    fn work_pending(&self) -> bool {
+        self.fg_pipelines > 0 || self.total_pipelines >= 8 || self.textures.unusable() >= 64 || self.ahead_in_flight > 0
+    }
+
+    fn streaming_pending(&self) -> bool {
+        self.fg_pipelines > 0 || self.textures.streaming() || self.ahead_in_flight > 0
+    }
+
+    fn from_runtime() -> Self {
+        Self {
+            fg_pipelines: crate::pipeline::make::foreground_waiting(),
+            total_pipelines: crate::pipeline::making(),
+            textures: TextureState::from_queue(),
+            ahead_in_flight: crate::texture::ahead::in_flight(),
+        }
+    }
+}
+
 fn slice_budget() -> Duration {
     static MS: OnceLock<u64> = OnceLock::new();
     Duration::from_millis(*MS.get_or_init(|| {
@@ -74,14 +137,11 @@ impl PhaseState {
         &mut self,
         frame: u64,
         draws: u64,
-        fg_pipelines: usize,
-        total_pipelines: u64,
-        due_textures: u64,
-        ahead_in_flight: usize,
+        work: WorkState,
         max_ms: u64,
     ) -> (bool, Option<TransitionEvent>) {
         let low_draws = draws < 64;
-        let work_pending = fg_pipelines > 0 || total_pipelines >= 8 || due_textures >= 64 || ahead_in_flight > 0;
+        let work_pending = work.work_pending();
         if low_draws {
             self.low_draw_streak = self.low_draw_streak.saturating_add(1);
             self.high_draw_streak = 0;
@@ -92,7 +152,10 @@ impl PhaseState {
         // Enter loading burst when in low-draw loading frames with pending
         // resources, or on the very first high-draw frame after >= 3 low-draw
         // frames if foreground pipelines are still compiling.
-        let transition_first_frame = !low_draws && self.low_draw_streak >= 3 && self.high_draw_streak == 1 && fg_pipelines > 0;
+        let transition_first_frame = !low_draws
+            && self.low_draw_streak >= 3
+            && self.high_draw_streak == 1
+            && work.fg_pipelines > 0;
         if !low_draws && self.high_draw_streak > 2 {
             self.low_draw_streak = 0;
         }
@@ -115,10 +178,10 @@ impl PhaseState {
 
         // Exit condition 1: steady gameplay reached and foreground pipelines done,
         // or all pending loading work finished.
-        let steady_gameplay = self.high_draw_streak >= 3 && fg_pipelines == 0;
+        let steady_gameplay = self.high_draw_streak >= 3 && work.fg_pipelines == 0;
         let idle_done = !work_pending;
         if steady_gameplay || idle_done {
-            let summary = (!self.timed_out).then_some(if due_textures != 0 || ahead_in_flight != 0 || fg_pipelines != 0 {
+            let summary = (!self.timed_out).then_some(if work.streaming_pending() {
                 TransitionEvent::Streaming
             } else { TransitionEvent::Completed {
                 spent_ms: self.spent_ms,
@@ -140,10 +203,12 @@ impl PhaseState {
                     false,
                     Some(TransitionEvent::TimedOut {
                         spent_ms: self.spent_ms,
-                        fg_pipelines,
-                        total_pipelines,
-                        due_textures,
-                        ahead_in_flight,
+                        fg_pipelines: work.fg_pipelines,
+                        total_pipelines: work.total_pipelines,
+                        waiting_textures: work.textures.waiting_memory,
+                        partly_uploaded: work.textures.partly_uploaded,
+                        uploaded_recheck: work.textures.uploaded_recheck,
+                        ahead_in_flight: work.ahead_in_flight,
                     }),
                 );
             }
@@ -171,7 +236,9 @@ enum TransitionEvent {
         spent_ms: u64,
         fg_pipelines: usize,
         total_pipelines: u64,
-        due_textures: u64,
+        waiting_textures: u64,
+        partly_uploaded: u64,
+        uploaded_recheck: u64,
         ahead_in_flight: usize,
     },
 }
@@ -196,23 +263,12 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
         IN_BURST.store(false, Ordering::Relaxed);
         return;
     }
-    let fg_pipelines = crate::pipeline::make::foreground_waiting();
-    let total_pipelines = crate::pipeline::making();
-    let due_textures = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
-    let ahead_in_flight = crate::texture::ahead::in_flight();
+    let work = WorkState::from_runtime();
     let max_ms = max_transition_budget().as_millis() as u64;
 
     let (run_slice, event, remaining_ms) = {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let (run, ev) = s.should_prepare(
-            frame,
-            draws_this_frame,
-            fg_pipelines,
-            total_pipelines,
-            due_textures,
-            ahead_in_flight,
-            max_ms,
-        );
+        let (run, ev) = s.should_prepare(frame, draws_this_frame, work, max_ms);
         IN_BURST.store(s.active && !s.timed_out, Ordering::Relaxed);
         (run, ev, max_ms.saturating_sub(s.spent_ms))
     };
@@ -223,15 +279,26 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
             tracing::info!(
                 frame,
                 draws_this_frame,
-                fg_pipelines,
-                total_pipelines,
-                due_textures,
-                ahead_in_flight,
+                fg_pipelines = work.fg_pipelines,
+                total_pipelines = work.total_pipelines,
+                textures_due = work.textures.due,
+                textures_waiting = work.textures.waiting_memory,
+                textures_partly_uploaded = work.textures.partly_uploaded,
+                textures_uploaded_recheck = work.textures.uploaded_recheck,
+                ahead_in_flight = work.ahead_in_flight,
                 "stage3 readiness: entered loading preparation phase"
             );
         }
         Some(TransitionEvent::Streaming) => {
-            tracing::info!(frame, due_textures, ahead_in_flight, fg_pipelines, "stage3 preparation yielded to asynchronous streaming");
+            tracing::info!(
+                frame,
+                textures_waiting = work.textures.waiting_memory,
+                textures_partly_uploaded = work.textures.partly_uploaded,
+                textures_uploaded_recheck = work.textures.uploaded_recheck,
+                ahead_in_flight = work.ahead_in_flight,
+                fg_pipelines = work.fg_pipelines,
+                "stage3 preparation yielded to asynchronous streaming"
+            );
         }
         Some(TransitionEvent::Completed { spent_ms, pipelines, uploads, flips }) => {
             tracing::info!(
@@ -240,6 +307,8 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
                 pipelines_prepared = pipelines,
                 ahead_uploads_drained = uploads,
                 slots_flipped = flips,
+                textures_waiting = work.textures.waiting_memory,
+                textures_partly_uploaded = work.textures.partly_uploaded,
                 "stage3 readiness: tracked preparation queues drained"
             );
         }
@@ -247,7 +316,9 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
             spent_ms,
             fg_pipelines,
             total_pipelines,
-            due_textures,
+            waiting_textures,
+            partly_uploaded,
+            uploaded_recheck,
             ahead_in_flight,
         }) => {
             STATS[5].fetch_add(1, Ordering::Relaxed);
@@ -256,7 +327,9 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
                 spent_ms,
                 fg_pipelines,
                 total_pipelines,
-                due_textures,
+                textures_waiting = waiting_textures,
+                textures_partly_uploaded = partly_uploaded,
+                textures_uploaded_recheck = uploaded_recheck,
                 ahead_in_flight,
                 pressured = crate::residency::pressured(),
                 critical_commit = crate::residency::critical_commit(),
@@ -275,7 +348,7 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
         return;
     }
 
-    let raw_slice = if draws_this_frame >= 64 && fg_pipelines == 0 {
+    let raw_slice = if draws_this_frame >= 64 && work.fg_pipelines == 0 {
         slice_budget().min(Duration::from_millis(12))
     } else {
         slice_budget()
@@ -328,7 +401,10 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
             pipelines_remaining = crate::pipeline::making(),
             ahead_uploads_drained = s.drained_uploads,
             slots_flipped = s.flipped_slots,
-            due_textures = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
+            textures_due = work.textures.due,
+            textures_waiting = work.textures.waiting_memory,
+            textures_partly_uploaded = work.textures.partly_uploaded,
+            textures_uploaded_recheck = work.textures.uploaded_recheck,
             "stage3 readiness: preparation progress"
         );
     }
@@ -336,53 +412,70 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{PhaseState, TransitionEvent};
+    use super::{PhaseState, TextureState, TransitionEvent, WorkState};
+
+    fn work(fg: usize, pipes: u64, due: u64, waiting: u64, partly: u64, recheck: u64, ahead: usize) -> WorkState {
+        WorkState {
+            fg_pipelines: fg,
+            total_pipelines: pipes,
+            textures: TextureState { due, waiting_memory: waiting, partly_uploaded: partly, uploaded_recheck: recheck },
+            ahead_in_flight: ahead,
+        }
+    }
 
     #[test]
     fn detects_loading_phase_bounds_budget_and_exits_on_gameplay() {
         let mut s = PhaseState::default();
         // Single low-draw frame does not false-trigger.
-        assert_eq!(s.should_prepare(1, 4, 2, 20, 500, 2, 1000), (false, None));
+        assert_eq!(s.should_prepare(1, 4, work(2, 20, 500, 500, 0, 0, 2), 1000), (false, None));
         // Second consecutive low-draw frame with pending work enters Stage 3 readiness.
-        assert_eq!(s.should_prepare(2, 4, 2, 20, 500, 2, 1000), (true, Some(TransitionEvent::Entered)));
+        assert_eq!(
+            s.should_prepare(2, 4, work(2, 20, 500, 500, 0, 0, 2), 1000),
+            (true, Some(TransitionEvent::Entered))
+        );
         s.spent_ms += 400;
         s.prepared_pipelines += 5;
-        assert_eq!(s.should_prepare(3, 4, 1, 15, 200, 1, 1000), (true, None));
+        assert_eq!(s.should_prepare(3, 4, work(1, 15, 200, 200, 0, 0, 1), 1000), (true, None));
         // Budget cap reached emits timeout diagnostic and stops blocking.
         s.spent_ms = 1000;
         assert_eq!(
-            s.should_prepare(4, 4, 1, 15, 200, 1, 1000),
+            s.should_prepare(4, 4, work(1, 15, 200, 200, 0, 0, 1), 1000),
             (
                 false,
                 Some(TransitionEvent::TimedOut {
                     spent_ms: 1000,
                     fg_pipelines: 1,
                     total_pipelines: 15,
-                    due_textures: 200,
+                    waiting_textures: 200,
+                    partly_uploaded: 0,
+                    uploaded_recheck: 0,
                     ahead_in_flight: 1,
                 })
             )
         );
         // Subsequent loading frame does not spam timeout or stall again.
-        assert_eq!(s.should_prepare(5, 4, 1, 15, 200, 1, 1000), (false, None));
+        assert_eq!(s.should_prepare(5, 4, work(1, 15, 200, 200, 0, 0, 1), 1000), (false, None));
         // Transition to gameplay clears active state cleanly.
-        assert_eq!(s.should_prepare(6, 2000, 0, 5, 0, 0, 1000), (false, None));
+        assert_eq!(s.should_prepare(6, 2000, work(0, 5, 0, 0, 0, 0, 0), 1000), (false, None));
         assert!(!s.active);
     }
 
     #[test]
     fn completes_cleanly_when_foreground_work_finishes_in_gameplay() {
         let mut s = PhaseState::default();
-        let _ = s.should_prepare(10, 0, 4, 50, 100, 0, 6000);
-        assert_eq!(s.should_prepare(11, 0, 4, 50, 100, 0, 6000), (true, Some(TransitionEvent::Entered)));
+        let _ = s.should_prepare(10, 0, work(4, 50, 100, 100, 0, 0, 0), 6000);
+        assert_eq!(
+            s.should_prepare(11, 0, work(4, 50, 100, 100, 0, 0, 0), 6000),
+            (true, Some(TransitionEvent::Entered))
+        );
         s.spent_ms = 320;
         s.prepared_pipelines = 12;
         s.drained_uploads = 8;
         s.flipped_slots = 24;
-        assert_eq!(s.should_prepare(12, 4200, 0, 10, 20, 0, 6000), (true, None));
-        assert_eq!(s.should_prepare(13, 4500, 0, 10, 20, 0, 6000), (true, None));
+        assert_eq!(s.should_prepare(12, 4200, work(0, 10, 20, 20, 0, 0, 0), 6000), (true, None));
+        assert_eq!(s.should_prepare(13, 4500, work(0, 10, 20, 20, 0, 0, 0), 6000), (true, None));
         assert_eq!(
-            s.should_prepare(14, 4800, 0, 0, 0, 0, 6000),
+            s.should_prepare(14, 4800, work(0, 0, 0, 0, 0, 0, 0), 6000),
             (
                 false,
                 Some(TransitionEvent::Completed {
@@ -394,10 +487,38 @@ mod tests {
             )
         );
     }
+
     #[test]
     fn returning_to_gameplay_with_uploads_pending_yields_to_streaming() {
         let mut s = PhaseState { active: true, high_draw_streak: 2, ..Default::default() };
-        assert_eq!(s.should_prepare(12, 4500, 0, 10, 20, 1, 6000), (false, Some(TransitionEvent::Streaming)));
+        assert_eq!(
+            s.should_prepare(12, 4500, work(0, 10, 20, 20, 0, 0, 1), 6000),
+            (false, Some(TransitionEvent::Streaming))
+        );
+    }
+
+    #[test]
+    fn uploaded_recheck_slots_do_not_hold_readiness_open() {
+        let mut s = PhaseState::default();
+        // Hundreds of due slots that are already uploaded whole are not work.
+        let w = work(0, 0, 500, 0, 0, 500, 0);
+        assert!(!w.work_pending());
+        assert_eq!(w.textures.unusable(), 0);
+        assert_eq!(s.should_prepare(1, 4, w, 1000), (false, None));
+        assert_eq!(s.should_prepare(2, 4, w, 1000), (false, None));
+        assert!(!s.active);
+    }
+
+    #[test]
+    fn waiting_and_partly_uploaded_slots_keep_readiness_open() {
+        let mut s = PhaseState::default();
+        // Recheck slots alone would be below the old due threshold, but these
+        // 70 slots cannot be drawn yet and must keep the loading gate honest.
+        let w = work(0, 0, 100, 40, 30, 30, 0);
+        assert!(w.work_pending());
+        assert_eq!(w.textures.unusable(), 70);
+        assert_eq!(s.should_prepare(1, 4, w, 1000), (false, None));
+        assert_eq!(s.should_prepare(2, 4, w, 1000), (true, Some(TransitionEvent::Entered)));
     }
 
     #[test]
