@@ -2016,8 +2016,18 @@ fn adaptive_line(budget: u64) -> u64 {
     // (moved to module level below)
     static LAST_UPDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::host::now_ms();
-    let floor = line_for(budget);
-    let ceiling = budget * 95 / 100;
+    // Reserve memory for frame generation, upscaling and transient
+    // allocations before expanding the texture budget: the 95% ceiling
+    // must never override necessary headroom.
+    let fg_on = std::env::var_os("VICTORY_FSR_FRAMEGEN").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1");
+    let upscaling_on = std::env::var_os("VICTORY_DLSS").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_FSR_UPSCALING").is_some_and(|v| v == "1");
+    let reserve = if fg_on { 2u64 << 30 } else { 0 }
+        + if upscaling_on { 512u64 << 20 } else { 0 }
+        + (512u64 << 20); // transient
+    let floor = line_for(budget).saturating_sub(if fg_on { 2u64 << 30 } else { 0 }).max(budget * 70 / 100);
+    let ceiling = budget.saturating_sub(reserve).min(budget * 95 / 100);
     // Initialise on first call.
     let mut line = LINE.load(Relaxed);
     if line == 0 {
