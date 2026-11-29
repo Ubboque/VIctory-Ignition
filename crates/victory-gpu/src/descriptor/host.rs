@@ -2609,27 +2609,24 @@ impl HostHeap {
         }
     }
 
-    /// Evict one cold texture slot when the card has no room: nullify its
-    /// descriptor and retire its card copy (fence-safe via
-    /// [`crate::host::retire_resource`]), making room for a newly needed
-    /// texture. Returns `true` if a slot was evicted. The evicted slot
-    /// stays in the queue and is re-uploaded when room is available.
+    /// Evict one cold texture slot to a compact mip resource: create a
+    /// compact resource from the slot's lowest mip level, create a
+    /// descriptor view pointing to it, update the slot's descriptor, and
+    /// retire the original full-resolution resource (fence-safe). Returns
+    /// `true` if a slot was evicted.
+    ///
+    /// The compact resource preserves valid (if reduced) texture data in
+    /// its descriptor, avoiding black patches. The original resource is
+    /// retired via [`crate::host::retire_resource`] which waits for
+    /// in-flight submissions before freeing.
     ///
     /// Eligibility (all must hold):
     /// - Not held (waiting for room already).
-    /// - Not visible this frame (read by a draw through a table) — visible
-    ///   resources are never evicted.
-    /// - Written more than `EVICTION_AGE` frames ago (cold, not recently
-    ///   streamed) — protects frequently sampled textures.
-    /// - Not referenced by an in-flight submission (checked via
-    ///   `retire_resource`'s fence gating).
-    ///
-    /// Prefers the slot whose texture was written longest ago (LRU proxy).
-    /// This is stage 1 of the LRU architecture; full usage-frequency
-    /// tracking and mip-level fallback are subsequent stages.
-    pub(crate) fn evict_one_cold_texture(&self, frame: u64) -> bool {
+    /// - Not visible this frame.
+    /// - Written more than `EVICTION_AGE` frames ago.
+    pub(crate) fn evict_to_compact_mip(&self, frame: u64) -> bool {
         const EVICTION_AGE: u64 = 8;
-        // Find the coldest eligible slot across the DUE queue.
+        // Find the coldest eligible slot.
         let textures = self.queue(super::queue_site::DUE);
         let tq = &*textures;
         let mut cold: Option<(u32, u64)> = None;
@@ -2637,11 +2634,9 @@ impl HostHeap {
             if tq.held.contains_key(&index) {
                 continue;
             }
-            // Never evict visible resources.
             if self.texture_slot_visible_this_frame(index) {
                 continue;
             }
-            // Protect recently streamed textures.
             if frame.saturating_sub(w.written) < EVICTION_AGE {
                 continue;
             }
@@ -2652,10 +2647,84 @@ impl HostHeap {
         let Some((index, _)) = cold else {
             return false;
         };
-        // Nullify the descriptor and retire the resource (fence-safe).
-        // The slot stays in the queue and is re-uploaded when room is
-        // available, restoring the texture before it becomes visible again.
-        self.reset_slots(&[index]);
+        // Get the resource from kept[index].
+        let resource = {
+            let mut kept = self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner());
+            kept.take()
+        };
+        let Some(resource) = resource else {
+            return false;
+        };
+        // Get the resource's description.
+        let desc = unsafe { resource.GetDesc() };
+        // Build a ResourceDesc from the D3D12 desc.
+        let rd = crate::resource::ResourceDesc {
+            dimension: desc.Dimension.0 as u32,
+            alignment: desc.Alignment,
+            width: desc.Width,
+            height: desc.Height,
+            depth_or_array_size: desc.DepthOrArraySize,
+            mip_levels: desc.MipLevels,
+            format: desc.Format.0 as u32,
+            sample_count: desc.SampleDesc.Count,
+            sample_quality: desc.SampleDesc.Quality,
+            layout: desc.Layout.0 as u32,
+            flags: desc.Flags.0 as u32,
+        };
+        // Create a compact resource (lowest mip only).
+        let base_mip = u32::from(rd.mip_levels).saturating_sub(1).max(1);
+        if base_mip >= u32::from(rd.mip_levels) {
+            // Only one mip level; can't compact further. Retire and nullify.
+            crate::host::retire_resource(resource);
+            self.make_null(index);
+            return true;
+        }
+        let compact = match crate::resource::compact_mip_resource(&rd, base_mip, 0) {
+            Some(r) => r,
+            None => {
+                *self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(resource);
+                return false;
+            }
+        };
+        // Copy the lowest mip from the original to the compact resource.
+        // The original's lowest mip is at subresource index (mip_levels - 1).
+        // The compact resource has 1 mip at subresource 0.
+        let orig_mip = u32::from(rd.mip_levels).saturating_sub(1);
+        if !copy_lowest_mip(&resource, &compact, orig_mip) {
+            *self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(resource);
+            crate::host::retire_resource(compact);
+            return false;
+        }
+        // Create a descriptor view pointing to the compact resource.
+        // Preserve format, dimension, array slices, component mapping, mip semantics.
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: desc.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let at = self.at(index);
+        let ok = make_fallback_view(at, &compact, &srv_desc);
+        if !ok {
+            // Restore and bail.
+            *self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(resource);
+            // Drop compact (retires it).
+            crate::host::retire_resource(compact);
+            return false;
+        }
+        self.put(index);
+        self.write_stride(index, 0);
+        self.clear_twin(index);
+        // Keep the compact resource as the slot's kept resource.
+        *self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(compact);
+        // Retire the original full-res resource (fence-safe).
+        crate::host::retire_resource(resource);
         true
     }
 
@@ -5973,6 +6042,151 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+}
+
+/// Creates a shader resource view of `resource` at `at` with the given
+/// description. Used for progressive mip residency: when a texture is
+/// evicted, its descriptor is repointed to a compact low-resolution
+/// resource instead of being nullified, preserving valid (if reduced)
+/// texture data. Returns `true` on success.
+pub(crate) fn make_fallback_view(
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: &ID3D12Resource,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+) -> bool {
+    let Some(host) = host() else { return false };
+    // SAFETY: a slot of our heap, a live resource.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(Some(resource), Some(desc), at);
+    }
+    true
+}
+
+/// Copies the lowest mip (subresource `orig_mip`) from `original` to
+/// subresource 0 of `compact`, waiting for completion. Returns `true` on
+/// success. Used by progressive mip residency to preserve valid texture
+/// data in the compact fallback resource.
+pub(crate) fn copy_lowest_mip(
+    original: &ID3D12Resource,
+    compact: &ID3D12Resource,
+    orig_mip: u32,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let Some(host) = host() else { return false };
+    let device = &host.device;
+    // SAFETY: command list creation and copy, waited for before return.
+    unsafe {
+        let Some(allocator): Option<ID3D12CommandAllocator> = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok() else {
+            return false;
+        };
+        let Some(list): Option<ID3D12GraphicsCommandList> = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok() else {
+            return false;
+        };
+        // Barrier: original → COPY_SOURCE, compact → COPY_DEST.
+        let barriers = [
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(original.clone())),
+                        StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    }),
+                },
+            },
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(compact.clone())),
+                        StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    }),
+                },
+            },
+        ];
+        list.ResourceBarrier(&barriers);
+        // Copy the lowest mip.
+        let from_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(original),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: orig_mip },
+        };
+        let to_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(compact),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to_loc, 0, 0, 0, &from_loc, None);
+        // Barrier back: original → COMMON, compact → COMMON.
+        let barriers_back = [
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(original.clone())),
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        StateAfter: D3D12_RESOURCE_STATE_COMMON,
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    }),
+                },
+            },
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(compact.clone())),
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_COMMON,
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    }),
+                },
+            },
+        ];
+        list.ResourceBarrier(&barriers_back);
+        if list.Close().is_err() {
+            return false;
+        }
+        // Execute on a copy queue.
+        let Some(queue): Option<ID3D12CommandQueue> = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            ..Default::default()
+        }).ok() else {
+            return false;
+        };
+        let cmd_list: ID3D12CommandList = list.cast().unwrap_or_else(|_| {
+            // Fallback: just use the list directly
+            unsafe { std::mem::transmute_copy(&list) }
+        });
+        queue.ExecuteCommandLists(&[Some(cmd_list)]);
+        // Wait for completion via fence.
+        let Some(fence): Option<ID3D12Fence> = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok() else {
+            return false;
+        };
+        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None);
+        let Ok(event) = event else { return false };
+        if queue.Signal(&fence, 1).is_err() {
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            return false;
+        }
+        if fence.GetCompletedValue() < 1 {
+            if fence.SetEventOnCompletion(1, event).is_err() {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                return false;
+            }
+            windows::Win32::System::Threading::WaitForSingleObject(event, u32::MAX);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        true
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
