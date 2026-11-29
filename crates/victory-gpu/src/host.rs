@@ -10377,6 +10377,7 @@ impl Meter {
             self.history_ms.pop_front();
         }
         self.history_ms.push_back(dt_ms);
+        crate::stalls::present_gap(dt_ms as u64);
         crate::stalls::frame_done(frame, dt_ms);
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
@@ -10869,6 +10870,8 @@ impl Host {
         frame: u64,
         shown: usize,
     ) -> Option<bool> {
+        // Present-side timings are recorded after the frame-generation markers
+        // have ended, so no diagnostic lock sits between those and DXGI.
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -11118,6 +11121,7 @@ impl Host {
             }
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps).
+            let fsr_began = std::time::Instant::now();
             crate::streamline::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
@@ -11127,6 +11131,8 @@ impl Host {
                 (texture, state_u32, shown),
                 composed && overlay.is_some(),
             );
+            let fsr = fsr_began.elapsed();
+            let copy_began = std::time::Instant::now();
             let fb_ticket = crate::feedback::record_present_copy(copy, frame);
             copy.close();
             let flown = match slot {
@@ -11142,6 +11148,7 @@ impl Host {
             };
             let present_fence = if flown != 0 { flown } else { submissions().0 };
             crate::feedback::note_present_submitted(fb_ticket, present_fence);
+            let copy_submission = copy_began.elapsed();
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -11166,14 +11173,32 @@ impl Host {
                 shown,
             );
             let called = crate::streamline::present_called(&presenting);
+            let dxgi_began = std::time::Instant::now();
             let _ = p.swap_chain.Present(vsync_interval(), DXGI_PRESENT(0));
+            let dxgi = dxgi_began.elapsed();
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
+            // Nothing above this point takes a diagnostic lock.
+            crate::stalls::observe("DXGI Present", "swap chain", dxgi);
+            crate::stalls::observe("FSR FG before present", "frame generation", fsr);
+            crate::stalls::observe("present copy submission", "back-buffer copy", copy_submission);
             showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
+            let line_due = p.meter.line_due();
+            let panel_began = std::time::Instant::now();
+            p.panel.frame(line_due);
+            let panel = panel_began.elapsed();
+            let menu_began = std::time::Instant::now();
             p.menu.frame();
+            let menu = menu_began.elapsed();
+            crate::stalls::observe("panel frame", "frame counters", panel);
+            crate::stalls::observe("menu frame", "menu", menu);
+            let meter_began = std::time::Instant::now();
             p.meter.frame(p.hwnd, frame);
+            let meter = meter_began.elapsed();
             showing.end();
+            // The meter closes the frame bucket, so its own cost belongs to
+            // the next present-to-present interval.
+            crate::stalls::observe("frame meter and rate line", "frame history", meter);
             #[cfg(feature = "diagnostics")]
             let is_black = probe.is_some_and(|b| crate::capture::black(&b));
             #[cfg(not(feature = "diagnostics"))]
@@ -11183,9 +11208,18 @@ impl Host {
             static LAST_PRESENT_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let drawn_now = crate::draw::drawn();
             let frame_draws = drawn_now.saturating_sub(LAST_PRESENT_DRAWN.swap(drawn_now, Ordering::Relaxed));
+            let ready_began = std::time::Instant::now();
             crate::ready::tick_present(frame, frame_draws);
+            let ready = ready_began.elapsed();
+            let zones_began = std::time::Instant::now();
             crate::zones::tick_present(frame);
+            let zones = zones_began.elapsed();
+            let feedback_began = std::time::Instant::now();
             crate::feedback::tick_present(frame);
+            let feedback = feedback_began.elapsed();
+            crate::stalls::observe("ready tick", "streaming readiness", ready);
+            crate::stalls::observe("zones tick", "driving zones", zones);
+            crate::stalls::observe("feedback tick", "frame feedback", feedback);
             Some(is_black)
         }
     }

@@ -63,17 +63,20 @@ pub(crate) struct FrameAttribution {
     pub(crate) present: u64,
     pub(crate) ms: f64,
     pub(crate) causes: Vec<FrameCause>,
+    /// Present-to-present time with no single operation over [`TRACK_MS`].
+    pub(crate) gap_ms: u64,
 }
 
 #[derive(Default)]
 struct FrameBucket {
     present: u64,
     causes: Vec<FrameCause>,
+    gap_ms: u64,
 }
 
 impl FrameBucket {
     const fn new(present: u64) -> Self {
-        Self { present, causes: Vec::new() }
+        Self { present, causes: Vec::new(), gap_ms: 0 }
     }
 
     fn add(&mut self, stall: &Stall) {
@@ -223,6 +226,21 @@ pub(crate) fn observe(op: &'static str, resource: &str, elapsed: Duration) {
     }
 }
 
+/// Records a long present-to-present gap that no single [`observe`] call
+/// explains. It is kept beside the frame's causes instead of as a cause, so
+/// it never hides the operations that were measured.
+pub(crate) fn present_gap(ms: u64) {
+    if ms < TRACK_MS {
+        return;
+    }
+    let mut current = lock(&CURRENT);
+    let present = PRESENT.load(std::sync::atomic::Ordering::Relaxed);
+    if current.present != present {
+        *current = FrameBucket::new(present);
+    }
+    current.gap_ms = current.gap_ms.saturating_add(ms);
+}
+
 fn log(stall: &Stall) {
     use std::sync::atomic::Ordering::Relaxed;
     let now = crate::host::now_ms();
@@ -263,14 +281,16 @@ pub(crate) fn frame_done(frame_id: u64, frame_ms: f64) {
             FRAME_COUNTS[1].fetch_add(1, Relaxed);
         }
     }
-    if frame_ms < HITCH_MS as f64 && bucket.causes.is_empty() {
+    if frame_ms < HITCH_MS as f64 && bucket.causes.is_empty() && bucket.gap_ms == 0 {
         return;
     }
+    let gap_ms = bucket.gap_ms;
     let attribution = FrameAttribution {
         frame_id,
         present,
         ms: frame_ms,
         causes: bucket.sorted(),
+        gap_ms,
     };
     let mut ring = lock(&ATTRIBUTIONS);
     ring.push_back(attribution);
@@ -295,9 +315,21 @@ fn describe(attribution: &FrameAttribution) -> String {
             .collect::<Vec<_>>()
             .join(" | ")
     };
+    let gap = if attribution.gap_ms >= TRACK_MS {
+        if attribution.causes.is_empty() {
+            format!(
+                "; no single operation crossed the {TRACK_MS} ms tracking threshold; {} ms present-to-present gap unattributed",
+                attribution.gap_ms
+            )
+        } else {
+            format!("; raw present-to-present gap {} ms", attribution.gap_ms)
+        }
+    } else {
+        String::new()
+    };
     format!(
-        "frame {} (present {}) {:.1} ms: {}",
-        attribution.frame_id, attribution.present, attribution.ms, causes
+        "frame {} (present {}) {:.1} ms: {}{}",
+        attribution.frame_id, attribution.present, attribution.ms, causes, gap
     )
 }
 
@@ -508,6 +540,35 @@ mod tests {
             assert_eq!(ring.back().unwrap().causes[0].op, "sweep");
         }
         assert_eq!(FRAME_COUNTS[0].load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // A long frame with no measured operation keeps its raw gap, so a
+        // freeze can be named even when nothing crossed the threshold.
+        clear();
+        present_gap(321);
+        frame_done(126, 330.0);
+        {
+            let ring = lock(&ATTRIBUTIONS);
+            let a = ring.back().unwrap();
+            assert_eq!(a.gap_ms, 321);
+            let described = describe(a);
+            assert!(described.contains("321 ms present-to-present gap unattributed"), "{described}");
+        }
+
+        // A measured cause must not hide the rest of a long frame either: the
+        // raw gap stays visible beside the operations that were timed.
+        clear();
+        observe("pipeline wait", "fence 12", Duration::from_millis(40));
+        present_gap(322);
+        frame_done(127, 330.0);
+        {
+            let ring = lock(&ATTRIBUTIONS);
+            let a = ring.back().unwrap();
+            assert_eq!(a.causes.len(), 1);
+            assert_eq!(a.gap_ms, 322);
+            let described = describe(a);
+            assert!(described.contains("pipeline wait 40 ms"), "{described}");
+            assert!(described.contains("raw present-to-present gap 322 ms"), "{described}");
+        }
         clear();
     }
 }

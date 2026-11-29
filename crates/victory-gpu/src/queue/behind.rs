@@ -833,7 +833,9 @@ pub(super) fn drain() {
     }
     let began = Instant::now();
     LANE.drain();
-    STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let elapsed = began.elapsed();
+    crate::stalls::observe("async line: drain", "submission line", elapsed);
+    STATS[DRAINING].fetch_add(elapsed.as_micros() as u64, Relaxed);
     STATS[DRAINS].fetch_add(1, Relaxed);
 }
 
@@ -868,7 +870,9 @@ fn room(queued: u64) {
         let began = Instant::now();
         let _waiting = crate::timeline::span("a submission waits for room in the line");
         LANE.wait_runs(runs_most());
-        STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let elapsed = began.elapsed();
+        crate::stalls::observe("async line: title waited for room", "submission line", elapsed);
+        STATS[ROOM].fetch_add(elapsed.as_micros() as u64, Relaxed);
     }
 }
 
@@ -938,7 +942,9 @@ pub(super) fn present(
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
-    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let elapsed = began.elapsed();
+    crate::stalls::observe("async line: title waited at present", "submission line", elapsed);
+    STATS[AT_PRESENT].fetch_add(elapsed.as_micros() as u64, Relaxed);
 }
 
 /// For the frame-rate line.
