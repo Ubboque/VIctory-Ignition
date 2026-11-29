@@ -361,9 +361,13 @@ pub(crate) fn tick_present(frame: u64, draws_this_frame: u64) {
     let (made_pipes, _) = crate::pipeline::make::drain_foreground(pipe_budget);
 
     // 2. Drain bounded background copy-queue texture uploads if slice time remains.
+    // Predictive preload: while a loading burst has slice time left after the
+    // essential pipelines, give it all to the background ahead-uploads so
+    // assets stream in before the frame that needs them, instead of reserving
+    // a slice for work that is only needed once a draw asks for the texture.
     let left_after_pipes = slice.saturating_sub(started.elapsed());
     let (drained_ahead, _) = if !left_after_pipes.is_zero() && !crate::residency::pressured() {
-        crate::texture::ahead::drain_bounded(left_after_pipes.mul_f64(0.75))
+        crate::texture::ahead::drain_bounded(left_after_pipes)
     } else {
         (0, 0)
     };
