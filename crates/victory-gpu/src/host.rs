@@ -3378,6 +3378,107 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 /// card, by why they settled (the `WHY_` places).
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
+/// One landing/fence wait, as recorded for the per-reason report
+/// ([`late_wait_report`]): why it was waited for, how long, how many flights
+/// were in the air, and the fence it waited for.
+struct LateWaitSample {
+    why: usize,
+    us: u64,
+    flights: u64,
+    /// The fence the line was waiting for.
+    fence: u64,
+    /// The value the host's fence had reached when the wait was done.
+    completed: u64,
+    /// The title-memory ranges the in-flight flights' shaders may write.
+    written: Vec<(usize, usize)>,
+}
+/// Bounded ring of landing/fence waits, for the per-reason percentile
+/// report ([`late_wait_report`]).
+static LATE_WAIT_SAMPLES: Mutex<Vec<LateWaitSample>> = Mutex::new(Vec::new());
+/// How many landing/fence waits the percentile ring keeps.
+const LATE_WAIT_SAMPLES_CAP: usize = 8192;
+
+/// The `p`-th percentile (microseconds) of the waits recorded for `why`.
+fn late_wait_percentile(why: usize, p: f64) -> f64 {
+    let mut durs: Vec<u64> = {
+        let samples = LATE_WAIT_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut durs: Vec<u64> = samples.iter().filter(|s| s.why == why).map(|s| s.us).collect();
+        durs.sort_unstable();
+        durs
+    };
+    if durs.is_empty() {
+        return 0.0;
+    }
+    let idx = ((durs.len() as f64 - 1.0) * p).round() as usize;
+    durs[idx.min(durs.len() - 1)] as f64 / 1000.0
+}
+
+/// One landing/fence wait, aggregated over a `why` for the frame line
+/// ([`late_wait_report`]).
+pub(crate) struct LateWaitSummary {
+    pub(crate) why: usize,
+    pub(crate) count: u64,
+    pub(crate) total_us: u64,
+    pub(crate) max_us: u64,
+    pub(crate) p95_us: f64,
+    pub(crate) p99_us: f64,
+    /// The fence the waits were for, and the value it had reached when done
+    /// (of the longest wait).
+    pub(crate) fence: u64,
+    pub(crate) completed: u64,
+    /// Flights in the air while they waited.
+    pub(crate) flights: u64,
+}
+
+/// The per-reason landing/fence wait summary: `why`, count, total
+/// microseconds, max microseconds, p95 and p99 microseconds, with the fence
+/// and the in-flight count of the longest wait.
+pub(crate) fn late_wait_report() -> Vec<LateWaitSummary> {
+    let mut report = Vec::new();
+    for why in WHY_SYNC..=WHY_FENCE {
+        let durs: Vec<u64> = {
+            let samples = LATE_WAIT_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut durs: Vec<u64> = samples.iter().filter(|s| s.why == why).map(|s| s.us).collect();
+            durs.sort_unstable();
+            durs
+        };
+        if durs.is_empty() {
+            continue;
+        }
+        let count = durs.len() as u64;
+        let total: u64 = durs.iter().sum();
+        let max = *durs.last().unwrap_or(&0);
+        let p95 = {
+            let idx = (((durs.len() - 1) as f64) * 0.95).round() as usize;
+            durs[idx.min(durs.len() - 1)] as f64 / 1000.0
+        };
+        let p99 = {
+            let idx = (((durs.len() - 1) as f64) * 0.99).round() as usize;
+            durs[idx.min(durs.len() - 1)] as f64 / 1000.0
+        };
+        let (fence, completed, flights) = LATE_WAIT_SAMPLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|s| s.why == why)
+            .max_by(|a, b| a.us.cmp(&b.us))
+            .map(|s| (s.fence, s.completed, s.flights))
+            .unwrap_or((0, 0, 0));
+        report.push(LateWaitSummary {
+            why,
+            count,
+            total_us: total,
+            max_us: max,
+            p95_us: p95 * 1000.0,
+            p99_us: p99 * 1000.0,
+            fence,
+            completed,
+            flights,
+        });
+    }
+    report
+}
+
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
 fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     if from >= to {
@@ -4065,11 +4166,14 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         _ => "waiting for landings: another reason",
     };
     let _waiting = crate::timeline::span(why_name);
+    let (fence, flights) = (line.target, line.line.iter().filter(|l| matches!(l, Late::Run(_))).count() as u64);
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    let written = line.written.clone();
     let resource = format!("fence target {}, reason {why}, {} late entries", line.target, line.line.len());
     drop(line);
+    let completed = unsafe { host().map(|h| h.fence.GetCompletedValue()).unwrap_or(0) };
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
@@ -4077,6 +4181,13 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    {
+        let mut samples = LATE_WAIT_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+        if samples.len() >= LATE_WAIT_SAMPLES_CAP {
+            samples.drain(..LATE_WAIT_SAMPLES_CAP / 2);
+        }
+        samples.push(LateWaitSample { why, us, flights, fence, completed, written });
+    }
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
 }
@@ -4318,6 +4429,21 @@ fn late_line(frames: f64) {
             w[WHY_MOST],
             w[WHY_WRITES],
             w[WHY_FENCE],
+        );
+    }
+    for w in late_wait_report() {
+        tracing::info!(
+            "landing wait by settle reason {}: {} waits, {:.1} ms total, max {:.1}, p95 {:.1}, p99 {:.1}; \
+             fence {} reached {}, {} flights in the air",
+            w.why,
+            w.count,
+            w.total_us as f64 / 1000.0,
+            w.max_us as f64 / 1000.0,
+            w.p95_us as f64 / 1000.0,
+            w.p99_us as f64 / 1000.0,
+            w.fence,
+            w.completed,
+            w.flights,
         );
     }
     if relay() {
