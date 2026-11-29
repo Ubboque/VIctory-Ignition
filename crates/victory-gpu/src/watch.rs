@@ -1411,6 +1411,8 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::view(at, len, None);
     if len == 0 || !known_holes() {
         return;
     }
@@ -5153,7 +5155,7 @@ mod many_askers_tests {
         super::title_memory_allocated(at, PAGE);
         assert!(!super::published(at, end));
         let (_, all) = ask(fifth);
-        assert_eq!(all, []);
+        assert!(all.is_empty());
         // A reservation of the ordinary kind is no placeholder.
         let plain = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert!(!super::placeholder(plain / PAGE));

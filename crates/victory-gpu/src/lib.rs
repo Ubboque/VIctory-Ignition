@@ -91,6 +91,8 @@ mod memory;
 mod memory_audit;
 #[cfg(windows)]
 mod memtel;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod memory_dump;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]

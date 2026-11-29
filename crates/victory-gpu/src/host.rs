@@ -422,9 +422,13 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let object: ID3D12Pageable = object.cast()?;
+    let pageable: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
-    let made = unsafe { device.MakeResident(&[Some(object)]) };
+    let made = unsafe { device.MakeResident(&[Some(pageable)]) };
+    #[cfg(feature = "diagnostics")]
+    if made.is_ok() {
+        crate::memory_dump::resident(object);
+    }
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -843,6 +847,8 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::retire(&object, started);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
@@ -1180,6 +1186,27 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 }
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn address_dump_video_memory() -> Option<[[u64; 4]; 2]> {
+    HOST.get()?.as_ref()?.video_memory_groups()
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn address_dump_adapter() -> Option<[u32; 2]> {
+    let host = HOST.get()?.as_ref()?;
+    // SAFETY: the process-lifetime host device is initialized.
+    let luid = unsafe { host.device.GetAdapterLuid() };
+    Some([luid.LowPart, luid.HighPart as u32])
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn address_dump_queue() -> Option<(u64, u64, u64)> {
+    let host = HOST.get()?.as_ref()?;
+    // SAFETY: the process-lifetime fence is live.
+    let completed = unsafe { host.fence.GetCompletedValue() };
+    Some((1, 1, completed))
+}
 
 /// The host GPU if it is made already.
 #[cfg(feature = "diagnostics")]
@@ -10294,6 +10321,7 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
@@ -10327,6 +10355,8 @@ impl Host {
         match made {
             Ok(()) => {
                 if let Some(b) = &buffer {
+                    #[cfg(feature = "diagnostics")]
+                    crate::memory_dump::committed(&self.device, b, std::panic::Location::caller());
                     priority(&self.device, b, ResidencyClass::Transient);
                 }
                 buffer
@@ -10375,6 +10405,8 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    #[cfg(feature = "diagnostics")]
+                    crate::memory_dump::committed(&self.device, b, site);
                     resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -11701,6 +11733,8 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    #[cfg(feature = "diagnostics")]
+                    crate::memory_dump::committed(&self.device, b, site);
                     if strict_resident() {
                         resident(&self.device, b)?;
                         mapped(&self.device)?;
@@ -11819,6 +11853,8 @@ impl Host {
         match made {
             Ok(()) => {
                 let buffer = buffer?;
+                #[cfg(feature = "diagnostics")]
+                crate::memory_dump::committed(&self.device, &buffer, site);
                 priority(&self.device, &buffer, ResidencyClass::Critical);
                 crate::memtel::track(&buffer, crate::memtel::GPU_UPLOAD, size, site);
                 Some((buffer, data.cast()))
@@ -11832,6 +11868,7 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -11867,6 +11904,7 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
+            crate::memory_dump::committed(&self.device, b, std::panic::Location::caller());
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made.and_then(|()| {

@@ -509,6 +509,8 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::committed(&host.device, &texture, std::panic::Location::caller());
     if crate::host::strict_resident() {
         let _ = crate::host::resident(&host.device, &texture);
     } else {
@@ -1729,6 +1731,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
+        #[cfg(feature = "diagnostics")]
+        if crate::memory_dump::enabled()
+            && let Some(layout) = footprint(&r.desc)
+        {
+            let address = r.data() as u64;
+            crate::memory_dump::bind(&texture, address, layout.size, None, "texture");
+            if let Some(twin) = &twin {
+                crate::memory_dump::bind(&twin.colour.texture, address, layout.size, None, "writable_twin");
+            }
+        }
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -2971,6 +2983,10 @@ fn host_texture_as(
     if let Err(e) = &made {
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+    }
+    #[cfg(feature = "diagnostics")]
+    if !reserved && let Some(t) = &texture {
+        crate::memory_dump::committed(&host.device, t, std::panic::Location::caller());
     }
     if !reserved
         && made.is_ok()

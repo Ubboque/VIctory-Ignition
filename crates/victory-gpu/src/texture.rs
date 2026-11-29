@@ -39,6 +39,8 @@ pub(crate) struct Staging {
     /// unless the texture is detiled on the card (`crate::detile`), when it is only created if
     /// an upload falls back to the CPU.
     cpu: std::sync::OnceLock<(ID3D12Resource, u64, Option<crate::pool::StagingPiece>, usize)>,
+    #[cfg(feature = "diagnostics")]
+    address_dump_slice: std::sync::OnceLock<crate::memory_dump::CpuAllocation>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -497,6 +499,8 @@ pub(crate) fn live_staging_bytes() -> u64 {
 impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(feature = "diagnostics")]
+        drop(self.address_dump_slice.take());
         let Some((buffer, _base, piece, _data)) = self.cpu.take() else {
             return;
         };
@@ -1854,6 +1858,8 @@ impl Staging {
             return false;
         };
         if self.cpu.set(made).is_ok() {
+            #[cfg(feature = "diagnostics")]
+            self.note_address_dump();
             use std::sync::atomic::Ordering::Relaxed;
             STAGED[0].fetch_add(1, Relaxed);
             STAGED[1].fetch_add(self.bytes, Relaxed);
@@ -1861,6 +1867,16 @@ impl Staging {
             self.dirty.store(true, Relaxed);
         }
         true
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn note_address_dump(&self) {
+        if crate::memory_dump::enabled()
+            && let Some((buffer, offset, _, _)) = self.cpu.get()
+        {
+            self.address_dump_slice.get_or_init(|| crate::memory_dump::staging_slice(
+                buffer, *offset, self.bytes, self.memory as u64, self.read as u64));
+        }
     }
 
     fn subs(&self) -> Vec<crate::detile::Sub> {
@@ -2549,6 +2565,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let s = Arc::new(Staging {
         cpu,
         #[cfg(feature = "diagnostics")]
+        address_dump_slice: std::sync::OnceLock::new(),
+        #[cfg(feature = "diagnostics")]
         size: total,
         footprints,
         rows,
@@ -2573,6 +2591,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
+    #[cfg(feature = "diagnostics")]
+    s.note_address_dump();
     map.insert(resource as usize, s.clone());
     Some(s)
 }

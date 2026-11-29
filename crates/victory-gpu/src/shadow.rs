@@ -391,6 +391,16 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64).saturating_add(2).saturating_mul(16)
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) fn address_dump_policy() -> [u64; 4] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 /// Card-native bytes charged to [`card_limits`] for one copy with two sides:
 /// its card side plus the hash buffer that stands in for "before", once each.
 /// The hash buffer is made lazily, but its bytes are reserved at admission so
@@ -3342,12 +3352,30 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        #[cfg(feature = "diagnostics")]
+        shadow.dump_backings(if window { "write_window_in_place" } else { "shadow_in_place" });
         shadow
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn dump_backings(&self, role: &'static str) {
+        if !crate::memory_dump::enabled() {
+            return;
+        }
+        let bind = |buffer, role| {
+            crate::memory_dump::bind(buffer, self.start, self.len, Some(self.id), role);
+        };
+        bind(&self.buffer, role);
+        if let Some(card) = &self.card {
+            bind(&card.staging, if self.window { "write_window_staging" } else { "shadow_staging" });
+        }
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::memory_dump::touch(&self.buffer);
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -4708,6 +4736,10 @@ impl Shadow {
         }
         *before = make(card.size);
         if before.is_some() {
+            #[cfg(feature = "diagnostics")]
+            if let Some(hash) = before.as_ref() {
+                crate::memory_dump::bind(hash, self.start, self.len, Some(self.id), "before_hash");
+            }
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         }
         before.is_some()
@@ -5519,6 +5551,8 @@ fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
+            #[cfg(feature = "diagnostics")]
+            shadow.dump_backings("shadow_wc");
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
@@ -5564,6 +5598,8 @@ fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len).on_block(block);
         shadow.card = card;
+        #[cfg(feature = "diagnostics")]
+        shadow.dump_backings("shadow");
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
@@ -5781,6 +5817,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         me: std::sync::OnceLock::new(),
         size: len,
     });
+    #[cfg(feature = "diagnostics")]
+    shadow.dump_backings("write_window");
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
@@ -5849,6 +5887,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        #[cfg(feature = "diagnostics")]
+        shadow.dump_backings("write_window");
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -5884,6 +5924,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len).on_block(block);
     shadow.window = true;
     shadow.card = card;
+    #[cfg(feature = "diagnostics")]
+    shadow.dump_backings("write_window");
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         carded(&shadow);
@@ -5966,6 +6008,8 @@ pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Opt
     if let Some(parent) = parent {
         view = view.viewed_from(parent);
     }
+    #[cfg(feature = "diagnostics")]
+    view.dump_backings("exact_view");
     let shadow = Arc::new(view);
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);

@@ -2757,7 +2757,12 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    #[cfg(feature = "diagnostics")]
+    if freed != 0 && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        victory_gpu::memory_dump::unmap(address as usize, size);
+    }
+    freed
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone

@@ -88,6 +88,8 @@ fn staging(device: &ID3D12Device, title: &[u8], layout: &Layout, cpu_alloc: bool
         let _ = side.set(staged);
     }
     Staging {
+        #[cfg(feature = "diagnostics")]
+        address_dump_slice: std::sync::OnceLock::new(),
         cpu: side,
         #[cfg(feature = "diagnostics")]
         size: total,

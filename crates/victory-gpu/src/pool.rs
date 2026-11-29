@@ -707,6 +707,8 @@ pub(crate) fn shared_in(
         unsafe { std::ptr::write_bytes(data, 0, info.SizeInBytes as usize) };
     }
     crate::memtel::track(&buffer, crate::memtel::SHARED, bytes, site);
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::placed(&heap, &buffer, piece.start, piece.len);
     give_buffer_back_with(&buffer, piece, POOL_SHARED);
     VIEW_CUT.fetch_add(1, Ordering::Relaxed);
     VIEW_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -841,6 +843,8 @@ fn host_buffer(
         unsafe { std::ptr::write_bytes(data, 0, info.SizeInBytes as usize) };
     }
     crate::memtel::track(&buffer, memtel_kind, bytes, site);
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::placed(&block, &buffer, piece.start, piece.len);
     give_buffer_back_with(&buffer, piece, pool_kind);
     #[cfg(feature = "diagnostics")]
     crate::book::made(&buffer, || "a title-memory buffer cut from a block".into());
@@ -1165,6 +1169,8 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::memory_dump::placed(&heap, &made, piece.start, piece.len);
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]

@@ -1420,8 +1420,14 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
+    #[cfg(feature = "diagnostics")]
+    let _scratch;
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
+        #[cfg(feature = "diagnostics")]
+        {
+            _scratch = victory_gpu::memory_dump::cpu_allocation(packed.capacity(), None, "dstorage_intermediate");
+        }
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)

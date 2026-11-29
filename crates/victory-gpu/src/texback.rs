@@ -202,6 +202,11 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
     let buffer = host.read_back_buffer(total)?;
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::bind(
+        &buffer, target.ticket.at as u64, (target.ticket.end - target.ticket.at) as u64,
+        None, "texture_copy_back",
+    );
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

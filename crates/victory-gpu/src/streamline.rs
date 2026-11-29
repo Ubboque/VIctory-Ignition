@@ -1233,6 +1233,10 @@ fn clone_fg_input_texture(device: &ID3D12Device, src: &ID3D12Resource) -> Option
             )
             .ok()?;
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(snapshot) = &out {
+        crate::memory_dump::committed(device, snapshot, std::panic::Location::caller());
+    }
     out
 }
 

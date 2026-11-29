@@ -266,6 +266,10 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
     let flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     // SAFETY: plain creation in a live heap.
     unsafe { device.CreatePlacedResource(heap, offset, &buffer_desc(size, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut placed)? };
+    #[cfg(feature = "diagnostics")]
+    if let Some(resource) = &placed {
+        crate::memory_dump::imported(heap, resource, offset, size);
+    }
     placed.ok_or_else(windows::core::Error::empty)
 }
 
@@ -311,6 +315,8 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::section(section, if committed { bytes } else { 0 });
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -322,6 +328,8 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::section_gone(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -338,6 +346,8 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    #[cfg(feature = "diagnostics")]
+    crate::memory_dump::view(at, len, Some((section, offset)));
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
@@ -358,6 +368,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    if len != 0 {
+        crate::memory_dump::unmap(at, len);
+    }
     let mut v = views_mut();
     if v.views.is_empty() {
         return;

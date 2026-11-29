@@ -265,6 +265,8 @@ fn make_readback_buffer(device: &ID3D12Device, bytes: u64) -> Option<(ID3D12Reso
             )
             .ok()?;
         let resource = resource?;
+        #[cfg(feature = "diagnostics")]
+        crate::memory_dump::committed(device, &resource, site);
         let mut data = std::ptr::null_mut();
         if resource.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return None;
