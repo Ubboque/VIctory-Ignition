@@ -3305,6 +3305,12 @@ impl State {
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
+            // LRU eviction: free one cold texture to make room instead of
+            // indefinitely deferring all new uploads (which leaves black
+            // patches on visible geometry). Fence-safe via reset_slots.
+            if host.evict_one_cold_texture(frame) {
+                room = crate::resource::room(memory);
+            }
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
@@ -3339,6 +3345,27 @@ impl State {
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        // Visible-resource prioritisation: textures read by a draw this frame
+        // (alpha-blended, cutout, water, hair, clothing, foliage) are uploaded
+        // before distant/speculative ones, so visible geometry does not starve
+        // behind background requests when the card is full.
+        if known.len() == due.len() {
+            let mut paired: Vec<((u32, u64), Option<crate::descriptor::host::Checked>)> =
+                due.into_iter().zip(known.into_iter()).collect();
+            paired.sort_unstable_by(|a, b| {
+                let va = host.texture_slot_visible_this_frame(a.0.0);
+                let vb = host.texture_slot_visible_this_frame(b.0.0);
+                vb.cmp(&va).then_with(|| b.0.1.cmp(&a.0.1))
+            });
+            due = paired.iter().map(|p| p.0).collect();
+            known = paired.iter().map(|p| p.1).collect();
+        } else {
+            due.sort_unstable_by(|a, b| {
+                let va = host.texture_slot_visible_this_frame(a.0);
+                let vb = host.texture_slot_visible_this_frame(b.0);
+                vb.cmp(&va).then_with(|| b.1.cmp(&a.1))
+            });
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {

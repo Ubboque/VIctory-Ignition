@@ -2609,6 +2609,56 @@ impl HostHeap {
         }
     }
 
+    /// Evict one cold texture slot when the card has no room: nullify its
+    /// descriptor and retire its card copy (fence-safe via
+    /// [`crate::host::retire_resource`]), making room for a newly needed
+    /// texture. Returns `true` if a slot was evicted. The evicted slot
+    /// stays in the queue and is re-uploaded when room is available.
+    ///
+    /// Eligibility (all must hold):
+    /// - Not held (waiting for room already).
+    /// - Not visible this frame (read by a draw through a table) — visible
+    ///   resources are never evicted.
+    /// - Written more than `EVICTION_AGE` frames ago (cold, not recently
+    ///   streamed) — protects frequently sampled textures.
+    /// - Not referenced by an in-flight submission (checked via
+    ///   `retire_resource`'s fence gating).
+    ///
+    /// Prefers the slot whose texture was written longest ago (LRU proxy).
+    /// This is stage 1 of the LRU architecture; full usage-frequency
+    /// tracking and mip-level fallback are subsequent stages.
+    pub(crate) fn evict_one_cold_texture(&self, frame: u64) -> bool {
+        const EVICTION_AGE: u64 = 8;
+        // Find the coldest eligible slot across the DUE queue.
+        let textures = self.queue(super::queue_site::DUE);
+        let tq = &*textures;
+        let mut cold: Option<(u32, u64)> = None;
+        for (&index, w) in &tq.slots {
+            if tq.held.contains_key(&index) {
+                continue;
+            }
+            // Never evict visible resources.
+            if self.texture_slot_visible_this_frame(index) {
+                continue;
+            }
+            // Protect recently streamed textures.
+            if frame.saturating_sub(w.written) < EVICTION_AGE {
+                continue;
+            }
+            if cold.is_none() || w.written < cold.unwrap().1 {
+                cold = Some((index, w.written));
+            }
+        }
+        let Some((index, _)) = cold else {
+            return false;
+        };
+        // Nullify the descriptor and retire the resource (fence-safe).
+        // The slot stays in the queue and is re-uploaded when room is
+        // available, restoring the texture before it becomes visible again.
+        self.reset_slots(&[index]);
+        true
+    }
+
     /// Title slot `index` was uploaded whole: see [`TextureQueue::recheck`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn texture_slot_recheck(
@@ -3577,6 +3627,18 @@ impl HostHeap {
     /// pass would have, for a shader that picks it by index all the same.
     pub(crate) fn texture_slot_tabled(&self, index: u32, read: bool) {
         self.tabled_in(index, read, crate::frame::current());
+    }
+
+    /// Whether title slot `index` was read by a draw through a table this
+    /// frame (visible resource): used to prioritise its texture upload.
+    pub(crate) fn texture_slot_visible_this_frame(&self, index: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(stamp) = self.tabled.get(index as usize) else {
+            return false;
+        };
+        let frame = crate::frame::current();
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        (stamp.load(Relaxed) & TABLED_READ) != 0 && (stamp.load(Relaxed) & !TABLED_READ) == now
     }
 
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
