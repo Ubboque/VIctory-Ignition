@@ -18,6 +18,51 @@ The project focuses on making the compatibility layer more efficient, particular
 - **Shader and Pipeline Optimisation** — Improves compilation scheduling and cache utilisation.
 - **Detailed Performance Telemetry** — Helps identify CPU, GPU, memory and synchronisation bottlenecks.
 
+## 🧰 Build from source
+
+Build the launcher before you touch the game dump. No game files are required to compile. Full step-by-step instructions are in [BUILD.md](BUILD.md).
+
+Prerequisites: Windows x64, Git, Rustup, and Visual Studio Build Tools with **Desktop development with C++**, MSVC v143 and the Windows 11 SDK. The repo pins Rust `1.98.1` in `rust-toolchain.toml`.
+
+```powershell
+git clone https://github.com/Ubboque/VIctory-Ignition.git
+cd VIctory-Ignition
+cargo build --locked --profile diag -p victory --features diagnostics
+```
+
+Output:
+
+```powershell
+.\target\diag\victory.exe
+```
+
+Verify the hash:
+
+```powershell
+Get-FileHash .\target\diag\victory.exe -Algorithm SHA256
+```
+
+Committed candidate hash:
+
+```text
+E45737511430E6175109E43E9774CBA23008837E74DD151A2CCD6769B0FB2146
+```
+
+Tests:
+
+```powershell
+cargo test -p victory-gpu --lib --features diagnostics --quiet
+cargo test -p victory --quiet
+```
+
+For a plain release build:
+
+```powershell
+cargo build --locked --release -p victory
+```
+
+Leave the untouched game dump and deployed rollback alone until you intentionally decide to test a candidate. See [BUILD.md](BUILD.md#6-before-you-touch-the-untouched-game-dump) for the safety steps.
+
 ## 🖥️ Primary Development Hardware
 
 | Component | Specification |
