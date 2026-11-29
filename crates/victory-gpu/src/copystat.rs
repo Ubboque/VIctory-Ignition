@@ -772,7 +772,7 @@ fn log_memory() {
         mb(kept[4]),
         mb(kept[5]),
     );
-    let host_gone = crate::resource::HOST_RECLAIM_GONE.map(|c| c.load(Relaxed));
+    let host_gone: Vec<u64> = crate::resource::HOST_RECLAIM_GONE.iter().map(|c| c.load(Relaxed)).collect();
     tracing::info!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
          host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
