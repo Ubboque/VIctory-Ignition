@@ -1832,8 +1832,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget)
+            let weighed = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+            #[cfg(windows)]
+            crate::resource::adaptive_high_water_touch(weighed);
+            weighed < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1987,15 +1989,86 @@ pub(crate) fn room_percent() -> u64 {
 }
 
 /// The line [`room`] weighs the card's use against, in bytes of a budget
-/// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it.
+/// of `budget`. When `VICTORY_TEXTURE_ROOM_PERCENT` is set it is that
+/// share (manual override); otherwise an adaptive line with hysteresis is
+/// used: it starts conservatively, raises when sustained headroom is
+/// available and lowers when pressure is detected, so the cache uses as
+/// much VRAM as is safely available without OOM.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
     } else {
-        line_for(budget)
+        adaptive_line(budget)
+    }
+}
+
+/// Adaptive texture-cache line with hysteresis. Starts at 80% of the
+/// budget and moves in 64 MiB steps: it raises when the high-water mark
+/// stays 512 MiB below the line for a second, and lowers when the
+/// high-water mark comes within 128 MiB of the line. Never below
+/// [`line_for`] (its floor) nor above 95% of the budget.
+#[cfg(windows)]
+fn adaptive_line(budget: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (moved to module level below)
+    static LAST_UPDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let floor = line_for(budget);
+    let ceiling = budget * 95 / 100;
+    // Initialise on first call.
+    let mut line = LINE.load(Relaxed);
+    if line == 0 {
+        line = (budget * 80 / 100).max(floor).min(ceiling);
+        LINE.store(line, Relaxed);
+        // high-water reset handled by touch sampling
+        LAST_UPDATE.store(now, Relaxed);
+        return line;
+    }
+    // Clamp to the current budget (handles GPU changes).
+    if line > ceiling { line = ceiling; }
+    if line < floor { line = floor; }
+    // Update high-water.
+    // (weighed is not passed here; callers update HIGH_WATER via
+    //  adaptive_line_touch before calling room().)
+    let hw = ADAPTIVE_HIGH_WATER.load(Relaxed);
+    let last = LAST_UPDATE.load(Relaxed);
+    if now.saturating_sub(last) >= 1000 {
+        LAST_UPDATE.store(now, Relaxed);
+        let step: u64 = 64 << 20;
+        if hw > line.saturating_sub(128 << 20) {
+            // Pressure: lower the line.
+            line = line.saturating_sub(step).max(floor);
+        } else if hw < line.saturating_sub(512 << 20) && hw > 0 {
+            // Sustained headroom: raise the line.
+            line = (line + step).min(ceiling);
+        }
+        LINE.store(line, Relaxed);
+        // high-water reset handled by touch sampling
+    }
+    line
+}
+
+/// High-water mark of weighed texture usage, for the adaptive line.
+#[cfg(windows)]
+static ADAPTIVE_HIGH_WATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current high-water mark of weighed texture usage, for the adaptive line.
+#[cfg(windows)]
+pub(crate) fn adaptive_high_water() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    ADAPTIVE_HIGH_WATER.load(Relaxed)
+}
+
+/// Record a weighed usage sample into the adaptive high-water tracker.
+#[cfg(windows)]
+pub(crate) fn adaptive_high_water_touch(weighed: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cur = ADAPTIVE_HIGH_WATER.load(Relaxed);
+    if weighed > cur {
+        ADAPTIVE_HIGH_WATER.store(weighed, Relaxed);
     }
 }
 

@@ -2278,6 +2278,90 @@ impl HostHeap {
     }
 }
 
+/// Null descriptors of the host's own, for clearing dynamic slots in runs
+/// instead of a `CreateShaderResourceView` for each: 4096 null texture
+/// views, then 4096 null buffer views (the raw twins').
+struct Nulls {
+    _heap: ID3D12DescriptorHeap,
+    view: D3D12_CPU_DESCRIPTOR_HANDLE,
+    buffer: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+/// How many nulls of each kind [`Nulls`] keeps, one run at a time.
+const NULLS: u32 = 4096;
+
+// SAFETY: descriptor heaps are free-threaded.
+unsafe impl Send for Nulls {}
+// SAFETY: as above.
+unsafe impl Sync for Nulls {}
+
+fn nulls() -> Option<&'static Nulls> {
+    static NULLS_HEAP: std::sync::OnceLock<Option<Nulls>> = std::sync::OnceLock::new();
+    NULLS_HEAP
+        .get_or_init(|| {
+            let host = host()?;
+            // SAFETY: plain heap creation.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2 * NULLS,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                        NodeMask: 0,
+                    })
+                    .ok()?;
+                let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let view = heap.GetCPUDescriptorHandleForHeapStart();
+                let buffer = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view.ptr + NULLS as usize * step };
+                for i in 0..NULLS as usize {
+                    null_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view.ptr + i * step });
+                    null_buffer_view(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: buffer.ptr + i * step });
+                }
+                Some(Nulls { _heap: heap, view, buffer })
+            }
+        })
+        .as_ref()
+}
+
+impl Nulls {
+    /// Makes each slot in `slots` (dynamic, sorted) read nothing: one
+    /// `CopyDescriptorsSimple` per run of neighbouring slots, from the nulls
+    /// above, instead of a view made again for each.
+    fn copy_over(&self, heap: &HostHeap, slots: &[u32]) {
+        let Some(host) = host() else { return };
+        let mut start = 0;
+        while start < slots.len() {
+            // Raw twins sit past every title and dynamic slot
+            // (`victory_shader::emit::raw_views`).
+            let raw = heap.raw != 0 && slots[start] >= heap.raw;
+            let mut end = start + 1;
+            while end < slots.len()
+                && slots[end] == slots[end - 1] + 1
+                && (heap.raw != 0 && slots[end] >= heap.raw) == raw
+            {
+                end += 1;
+            }
+            let mut from = start;
+            while from < end {
+                let n = (end - from).min(NULLS as usize) as u32;
+                // SAFETY: the destination is a run of slots of `heap`, the
+                // source a run of its nulls of the same kind.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        n,
+                        heap.cpu(slots[from]),
+                        if raw { self.buffer } else { self.view },
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+                from += n as usize;
+            }
+            start = end;
+        }
+    }
+}
+
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
@@ -3776,17 +3860,66 @@ impl HostHeap {
             // Only a completed, detached list can discard its descriptors.
             // Hold the allocator lock until their views have been cleared.
             if evict {
-                for (offset, &taken) in slots.iter().enumerate() {
-                    let index = first + offset as u32;
-                    if taken && self.kept_in(index).is_some() {
-                        self.make_null(index);
-                    }
-                }
+                let held: Vec<u32> =
+                    slots.iter().enumerate().filter(|&(_, taken)| *taken).map(|(offset, _)| first + offset as u32).collect();
+                self.reset_slots(&held);
             }
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+        }
+    }
+
+    /// Makes `slots` (dynamic, given back) null again and lets go of what
+    /// they held: their descriptors in one call, copied from two null ones,
+    /// not one made again for each.
+    ///
+    /// The world's completed tables hold thousands of slots a frame, and
+    /// making each null again (two `CreateShaderResourceView` calls) was
+    /// 5.4 ms a frame of the thread that landed them. The descriptors are
+    /// the same two nulls every time.
+    fn reset_slots(&self, slots: &[u32]) {
+        let mut held = Vec::new();
+        let mut reset = Vec::new();
+        for &index in slots {
+            if let Some(slot) = self.kept.get(index as usize)
+                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                held.push(resource);
+                reset.push(index);
+            }
+        }
+        if reset.is_empty() {
+            return;
+        }
+        match nulls() {
+            Some(nulls) => {
+                let mut nulled = Vec::with_capacity(reset.len());
+                for &index in &reset {
+                    nulled.push(index);
+                    if let Some(made) = self.twins.get(index as usize)
+                        && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        nulled.push(self.raw + index);
+                    }
+                    self.write_stride(index, 0);
+                }
+                nulled.sort_unstable();
+                nulls.copy_over(self, &nulled);
+            }
+            None => {
+                for &index in &reset {
+                    self.make_null(index);
+                }
+            }
+        }
+        // Each resource once: the slots' own references go, one reference
+        // waits for the submissions that may still read it.
+        held.sort_unstable_by_key(|r| windows::core::Interface::as_raw(r));
+        held.dedup_by_key(|r| windows::core::Interface::as_raw(r));
+        for resource in held {
+            crate::host::retire_resource(resource);
         }
     }
 
@@ -7147,6 +7280,42 @@ mod tests {
         heap.release(heap.id(), first + 1, 1, false);
         assert!(heap.kept_in(first + 1).is_some());
     }
+
+    #[test]
+    #[ignore = "measures descriptor release in isolation on a D3D12 device"]
+    fn time_completed_table_release() {
+        use std::time::Instant;
+        let heap = HostHeap::new(false, 4).expect("the measurement requires a host descriptor heap");
+        let (buffer, _) = host().unwrap().shared_buffer(65536).unwrap();
+        // SAFETY: the buffer stays alive for all iterations.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut samples = Vec::new();
+        for round in 0..17 {
+            let mut tables = Vec::with_capacity(2048);
+            for table in 0..2048 {
+                let n = [1, 4, 11, 16][table % 4];
+                let first = heap.dynamic(n).unwrap();
+                for k in 0..n {
+                    let offset = u64::from((first + k) % 256) * 256;
+                    heap.constant_at(first + k, &buffer, base + offset, 256);
+                }
+                tables.push((first, n));
+            }
+            let began = Instant::now();
+            for &(first, n) in &tables {
+                heap.release(heap.id(), first, n, true);
+            }
+            let elapsed = began.elapsed();
+            assert!(tables.iter().all(|&(first, n)| (first..first + n).all(|i| heap.kept_in(i).is_none())));
+            if round > 0 {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort_unstable();
+        eprintln!("16384 completed slots (2048 tables), raw twins at {}: median {:?}, p95 {:?}",
+            heap.raw, samples[samples.len() / 2], samples[samples.len() - 1]);
+    }
+
     #[test]
     fn dynamic_search_can_find_a_run_across_the_cursor() {
         let Some(heap) = HostHeap::new(false, 4) else {

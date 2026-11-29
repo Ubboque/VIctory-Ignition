@@ -361,13 +361,7 @@ fn settings(
     let mfg_on = saved("VICTORY_MFG_UNLOCKER").is_some_and(|v| v == "1")
         || o.more.iter().any(|m| m.trim().starts_with("VICTORY_MFG_UNLOCKER=1"));
     let use_dlss_fg = fg_type == "dlss" || (fg_type == "auto" && (!profile.older_rtx || mfg_on));
-    let room_pct = if profile.older_rtx {
-        if framegen { "78" } else { "82" }
-    } else if framegen {
-        "80"
-    } else {
-        "86"
-    };
+    // Texture cache line is adaptive (resource.rs); no fixed percentage.
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -399,9 +393,9 @@ fn settings(
         {
             set("VICTORY_FRAMEGEN", "1");
             set("VICTORY_FRAMEGEN_X", &x.to_string());
-            // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: reserve headroom based on card class.
-            set("VICTORY_TEXTURE_ROOM_PERCENT", room_pct);
+            // Frame generation takes 1.5 to 2 GB of the card's memory. The texture
+            // cache line is now adaptive (resource.rs) with hysteresis, so no fixed
+            // percentage is forced; VICTORY_TEXTURE_ROOM_PERCENT remains an override.
         }
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
@@ -414,9 +408,8 @@ fn settings(
         let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("VICTORY_FRAMEGEN_X", &x.to_string());
-        if !s.contains_key("VICTORY_TEXTURE_ROOM_PERCENT") {
-            s.insert("VICTORY_TEXTURE_ROOM_PERCENT".to_owned(), room_pct.to_owned());
-        }
+        // Texture cache line is adaptive; leave VICTORY_TEXTURE_ROOM_PERCENT unset
+        // unless the user provided it.
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
