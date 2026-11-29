@@ -35,6 +35,7 @@ pub mod plan;
 
 pub use plan::Mode;
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
@@ -1102,17 +1103,55 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// When a snapshot's contents may be written over. A slot is reserved from
+/// the copy that fills it until the present consumes it, then busy until both
+/// the submission that reads it has finished and two presents have gone by.
+/// Without this, three slots were overwritten while FSR still interpolated
+/// from them, which showed as black and repeated frames under camera motion.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FgSlotState {
+    reserved: bool,
+    busy_submission: u64,
+    busy_present: u64,
+}
+
+impl FgSlotState {
+    pub(crate) fn free(self, finished: u64, present: u64) -> bool {
+        !self.reserved
+            && (self.busy_submission == 0 || finished >= self.busy_submission)
+            && (self.busy_present == 0 || present >= self.busy_present)
+    }
+
+    fn consume(&mut self, submission: u64, present: u64) {
+        self.reserved = false;
+        self.busy_submission = submission;
+        self.busy_present = present;
+    }
+}
+
+struct FgSlot {
+    depth: ID3D12Resource,
+    motion: ID3D12Resource,
+    state: FgSlotState,
+}
+
 struct FgInputRing {
     device: usize,
     depth_desc: (u64, u32, i32),
     motion_desc: (u64, u32, i32),
-    slots: [(ID3D12Resource, ID3D12Resource); 3],
+    /// Distinguishes this ring from a superseded one, so a note from before
+    /// a size change cannot release a slot in the new ring.
+    epoch: u64,
+    /// Grows past three only when every slot is still reserved or in flight;
+    /// free slots are reused, and the ring is dropped when FSR retires.
+    slots: Vec<FgSlot>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for FgInputRing {}
 
 static FG_INPUT_RING: Mutex<Option<FgInputRing>> = Mutex::new(None);
+static FG_RING_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Rings from before a device or size change. FSR can still interpolate from
 /// them until its context is retired; they are released there, after the
 /// presents in flight have been waited for.
@@ -1127,8 +1166,9 @@ pub(crate) fn clear_fg_input_rings() {
     lock(&FG_RETIRED_RINGS).clear();
 }
 
-fn fg_ring_slot(id: u64) -> usize {
-    (id % 3) as usize
+/// The first slot that holds nothing FSR or a queued present still needs.
+fn fg_free_slot(slots: &[FgSlot], finished: u64, present: u64) -> Option<usize> {
+    slots.iter().position(|s| s.state.free(finished, present))
 }
 
 type FgRingKey = (usize, (u64, u32, i32), (u64, u32, i32));
@@ -1180,8 +1220,7 @@ fn clone_fg_input_texture(device: &ID3D12Device, src: &ID3D12Resource) -> Option
 fn snapshot_fg_inputs(
     host: &crate::host::HostList,
     up: &Upscale,
-    id: u64,
-) -> Option<(Source, Source)> {
+) -> Option<(Source, Source, usize, u64)> {
     if !fsr::noting() {
         return None;
     }
@@ -1202,7 +1241,7 @@ fn snapshot_fg_inputs(
     let m_key = (md.Width, md.Height, md.Format.0);
     let device = &crate::host::host()?.device;
     let device_key = device.as_raw() as usize;
-    let (dst_depth, dst_motion) = {
+    let (dst_depth, dst_motion, slot, epoch) = {
         let mut ring = lock(&FG_INPUT_RING);
         let key = ring
             .as_ref()
@@ -1216,25 +1255,30 @@ fn snapshot_fg_inputs(
                 // present wait; size changes are rare, so keeping them is fine.
                 lock(&FG_RETIRED_RINGS).push(old);
             }
-            let pair = || {
-                Some((
-                    clone_fg_input_texture(device, depth_src)?,
-                    clone_fg_input_texture(device, motion_src)?,
-                ))
-            };
-            let (Some(s0), Some(s1), Some(s2)) = (pair(), pair(), pair()) else {
-                return None;
-            };
             *ring = Some(FgInputRing {
                 device: device_key,
                 depth_desc: d_key,
                 motion_desc: m_key,
-                slots: [s0, s1, s2],
+                epoch: FG_RING_EPOCH.fetch_add(1, Relaxed) + 1,
+                slots: Vec::new(),
             });
         }
-        let slot = fg_ring_slot(id);
-        let r = ring.as_ref()?;
-        (r.slots[slot].0.clone(), r.slots[slot].1.clone())
+        let r = ring.as_mut()?;
+        let finished = crate::host::submissions().1;
+        let present = PRESENT_SEQ.load(Relaxed);
+        let slot = match fg_free_slot(&r.slots, finished, present) {
+            Some(slot) => slot,
+            None => {
+                // All three old slots are still reserved or in flight: make
+                // another rather than overwrite what FSR is reading.
+                let depth = clone_fg_input_texture(device, depth_src)?;
+                let motion = clone_fg_input_texture(device, motion_src)?;
+                r.slots.push(FgSlot { depth, motion, state: FgSlotState::default() });
+                r.slots.len() - 1
+            }
+        };
+        r.slots[slot].state.reserved = true;
+        (r.slots[slot].depth.clone(), r.slots[slot].motion.clone(), slot, r.epoch)
     };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::ensure_state(host, depth_obj, COPY_SOURCE);
@@ -1278,14 +1322,16 @@ fn snapshot_fg_inputs(
     Some((
         Source::Fixed(dst_depth, read_state.0 as u32),
         Source::Fixed(dst_motion, read_state.0 as u32),
+        slot,
+        epoch,
     ))
 }
 
 /// Frame generation: what the present after this list's submission tags,
-/// noted on the host list ([`submitted`] then makes it the latest).
+/// noted on the host list ([`submitted`] then queues it for that present).
 fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
-    let (depth_source, motion_source) = if let Some(pair) = snapshot_fg_inputs(host, up, id) {
-        pair
+    let (depth_source, motion_source, slot, ring_epoch) = if let Some(snapshot) = snapshot_fg_inputs(host, up) {
+        snapshot
     } else {
         let (Some(depth), Some(motion)) = (
             crate::resource::host_copy(up.resources[DEPTH].0),
@@ -1293,37 +1339,61 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
         ) else {
             return;
         };
-        (Source::Host(depth), Source::Host(motion))
+        (Source::Host(depth), Source::Host(motion), usize::MAX, 0)
     };
     let mut pending = pending();
-    pending.retain(|n| id.saturating_sub(n.id) < 16);
+    let (kept, lost) = std::mem::take(&mut *pending)
+        .into_iter()
+        .partition(|n| id.saturating_sub(n.id) < 16);
+    *pending = kept;
     pending.push(Noted {
         id,
+        // The title's upscaling output is normally the texture it presents
+        // (the interface is drawn into it afterwards). Matching it at the
+        // present pairs colour, depth, motion and camera even when the async
+        // queue submits several frames before one is shown.
+        target: up.resources[OUTPUT].0 as usize,
         depth: depth_source,
         motion: motion_source,
         camera: up.camera,
         frame_ms: up.frame_ms,
+        slot,
+        ring_epoch,
     });
     drop(pending);
+    if !lost.is_empty() {
+        lock(&LOST).extend(lost);
+    }
     host.mark_upscale(id);
 }
 
 /// The inputs of an upscaling for frame generation.
 struct Noted {
     id: u64,
+    /// The title output texture this upscaling wrote, for pairing with the
+    /// texture a present shows.
+    target: usize,
     depth: Source,
     motion: Source,
     camera: plan::Camera,
     frame_ms: f32,
+    /// Which snapshot ring slot holds the depth and motion, `usize::MAX` for
+    /// host copies. The slot stays reserved until this entry is taken.
+    slot: usize,
+    /// The ring that slot belongs to; a size change makes old indices stale.
+    ring_epoch: u64,
 }
 
 /// What FSR 3 frame generation reads at a present ([`fresh_inputs`]): depth
 /// and motion vectors with the D3D12 states they are in then.
 pub(crate) struct Inputs {
+    pub(crate) id: u64,
     pub(crate) depth: (ID3D12Resource, u32),
     pub(crate) motion: (ID3D12Resource, u32),
     pub(crate) camera: plan::Camera,
     pub(crate) frame_ms: f32,
+    /// Wall-clock milliseconds since the previous present, for hitch resets.
+    pub(crate) present_ms: f32,
 }
 
 impl Source {
@@ -1335,13 +1405,20 @@ impl Source {
     }
 }
 
-/// The latest upscaling submitted since the last present that took one, if
-/// any (and from now on the last taken).
-pub(crate) fn fresh_inputs() -> Option<Inputs> {
-    let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-    let n = latest.as_ref().filter(|n| n.id > PRESENTED_ID.load(Relaxed))?;
-    PRESENTED_ID.store(n.id, Relaxed);
-    Some(Inputs { depth: n.depth.current(), motion: n.motion.current(), camera: n.camera, frame_ms: n.frame_ms })
+/// The upscaling whose output is the texture this present shows. FIFO order
+/// is only a fallback: the title can submit later frames before this one is
+/// presented, so a queue alone cannot say which depth and motion go with the
+/// colour. `presented` is the title output texture's address when known.
+pub(crate) fn fresh_inputs(presented: usize) -> Option<Inputs> {
+    let n = take_fresh(presented)?;
+    Some(Inputs {
+        id: n.id,
+        depth: n.depth.current(),
+        motion: n.motion.current(),
+        camera: n.camera,
+        frame_ms: n.frame_ms,
+        present_ms: present_delta_ms(),
+    })
 }
 
 /// A texture frame generation reads at the present, and the state it is in
@@ -1366,26 +1443,127 @@ impl Source {
 unsafe impl Send for Source {}
 
 static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
-/// The latest upscaling submitted, and the one the last present tagged.
-static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
+/// Notes pruned from `PENDING` before their list was submitted. Their slots
+/// stay reserved until submission reports them, so a copy in flight cannot be
+/// overwritten; they are then retired without waiting for a present.
+static LOST: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
+/// Upscalings submitted but not yet paired with a present, in submission
+/// order. Every present consumes one; later submissions cannot take an older
+/// present's place.
+static SUBMITTED: Mutex<VecDeque<Noted>> = Mutex::new(VecDeque::new());
 static PRESENTED_ID: AtomicU64 = AtomicU64::new(0);
+/// Presents begun since the process started, for snapshot lifetimes.
+static PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_DELTA_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// Called once for each present before its FSR/DLSS inputs are taken. The
+/// measured wall-clock gap is kept even when no upscaling is paired, so the
+/// next one can reset FSR history after a real hitch.
+pub(crate) fn tick_present() -> u64 {
+    let now = crate::host::now_ms();
+    let last = LAST_PRESENT_MS.swap(now, Relaxed);
+    let delta = if last == 0 { 0.0 } else { now.saturating_sub(last) as f32 };
+    PRESENT_DELTA_BITS.store(delta.to_bits() as u64, Relaxed);
+    PRESENT_SEQ.fetch_add(1, Relaxed) + 1
+}
+
+pub(crate) fn present_seq() -> u64 {
+    PRESENT_SEQ.load(Relaxed)
+}
+
+/// Wall-clock milliseconds since the last present, for FSR history resets.
+/// The title's own `frame_time_delta` can stay below a real host hitch, so a
+/// camera move through a 100-400 ms stall otherwise interpolated from stale
+/// history and showed black and repeated frames.
+pub(crate) fn present_delta_ms() -> f32 {
+    f32::from_bits(PRESENT_DELTA_BITS.load(Relaxed) as u32)
+}
 
 fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The entry to pair with a present of `shown`, with FIFO as a fallback when
+/// the title's presented texture is not one of the upscaling outputs (the
+/// two-plane path composes elsewhere). Split out to test pairing on its own.
+fn input_index<T>(entries: &[T], shown: usize, target: impl Fn(&T) -> usize) -> Option<usize> {
+    if shown != 0
+        && let Some(at) = entries.iter().position(|n| target(n) == shown)
+    {
+        return Some(at);
+    }
+    (!entries.is_empty()).then_some(0)
+}
+
+/// Retires a snapshot that will never be paired with a present (only when
+/// the queue is cut short after a long stall). Its copy was submitted, so the
+/// slot stays busy until that submission has finished.
+fn retire_noted(noted: &Noted) {
+    if noted.slot == usize::MAX {
+        return;
+    }
+    let mut ring = lock(&FG_INPUT_RING);
+    if let Some(r) = ring.as_mut()
+        && r.epoch == noted.ring_epoch
+        && let Some(slot) = r.slots.get_mut(noted.slot)
+    {
+        slot.state.consume(crate::host::submissions().0 + 1, 0);
+    }
+}
+
+/// Takes the upscaling paired with this present and marks its snapshot busy.
+fn take_fresh(shown: usize) -> Option<Noted> {
+    let mut submitted = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = input_index(submitted.make_contiguous(), shown, |n: &Noted| n.target)?;
+    let noted = submitted.remove(at)?;
+    PRESENTED_ID.fetch_max(noted.id, Relaxed);
+    if noted.slot != usize::MAX {
+        let mut ring = lock(&FG_INPUT_RING);
+        if let Some(r) = ring.as_mut()
+            && r.epoch == noted.ring_epoch
+            && let Some(slot) = r.slots.get_mut(noted.slot)
+        {
+            // The present list submitted just after this call reads the
+            // snapshot; keep it until that submission has finished and two
+            // presents have gone by, so FSR cannot interpolate from a slot
+            // a newer frame has already overwritten.
+            slot.state.consume(crate::host::submissions().0 + 1, PRESENT_SEQ.load(Relaxed).saturating_add(2));
+        }
+    }
+    Some(noted)
+}
+
 /// A host list that recorded upscaling `id` is submitted (in submission
 /// order, before the present that follows it).
 pub(crate) fn submitted(id: u64) {
-    let noted = {
+    let from_pending = {
         let mut pending = pending();
         let at = pending.iter().position(|n| n.id == id);
         at.map(|i| pending.swap_remove(i))
     };
+    let (noted, was_lost) = if let Some(noted) = from_pending {
+        (Some(noted), false)
+    } else {
+        let mut lost = lock(&LOST);
+        let at = lost.iter().position(|n| n.id == id);
+        (at.map(|i| lost.swap_remove(i)), true)
+    };
     if let Some(noted) = noted {
-        let mut latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        if latest.as_ref().is_none_or(|l| l.id < noted.id) {
-            *latest = Some(noted);
+        if was_lost {
+            // Its list is only now reaching the card; no present will pair
+            // with it, so retire the copy once that submission finishes.
+            retire_noted(&noted);
+            return;
+        }
+        let mut submitted = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        submitted.push_back(noted);
+        // A present can stop coming (a load or a menu). Do not keep old
+        // snapshots reserved forever, or their slots would never be reused.
+        while submitted.len() > 8 {
+            if let Some(old) = submitted.pop_front() {
+                retire_noted(&old);
+            }
         }
     }
 }
@@ -1613,6 +1791,11 @@ struct Copied {
     /// The host texture copied (its address).
     target: usize,
     texture: ID3D12Resource,
+    /// Which HUDless ring slot this copy is filling, reserved until its
+    /// present consumes it.
+    slot: usize,
+    /// The ring that slot belongs to; a format/size change makes it stale.
+    epoch: u64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1621,21 +1804,32 @@ unsafe impl Send for Copied {}
 /// The copies recorded in lists not submitted yet, and those submitted and
 /// not presented yet, in submission order.
 static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+/// Copies pruned from `HUD_PENDING` before their list reached the card. Their
+/// slots stay reserved until submission reports them.
+static HUD_LOST: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The two textures the copies go to in turn (a present reads one while the
-/// next frame's lists may already be recorded), with their size and format.
+/// The HUDless colour copies, with their size and format. It starts at three
+/// textures and grows if a present or DLSS is still reading all of them.
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 3],
+    epoch: u64,
+    slots: Vec<HudlessSlot>,
+}
+
+struct HudlessSlot {
+    texture: ID3D12Resource,
+    state: FgSlotState,
 }
 
 // SAFETY: as above.
 unsafe impl Send for HudlessTextures {}
+unsafe impl Send for HudlessSlot {}
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+static HUD_RING_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 // Since the last line about it (every ten seconds): copies recorded, presents
 // tagged with one, presents with frame generation on that had none, composite
@@ -1651,6 +1845,39 @@ const HUD_OTHERS: usize = 5;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Retires a copy that will never be paired with a present (a long menu or
+/// load can cut the queue short). Its copy was submitted, so the slot stays
+/// busy until the submission that wrote it has finished.
+fn retire_hudless_slot(slot: usize, epoch: u64) {
+    let mut textures = lock(&HUD_TEXTURES);
+    if let Some(t) = textures.as_mut()
+        && t.epoch == epoch
+        && let Some(s) = t.slots.get_mut(slot)
+    {
+        s.state.consume(crate::host::submissions().0 + 1, 0);
+    }
+}
+
+/// The present took this copy: keep its slot until the submission that reads
+/// it has finished and two more presents have gone by.
+fn consume_hudless_slot(copied: &Copied) {
+    let mut textures = lock(&HUD_TEXTURES);
+    if let Some(t) = textures.as_mut()
+        && t.epoch == copied.epoch
+        && let Some(s) = t.slots.get_mut(copied.slot)
+    {
+        s.state.consume(
+            crate::host::submissions().0 + 1,
+            present_seq().saturating_add(2),
+        );
+    }
+}
+
+fn hudless_free_slot(slots: &[HudlessSlot]) -> Option<usize> {
+    let (finished, present) = (crate::host::submissions().1, present_seq());
+    slots.iter().position(|s| s.state.free(finished, present))
 }
 
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
@@ -1698,7 +1925,7 @@ pub(crate) fn before_target_draw(
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some((copy, slot, epoch)) = hudless_texture(texture, id) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
@@ -1726,9 +1953,17 @@ pub(crate) fn before_target_draw(
     list.keep(&copy);
     list.keep(texture);
     let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    // A pruned entry may still be in a list that has not been submitted. Keep
+    // its slot reserved until submission reports it, then retire it.
+    let (kept, lost) = std::mem::take(&mut *pending)
+        .into_iter()
+        .partition(|c| id.saturating_sub(c.id) < 16);
+    *pending = kept;
+    pending.push(Copied { id, target: shown, texture: copy, slot, epoch });
     drop(pending);
+    if !lost.is_empty() {
+        lock(&HUD_LOST).extend(lost);
+    }
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Relaxed);
     spent(T_COPY, began);
@@ -1745,10 +1980,11 @@ pub(crate) fn before_target_draw(
     );
 }
 
-/// One of the two textures the colour without the interface is copied to
-/// (copy `id`'s), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+/// A free HUDless colour texture to copy into, made like `target` in the
+/// swap chain's format, and its slot; `None` if `target` is no plain 2D
+/// texture of a format that is shown. The slot is reserved from here until
+/// the present that pairs with this copy consumes it.
+fn hudless_texture(target: &ID3D12Resource, _id: u64) -> Option<(ID3D12Resource, usize, u64)> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -1778,13 +2014,15 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
                 D3D12_RESOURCE_FLAG_NONE,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32,
             )
+            .map(|texture| HudlessSlot { texture, state: FgSlotState::default() })
         };
         match (make(), make(), make()) {
             (Ok(a), Ok(b), Ok(c)) => {
                 *textures = Some(HudlessTextures {
                     size,
                     format: format.0,
-                    textures: [a, b, c],
+                    epoch: HUD_RING_EPOCH.fetch_add(1, Relaxed) + 1,
+                    slots: vec![a, b, c],
                 })
             }
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
@@ -1793,25 +2031,60 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
             }
         }
     }
-    textures
-        .as_ref()
-        .map(|t| t.textures[(id % 3) as usize].clone())
+    let ring = textures.as_mut()?;
+    let slot = match hudless_free_slot(&ring.slots) {
+        Some(slot) => slot,
+        None => {
+            // Every earlier copy is still read by a present or DLSS. Keep
+            // this one separate instead of overwriting it.
+            let device = &crate::host::host()?.device;
+            let made = texture(
+                device,
+                size,
+                format,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32,
+            )
+            .ok()?;
+            ring.slots.push(HudlessSlot { texture: made, state: FgSlotState::default() });
+            ring.slots.len() - 1
+        }
+    };
+    ring.slots[slot].state.reserved = true;
+    Some((ring.slots[slot].texture.clone(), slot, ring.epoch))
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
 /// is submitted (in submission order, before the present that follows it).
 pub(crate) fn hudless_submitted(id: u64) {
-    let copied = {
+    let from_pending = {
         let mut pending = lock(&HUD_PENDING);
         let at = pending.iter().position(|c| c.id == id);
         at.map(|i| pending.swap_remove(i))
     };
+    let (copied, was_lost) = if let Some(copied) = from_pending {
+        (Some(copied), false)
+    } else {
+        let mut lost = lock(&HUD_LOST);
+        let at = lost.iter().position(|c| c.id == id);
+        (at.map(|i| lost.swap_remove(i)), true)
+    };
     if let Some(copied) = copied {
+        if was_lost {
+            retire_hudless_slot(copied.slot, copied.epoch);
+            return;
+        }
         let mut submitted = lock(&HUD_SUBMITTED);
+        let mut stale = Vec::new();
         if submitted.len() >= 8 {
-            submitted.remove(0);
+            let old = submitted.remove(0);
+            stale.push((old.slot, old.epoch));
         }
         submitted.push(copied);
+        drop(submitted);
+        for (slot, epoch) in stale {
+            retire_hudless_slot(slot, epoch);
+        }
     }
 }
 
@@ -1825,8 +2098,22 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     }
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown);
-    first.map(|c| c.texture)
+    let mut stale = Vec::new();
+    submitted.retain(|c| {
+        let keep = c.target != shown;
+        if !keep {
+            stale.push((c.slot, c.epoch));
+        }
+        keep
+    });
+    drop(submitted);
+    for (slot, epoch) in stale {
+        retire_hudless_slot(slot, epoch);
+    }
+    first.map(|c| {
+        consume_hudless_slot(&c);
+        c.texture
+    })
 }
 
 /// The planes a present shows (Series S: the scene and the interface over
@@ -1847,7 +2134,7 @@ pub(crate) struct Presenting {
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
 /// since the last present).
-pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
+pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, shown: usize) -> Option<Presenting> {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -1880,16 +2167,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
+    let fresh = take_fresh(shown);
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = if let Some((id, depth, motion, camera)) = fresh {
-        PRESENTED_ID.store(id, Relaxed);
+    let on = if let Some(Noted { id, depth, motion, camera, .. }) = fresh {
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
@@ -1932,6 +2212,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
         once!(
             info,
+            id,
             render = ?camera.render,
             output = ?camera.output,
             back_buffer = ?planes.size,
@@ -2231,7 +2512,11 @@ fn shut_down() -> Option<String> {
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
-    *lock(&SUBMITTED) = None;
+    lock(&SUBMITTED).clear();
+    lock(&PENDING).clear();
+    lock(&LOST).clear();
+    lock(&HUD_PENDING).clear();
+    lock(&HUD_LOST).clear();
     lock(&HUD_SUBMITTED).clear();
     // SAFETY: initialised; nothing of it is in use or called from here on.
     let code = unsafe { (sl.shutdown)() };
@@ -2326,7 +2611,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         let hooked = present && asked.present_hook && !framegen;
         for round in 0..if hooked { 120 } else { 3 } {
             if hooked && round > 0 {
-                host.present_planes(&base, 0, None, round);
+                host.present_planes(&base, 0, None, round, base.as_raw() as usize);
             }
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             let list = match host.new_list() {
@@ -2381,17 +2666,20 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         let tagged = HUD_COUNTS[HUD_TAGGED].load(Relaxed);
         for frame in 1..=180u64 {
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
-            *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Noted {
+            SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).push_back(Noted {
                 id,
+                target: base.as_raw() as usize,
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
                 frame_ms: 16.7,
+                slot: usize::MAX,
+                ring_epoch: 0,
             });
             if let Some(copy) = &copy {
-                lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone() });
+                lock(&HUD_SUBMITTED).push(Copied { id: frame, target: base.as_raw() as usize, texture: copy.clone(), slot: usize::MAX, epoch: 0 });
             }
-            host.present_planes(&base, 0, None, frame);
+            host.present_planes(&base, 0, None, frame, base.as_raw() as usize);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         crate::host::settle_for_fence();
@@ -2505,24 +2793,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fg_input_slots_cycle_three_distinct_snapshots() {
-        assert_eq!(
-            (1..=6).map(fg_ring_slot).collect::<Vec<_>>(),
-            vec![1, 2, 0, 1, 2, 0]
-        );
-        // A upscaling must never reuse the slot of either of the two before it:
-        // FSR interpolates from the last frames while the next one renders.
-        for id in 3..64 {
-            let now = fg_ring_slot(id);
-            assert_ne!(now, fg_ring_slot(id - 1));
-            assert_ne!(now, fg_ring_slot(id - 2));
-        }
+    fn a_snapshot_slot_is_not_reused_while_fs_or_a_present_needs_it() {
+        let mut slot = FgSlotState::default();
+        assert!(slot.free(0, 0));
+        // Reserved from the copy that fills it until the present takes it.
+        slot.reserved = true;
+        assert!(!slot.free(100, 100));
+        slot.consume(7, 5);
+        assert!(!slot.free(6, 5));
+        assert!(!slot.free(7, 4));
+        assert!(slot.free(7, 5));
     }
 
     #[test]
-    fn hudless_slots_cycle_three_distinct_copies() {
-        let slot = |id: u64| (id % 3) as usize;
-        assert_eq!((0..6).map(slot).collect::<Vec<_>>(), vec![0, 1, 2, 0, 1, 2]);
+    fn an_input_is_paired_by_the_texture_that_is_shown() {
+        struct Entry {
+            target: usize,
+        }
+        let entries = [
+            Entry { target: 11 },
+            Entry { target: 22 },
+            Entry { target: 11 },
+        ];
+        let target = |e: &Entry| e.target;
+        assert_eq!(input_index(&entries, 22, target), Some(1));
+        assert_eq!(input_index(&entries, 11, target), Some(0));
+        // When the presented texture is not an upscaling output, submission
+        // order is the only pairing we have.
+        assert_eq!(input_index(&entries, 99, target), Some(0));
+        assert_eq!(input_index(&[], 11, target), None);
     }
 
     #[test]

@@ -286,11 +286,21 @@ struct Live {
     framegen: Option<(Box<Context>, [u32; 2], [u32; 2], DXGI_FORMAT, u32, DXGI_FORMAT)>,
     frame_id: u64,
     last_render: Option<[u32; 2]>,
-    /// Private 3-deep HUDless color ring for two-plane presents so async
+    /// Private HUDless colour ring for two-plane presents so async
     /// next-frame rendering into `base` never races with FSR 3 interpolation.
-    hudless_ring: Option<([u32; 2], DXGI_FORMAT, [ID3D12Resource; 3])>,
+    /// It starts at three slots and grows if FSR still reads older ones.
+    hudless_ring: Option<([u32; 2], DXGI_FORMAT, Vec<HudlessSlot>)>,
     /// The frame generation context could not be made for these sizes.
     refused: Option<([u32; 2], [u32; 2])>,
+}
+
+/// One colour-without-interface snapshot and when its contents may be
+/// written over again.
+struct HudlessSlot {
+    texture: ID3D12Resource,
+    /// The upscaling whose colour this is, for pairing with depth and motion.
+    id: u64,
+    state: super::FgSlotState,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -538,7 +548,7 @@ pub(crate) fn before_present(
     list: &ID3D12GraphicsCommandList,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    base: (&ID3D12Resource, u32),
+    base: (&ID3D12Resource, u32, usize),
     two_planes: bool,
 ) {
     if !SWAP_CHAIN.load(Acquire) {
@@ -547,6 +557,16 @@ pub(crate) fn before_present(
     let Some(ffx) = FFX.get() else { return };
     let mut guard = live();
     let Some(live) = guard.as_mut() else { return };
+    // The texture shown decides which of several submitted upscalings this
+    // present belongs to; the ring of snapshots cannot make that decision on
+    // its own. Take it before the colour snapshot so both use the same id.
+    let line = crate::queue::line_on();
+    if !line {
+        once!(warn, "FSR 3 frame generation: the line of submissions did not start; frame generation stays off");
+    }
+    let wanted = super::framegen_wanted() != 0 && line;
+    let fresh = if wanted { super::fresh_inputs(base.2) } else { None };
+    let input_id = fresh.as_ref().map_or(0, |i| i.id);
     // FSR's context is made for the HUDless colour's format, so that is known
     // before the snapshot. On Series X the copy was recorded earlier; on
     // Series S `base` is the scene, and its private snapshot is taken only
@@ -591,12 +611,6 @@ pub(crate) fn before_present(
     };
     // The textures' states are those the submissions before this present
     // left: only the line of submissions orders the two.
-    let line = crate::queue::line_on();
-    if !line {
-        once!(warn, "FSR 3 frame generation: the line of submissions did not start; frame generation stays off");
-    }
-    let wanted = super::framegen_wanted() != 0 && line;
-    let fresh = if wanted { super::fresh_inputs() } else { None };
     // The context, made at the first upscaling (its sizes are the title's)
     // and again when they change.
     if let Some(inputs) = &fresh {
@@ -654,6 +668,7 @@ pub(crate) fn before_present(
             live,
             base.0,
             D3D12_RESOURCE_STATES(base.1 as i32),
+            input_id,
         )
         .filter(|(t, _)| {
             // SAFETY: a live texture.
@@ -687,6 +702,7 @@ pub(crate) fn before_present(
                 live.last_render,
                 camera.render,
                 inputs.frame_ms,
+                inputs.present_ms,
             ),
             // Nearer plane first unless VICTORY_FSR_RAW_PLANES=1.
             camera_near: camera.near,
@@ -707,6 +723,7 @@ pub(crate) fn before_present(
             prepared = true;
             once!(
                 info,
+                id = inputs.id,
                 render = ?camera.render,
                 output = ?camera.output,
                 back_buffer = ?size,
@@ -832,16 +849,13 @@ fn async_workloads() -> bool {
     *ASYNC.get_or_init(|| std::env::var("VICTORY_FSR_ASYNC").is_ok_and(|v| v.trim() == "1"))
 }
 
-fn hudless_ring_slot(frame_id: u64) -> usize {
-    (frame_id % 3) as usize
-}
-
 fn snapshot_two_plane_hudless(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     live: &mut Live,
     src: &ID3D12Resource,
     src_state: D3D12_RESOURCE_STATES,
+    id: u64,
 ) -> Option<(ID3D12Resource, u32)> {
     // SAFETY: live resource.
     let desc = unsafe { src.GetDesc() };
@@ -855,28 +869,47 @@ fn snapshot_two_plane_hudless(
     let size = [desc.Width as u32, desc.Height];
     let fmt = crate::host::swap_format(desc.Format).unwrap_or(desc.Format);
     let read_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let make = || {
+        super::texture(
+            device,
+            size,
+            fmt,
+            D3D12_RESOURCE_FLAG_NONE,
+            read_state.0 as u32,
+        )
+        .ok()
+        .map(|texture| HudlessSlot { texture, id, state: super::FgSlotState::default() })
+    };
     if live
         .hudless_ring
         .as_ref()
         .is_none_or(|(s, f, _)| *s != size || *f != fmt)
     {
-        let make = || {
-            super::texture(
-                device,
-                size,
-                fmt,
-                D3D12_RESOURCE_FLAG_NONE,
-                read_state.0 as u32,
-            )
-            .ok()
-        };
         let (Some(a), Some(b), Some(c)) = (make(), make(), make()) else {
             return Some((src.clone(), src_state.0 as u32));
         };
-        live.hudless_ring = Some((size, fmt, [a, b, c]));
+        live.hudless_ring = Some((size, fmt, vec![a, b, c]));
     }
-    let slot = hudless_ring_slot(live.frame_id.wrapping_add(1));
-    let dst = live.hudless_ring.as_ref()?.2[slot].clone();
+    let ring = live.hudless_ring.as_mut()?;
+    let (finished, present) = (crate::host::submissions().1, super::present_seq());
+    let slot = match ring.2.iter().position(|s| s.state.free(finished, present)) {
+        Some(slot) => slot,
+        None => {
+            // FSR still has every earlier colour in use: keep this frame's
+            // separate instead of painting over one it may interpolate from.
+            ring.2.push(make()?);
+            ring.2.len() - 1
+        }
+    };
+    // This present's submission reads the copy, and FSR can interpolate from
+    // it for the next presents; do not reuse it before both are done.
+    ring.2[slot].id = id;
+    ring.2[slot].state.consume(
+        crate::host::submissions().0 + 1,
+        present.saturating_add(2),
+    );
+    debug_assert_eq!(ring.2[slot].id, id);
+    let dst = ring.2[slot].texture.clone();
     let barrier = |res: &ID3D12Resource,
                    before: D3D12_RESOURCE_STATES,
                    after: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
@@ -910,14 +943,18 @@ fn snapshot_two_plane_hudless(
     Some((dst, read_state.0 as u32))
 }
 
-/// Resets interpolation history on camera cuts, render-size changes, or severe frame-time spikes (`> 125 ms`).
+/// Resets interpolation history on camera cuts, render-size changes, or
+/// severe frame-time spikes. The title's `frame_ms` is its own estimate; a
+/// real host stall can be far larger, so the measured present gap counts too.
 fn reset_history(
     camera_cut: bool,
     previous: Option<[u32; 2]>,
     current: [u32; 2],
     frame_ms: f32,
+    present_ms: f32,
 ) -> bool {
-    camera_cut || previous != Some(current) || (frame_ms.is_finite() && frame_ms > 125.0)
+    let spike = |ms: f32| ms.is_finite() && ms > 100.0;
+    camera_cut || previous != Some(current) || spike(frame_ms) || spike(present_ms)
 }
 fn prepare_camera(camera: &plan::Camera) -> plan::Camera {
     static RAW: OnceLock<bool> = OnceLock::new();
@@ -1037,23 +1074,24 @@ mod tests {
     #[test]
     fn interpolation_history_requires_consecutive_matching_render_sizes() {
         let size = [1280, 720];
-        assert!(reset_history(false, None, size, 33.3));
-        assert!(reset_history(false, Some([960, 540]), size, 33.3));
-        assert!(reset_history(true, Some(size), size, 33.3));
-        assert!(reset_history(false, Some(size), size, 160.0));
-        assert!(!reset_history(false, Some(size), size, 33.3));
+        assert!(reset_history(false, None, size, 33.3, 16.7));
+        assert!(reset_history(false, Some([960, 540]), size, 33.3, 16.7));
+        assert!(reset_history(true, Some(size), size, 33.3, 16.7));
+        assert!(reset_history(false, Some(size), size, 160.0, 16.7));
+        // A stall measured at the present resets history even when the title
+        // still reports the old frame time.
+        assert!(reset_history(false, Some(size), size, 33.3, 184.0));
+        assert!(!reset_history(false, Some(size), size, 33.3, 16.7));
     }
     #[test]
-    fn hudless_ring_uses_three_distinct_textures_for_consecutive_frames() {
-        assert_eq!(
-            (0..6).map(hudless_ring_slot).collect::<Vec<_>>(),
-            vec![0, 1, 2, 0, 1, 2]
-        );
-        for frame in 2..64 {
-            let now = hudless_ring_slot(frame);
-            assert_ne!(now, hudless_ring_slot(frame - 1));
-            assert_ne!(now, hudless_ring_slot(frame - 2));
-        }
+    fn a_hudless_slot_stays_reserved_until_its_present_has_run() {
+        let mut slot = crate::streamline::FgSlotState::default();
+        slot.reserved = true;
+        assert!(!slot.free(100, 100));
+        slot.consume(12, 9);
+        assert!(!slot.free(11, 10));
+        assert!(!slot.free(12, 8));
+        assert!(slot.free(12, 10));
     }
 
     #[test]

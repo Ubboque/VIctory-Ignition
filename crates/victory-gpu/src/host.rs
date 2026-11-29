@@ -6202,7 +6202,7 @@ impl Host {
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // Upscalings these lists recorded, in submission order: the next
-        // present tags the latest (frame generation).
+        // present consumes the oldest one owed to a present (frame generation).
         for run in runs {
             let id = run.take_upscale();
             if id != 0 {
@@ -10518,7 +10518,7 @@ impl Host {
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
+        self.present_planes(texture, state, None, frame, 0)
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
@@ -10529,6 +10529,7 @@ impl Host {
         state: u32,
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
+        shown: usize,
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -10570,7 +10571,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, None, frame, shown);
                 }
             }
         }
@@ -10611,11 +10612,14 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, None, frame, shown);
                 }
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        // One present, whether or not it has frame-generation inputs. Snapshot
+        // slots stay busy until a few of these have gone by.
+        crate::streamline::tick_present();
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -10672,7 +10676,7 @@ impl Host {
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes(texture, state_u32, None, frame, shown);
                     }
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -10782,7 +10786,7 @@ impl Host {
                 list,
                 [width, height],
                 format,
-                (texture, state_u32),
+                (texture, state_u32, shown),
                 composed && overlay.is_some(),
             );
             let fb_ticket = crate::feedback::record_present_copy(copy, frame);
@@ -10821,6 +10825,7 @@ impl Host {
                     overlay: overlay.filter(|_| composed),
                     size: [width, height],
                 },
+                shown,
             );
             let called = crate::streamline::present_called(&presenting);
             let _ = p.swap_chain.Present(vsync_interval(), DXGI_PRESENT(0));
