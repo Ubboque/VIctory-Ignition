@@ -73,7 +73,7 @@ Leave the untouched game dump and deployed rollback alone until you intentionall
 | RAM | 16GB DDR4 |
 | OS | Windows |
 
-Development prioritises accessible consumer hardware rather than relying exclusively on high-end systems.
+Development prioritises accessible consumer hardware rather than relying exclusively on high-end systems. The listed rig is the primary measurement machine, not the only target: an AMD CPU validation track is planned, and no Ryzen/EPYC result is claimed until it is measured on that hardware.
 
 ## 📊 Performance Goals
 
@@ -104,6 +104,17 @@ These are implemented after the currently uploaded `artifacts/victory.exe`; they
 - [x] Native GameInput mouse using Raw Input, with vertical/horizontal wheel axes and a persistent idle device
 - [x] Native GameInput keyboard with scan codes, virtual keys and printable characters
 - [x] Focus/menu-safe mouse deltas and `VICTORY_NATIVE_MOUSE=0` legacy fallback
+
+### Tooling/docs applied locally
+
+These do not change the uploaded `artifacts/victory.exe`. They make future A/B runs and reports reproducible.
+
+- [x] **D3D12 delay-load** — `d3d12.dll` now loads after `main` sets the SDK version, so the exe picks up the Agility SDK folder instead of the old 1.614 default. Expected in-game effect: fewer Windows 10/SM 6.6 startup failures and black starts; no FPS claim.
+- [x] **Build identity in F3** — the panel names the exact commit/tag/build, so screenshots and crash reports can be matched to one exe. Expected in-game effect: none; faster diagnosis.
+- [x] **NVIDIA DLL signature check** — `get-nvidia-sdks.ps1` verifies Authenticode and rejects unsigned/tampered DLLs. Expected in-game effect: no visual/FPS change; fewer crashes from bad SDK downloads.
+- [x] **Fault-book parser tests** — fixes frame-count and hot-block maths for memory-fault logs. Expected in-game effect: none; more accurate stall attribution.
+- [x] **Low-spec audit script** — records CPU, GPU, RAM, pagefile, commit and paging samples. Expected in-game effect: none; reproducible OOM/VRAM evidence.
+- [x] **Issue/PR templates and memory investigation standard** — require logs, build hash, settings and evidence/confidence levels. Expected in-game effect: none; reports become actionable.
 
 ### Included in this candidate build
 
@@ -137,6 +148,43 @@ These changes are present in the source and in `artifacts/victory.exe`. They are
 - [ ] Confirm `card_back()` lock release improves contention without breaking fences or lifetimes
 - [ ] Prove committed RAM, shared GPU memory, CPU submission, GPU idle and frame-time gates
 
+### Upcoming fixes (planned, not yet applied)
+
+These are candidates from our stall traces and the external-repo audit. They are **not shipped** and are **not claimed as measured savings**. Each needs a preserved baseline, then a controlled A/B against the same scene and settings.
+
+| Fix | What it fixes | Expected in-game improvement |
+|---|---|---|
+| Bounded/incremental `buffer-view heap pass` | The measured 3,369 ms single-call freeze and 114 s total across 6,422 calls | Removes multi-second camera/gameplay hitches; target P99.9 ≤150 ms, then ≤50 ms |
+| Incremental span joins and moving card-copy compare off the submit path | `WHY_READ` / `WHY_MOST` settle stalls from the baseline | Smoother input and steadier frame pacing, not a higher fake FPS |
+| Strict fence-wait validation | Waits that ignore bad event registration, non-`WAIT_OBJECT_0` status and `u64::MAX` device loss | Prevents settling on unsent/lost fences and stale GPU results |
+| Placed-view descriptor padding normalisation | Raw D3D12 padding creating millions of distinct view shapes; external report: ~3.3 GB and doubled frame time after long play | Prevents long-session descriptor growth and late black/missing textures |
+| Ownerless descriptor-view cap | Unbounded ownerless placed views; external report: 4.2 M entries, ~16.7 GB after 70 min, halved frame rate | Keeps long dense-city sessions stable without discarding live views |
+| Pooled, persistently mapped texture readback buffers | Per-list committed buffer creation plus repeated Map/Unmap | Fewer CPU stalls on texture readback and less commit churn |
+| Upload-buffer block pooling | 300–441 upload buffers per 5 s of play and 355–693 ms of waits in the external trace | Fewer allocation/residency waits on the submitting thread |
+| Fullest-first pool block selection | First-fit leaving GB-scale texture blocks mostly empty | More sparse blocks become reclaimable; lower committed RAM after churn |
+| Separate small-texture placement pool | Mixed 4 KiB and 64 KiB placements in one block; external saw black walls from frame one | Prevents page-size mixing regressions while small placement stays enabled |
+| Shared zero-source texture buffer | Allocating, zero-filling, resident-waiting and uploading per-texture zero buffers | Faster texture creation and less upload/committed pressure |
+| Exact-view quarantine pool with GPU-retirement | Host-buffer reuse racing GPU work and exact-view churn | Fewer view-allocation stalls without stale-buffer corruption |
+| Pool growth outside the pool lock | `CreateHeap`/`MakeResident`/map waits while holding the pool mutex | Reduces thread pileups near the VRAM budget |
+| Fault-page recycling bundle | Early shader faults consuming the one-time page budget | Later shaders can still fault in; only port as the full bundle |
+| Plane-change skip and partial-mip recheck | Repeated unchanged plane fills; stale bytes lingering up to 30 frames | Lower submit-thread cost and fewer stale streamed-texture patches, with video visual tests |
+| AMD CPU validation track | CPU-specific SIMD/TSC/topology assumptions on Ryzen/EPYC | Fewer CPU-side stalls or CPU-specific crashes on AMD systems; no visual/FG shortcut |
+| Native input gameplay smoke and optional F1 sensitivity/invert | Raw Input mouse/keyboard is in source but not yet in a pushed exe | Correct mouse look and printable keys without changing frame rate |
+
+Explicitly **not** planned as shortcuts: bitmap descriptor slots, `VICTORY_PLACED_FOLD`, full remap sync, FG/present timing changes, shader recolouring, frame-cap changes, settings-only workarounds, or any artificial working-set trimming.
+
+### AMD CPU support track
+
+Current source inspection shows AMD-aware instruction decoding (`SSE4a`/`extrq`/`insertq` paths), AVX/AVX2 feature gates around SIMD copy paths, and CPUID/TSC helpers. The planned work is validation plus targeted fixes, not a blind Intel-specific rewrite:
+
+- [ ] Run the same committed/pacing/freeze gates on AMD Ryzen and EPYC systems with `memory-investigation/` inventories.
+- [ ] Verify AVX2-gated `shadow`, `safecopy`, `indirect` and write-site paths fall back cleanly on CPUs without the feature.
+- [ ] Verify `RDTSC`/TSC calibration and CPUID topology on Zen generations, including SMT and multi-CCD scheduling.
+- [ ] Check whether affinity/core-parking behaviour changes submit-thread wait attribution or frame pacing.
+- [ ] Record per-CPU results separately; never compare raw memory numbers across machines without GPU/RAM/driver/settings context.
+
+No AMD CPU result is claimed yet. AMD GPUs remain a separate compatibility track.
+
 ### Still open
 
 - [ ] Further CPU submission optimisation
@@ -147,7 +195,7 @@ These changes are present in the source and in `artifacts/victory.exe`. They are
 - [ ] Improved frame-generation stability
 - [ ] Consistent 15 native FPS
 - [ ] Consistent 30 native FPS
-- [ ] Wider hardware compatibility testing
+- [ ] Wider hardware compatibility testing, including AMD CPU validation
 - [ ] First stable release
 
 ## ⚠️ Known Issues
@@ -157,6 +205,7 @@ These changes are present in the source and in `artifacts/victory.exe`. They are
 - Some lighting, reflections and materials may render incorrectly.
 - Demanding workloads can still cause frame-time spikes.
 - Memory usage requires further optimisation.
+- AMD CPUs have not yet been validated with the full stability/memory gate set.
 - Frame-generation artefacts may occur.
 
 ## 💡 Project Philosophy
