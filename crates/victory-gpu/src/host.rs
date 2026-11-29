@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -35,6 +35,16 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// Render target views live only until their command is recorded, so a
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
+
+/// The DXGI budget-change event and the cookie from registering it. Stored as
+/// plain integers because a `HANDLE` is not `Sync`; the event is auto-reset and
+/// lives for the process, as the host device does.
+static BUDGET_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BUDGET_COOKIE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BUDGET_SIGNALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Set only after the host `OnceLock` has finished initializing. A budget
+/// change during creation must not re-enter `host()` from the watch thread.
+static BUDGET_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
@@ -435,6 +445,76 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Which bucket of the system's residency manager an allocation belongs to.
+/// This is a hint about what is safe to demote, not authority over the bytes:
+/// the owners and fences still decide when backing can be reused or released.
+#[derive(Clone, Copy)]
+pub(crate) enum ResidencyClass {
+    /// Command-time state and card-memory windows shaders read now.
+    Critical,
+    /// Long-lived textures: leave the driver's default choice alone.
+    Active,
+    /// Upload, readback and host copies that are rewritten or recreated.
+    Transient,
+}
+
+impl ResidencyClass {
+    fn priority(self) -> D3D12_RESIDENCY_PRIORITY {
+        match self {
+            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Active => D3D12_RESIDENCY_PRIORITY_NORMAL,
+            Self::Transient => D3D12_RESIDENCY_PRIORITY_LOW,
+        }
+    }
+}
+
+static PRIORITY_SET: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static PRIORITY_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tells the system which allocations may be demoted first. Called at creation
+/// only; it never waits, evicts, or changes who owns the memory. Devices older
+/// than `ID3D12Device1` simply keep their default priorities.
+pub(crate) fn priority(device: &ID3D12Device, object: &impl Interface, class: ResidencyClass) {
+    let Ok(device) = device.cast::<ID3D12Device1>() else {
+        note_priority_failure();
+        return;
+    };
+    let Ok(pageable) = object.cast::<ID3D12Pageable>() else {
+        note_priority_failure();
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priorities = [class.priority()];
+    // SAFETY: one live pageable object of this device and one matching priority.
+    let result = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    if result.is_ok() {
+        let i = match class {
+            ResidencyClass::Critical => 0,
+            ResidencyClass::Active => 1,
+            ResidencyClass::Transient => 2,
+        };
+        let n = PRIORITY_SET[i].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                "residency priorities set: {} critical, {} active, {} transient (failures {})",
+                PRIORITY_SET[0].load(Ordering::Relaxed),
+                PRIORITY_SET[1].load(Ordering::Relaxed),
+                PRIORITY_SET[2].load(Ordering::Relaxed),
+                PRIORITY_FAILED.load(Ordering::Relaxed)
+            );
+        }
+    } else {
+        note_priority_failure();
+    }
+}
+
+fn note_priority_failure() {
+    let n = PRIORITY_FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!("residency priority unavailable on {n} allocations; the driver's defaults stay");
+    }
+}
+
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
 /// that reads past a view (a raw load through a typed, structured or
@@ -660,7 +740,15 @@ fn reclaim_work(phase: u64) {
             {
                 trim_spare_chunks();
             }
-            crate::pool::room(host().and_then(|h| h.video_memory()));
+            let memory = host().and_then(|h| h.video_memory());
+            crate::pool::room(memory);
+            let signals = BUDGET_SIGNALS.swap(0, Ordering::Relaxed);
+            if signals != 0 {
+                tracing::info!(
+                    signals,
+                    "DXGI budget changes since the last sweep drove bounded reclamation"
+                );
+            }
             "sweep: residency and pools"
         }
         1 => {
@@ -687,6 +775,36 @@ fn reclaim_work(phase: u64) {
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+}
+
+/// Conservative committed-vs-used audit of the host list layer's own buffers:
+/// `[capacity, committed, occupied, idle, reclaimable, last-use age ms]`.
+///
+/// These are `Host::upload_buffer` allocations (list scratch chunks, kept
+/// spare chunks, and other uploads held by lists), not pool pieces, so field
+/// 1 does not double-count `pool::audit_blocks()`. `MADE` counts every buffer
+/// ever made and `LISTS` counts lists; neither is a live byte total, so they
+/// are not used here. Capacity is the largest alive-byte total this audit has
+/// seen. Field 3 stays 0: spare chunks (`ALIVE[4]`) are held by no list but
+/// carry no 30 s use timestamp. Field 4 offers those spares only with no
+/// submission in flight or preparing; they are protected by `SPARE`'s lock,
+/// and a real drop still goes through the existing trim paths.
+#[allow(dead_code)]
+pub(crate) fn audit_memory() -> [u64; 6] {
+    use std::sync::atomic::AtomicU64;
+    static CAPACITY: AtomicU64 = AtomicU64::new(0);
+    let load = |i: usize| ALIVE[i].load(Ordering::Relaxed);
+    let committed = load(2) + load(4) + load(7);
+    CAPACITY.fetch_max(committed, Ordering::Relaxed);
+    // Occupied excludes the spare chunks held for the next list.
+    let occupied = load(2) + load(7);
+    let quiet = retirement_target() <= submissions().1;
+    let reclaimable = if quiet { load(4) } else { 0 };
+    // `SUBMITTING[2]` is the `now_us` of the last phase change, including the
+    // return to phase 0; 0 means no submission activity has been recorded.
+    let at = SUBMITTING[2].load(Ordering::Relaxed);
+    let age = if at == 0 { 0 } else { now_us().saturating_sub(at) / 1000 };
+    [CAPACITY.load(Ordering::Relaxed), committed, occupied, 0, reclaimable, age]
 }
 
 /// The submission number an object let go now must wait for: those the title
@@ -1072,14 +1190,16 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
+    let host = HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
         }
     })
-    .as_ref()
+    .as_ref();
+    BUDGET_READY.store(true, Ordering::Release);
+    host
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -1226,6 +1346,52 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // The article's budget advice: wake when DXGI says the budget changed
+        // instead of only noticing on the next poll. The wait is on our own
+        // background thread and only queues a bounded reclaim phase; no title
+        // thread, submission, or present waits on this event.
+        if let Some(a) = &adapter {
+            match CreateEventW(None, false, false, None) {
+                Ok(event) => {
+                    let raw = event.0 as usize;
+                    // SAFETY: a live auto-reset event, registered with the adapter.
+                    match a.RegisterVideoMemoryBudgetChangeNotificationEvent(event) {
+                        Ok(cookie) => {
+                            BUDGET_EVENT.store(raw, Ordering::Release);
+                            BUDGET_COOKIE.store(cookie, Ordering::Release);
+                            let spawned = std::thread::Builder::new()
+                                .name("victory-budget".into())
+                                .spawn(move || loop {
+                                    // SAFETY: the event lives for the process.
+                                    WaitForSingleObject(HANDLE(raw as *mut std::ffi::c_void), INFINITE);
+                                    BUDGET_SIGNALS.fetch_add(1, Ordering::Relaxed);
+                                    // A signal during host creation is counted
+                                    // and left to the once-a-second sweep; it
+                                    // must not re-enter the `HOST` OnceLock.
+                                    if BUDGET_READY.load(Ordering::Acquire) {
+                                        reclaim(0);
+                                    }
+                                });
+                            if spawned.is_err() {
+                                // SAFETY: the registration and event made above.
+                                a.UnregisterVideoMemoryBudgetChangeNotification(cookie);
+                                let _ = CloseHandle(HANDLE(raw as *mut std::ffi::c_void));
+                                BUDGET_EVENT.store(0, Ordering::Release);
+                                BUDGET_COOKIE.store(0, Ordering::Release);
+                                tracing::warn!("no budget-watch thread; the once-a-second sweep still checks the budget");
+                            } else {
+                                tracing::info!("DXGI budget changes wake the bounded reclaimer");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "no DXGI budget-change event; the sweep still polls");
+                            let _ = CloseHandle(event);
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "no budget-change event object; the sweep still polls"),
+            }
+        }
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -2926,7 +3092,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ID3D12Resource, usize, [usize; 3], std::sync::Arc<crate::texback::Ticket>)>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3996,7 +4162,13 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(
+            deferred
+                .backs
+                .iter()
+                .filter(|back| crate::texback::valid(&back.3))
+                .map(|&(_, at, [row, rows, pitch], _)| (at, at + rows.saturating_sub(1) * pitch + row)),
+        );
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -4820,7 +4992,14 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    let _ticket_guard = crate::texback::TicketGuard::new();
+    for (buffer, at, [row, rows, pitch], ticket) in &list.deferred().backs {
+        // The title may have released or remapped the destination since the
+        // copy was recorded. Its raw address must not be written then.
+        if !crate::texback::valid(ticket) {
+            crate::texback::stale();
+            continue;
+        }
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -5993,8 +6172,8 @@ impl Host {
         if plan.ranges.is_empty() {
             return;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(work) = work.as_mut() else {
+        let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = guard.as_mut() else {
             return;
         };
         // SAFETY: the mapping of the results, which the compare (it has
@@ -6024,19 +6203,23 @@ impl Host {
                 let size = total.next_multiple_of(16 << 20);
                 work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
             }
-            let Some((fetched, data, _)) = &work.fetched else {
+            let Some((fetched, data, _)) = work.fetched.clone() else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
+            let (allocator, list) = work.fetch.clone();
+            // The copy list and its mapping are ours now. Never wait for the
+            // GPU with CARD_WORK held: another thread may need the same
+            // allocator or the compare's mapped buffers while the card runs.
+            drop(guard);
             let waiting = std::time::Instant::now();
-            let (allocator, list) = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
             // fence and event are ours, under the submission lock.
             let ran = unsafe {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                    list.Reset(&allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        list.CopyBufferRegion(&fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -6064,7 +6247,7 @@ impl Host {
             if wide_merge() && pieces.len() >= 8 {
                 // The pieces are apart from one another (each its own bytes
                 // of its copy and of title memory): several at a time.
-                let fetched = *data;
+                let fetched = data;
                 let counts: std::sync::Arc<Vec<std::sync::atomic::AtomicUsize>> =
                     std::sync::Arc::new((0..plan.ranges.len()).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect());
                 let each = pieces.len().div_ceil(8);
@@ -6097,7 +6280,7 @@ impl Host {
                 for &(i, lo, hi, at) in &pieces {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run.
-                    let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
+                    let gpu = unsafe { std::slice::from_raw_parts((data + at as usize) as *const u8, hi - lo) };
                     let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
                     plan.ranges[i].shadow.walls_merged(gpu.len(), merged);
                     written[i] += merged;
@@ -8231,8 +8414,14 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    pub(crate) fn defer_read_back(
+        &self,
+        buffer: ID3D12Resource,
+        dst: *mut u8,
+        [row, rows, pitch]: [usize; 3],
+        ticket: std::sync::Arc<crate::texback::Ticket>,
+    ) {
+        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch], ticket));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -10136,7 +10325,12 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    priority(&self.device, b, ResidencyClass::Transient);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -10194,6 +10388,7 @@ impl Host {
         match made {
             Ok(()) => {
                 let buffer = buffer?;
+                priority(&self.device, &buffer, ResidencyClass::Transient);
                 crate::memtel::track(&buffer, crate::memtel::UPLOAD, size, site);
                 Some((buffer, data.cast()))
             }
@@ -10732,7 +10927,7 @@ impl Meter {
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
-                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
+                    "host copies in the card's memory: {} copies {} MB (hash bytes reserved), their hash bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
                      ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
                     card[7],
@@ -11524,6 +11719,7 @@ impl Host {
         match made {
             Ok(()) => {
                 let buffer = buffer?;
+                priority(&self.device, &buffer, ResidencyClass::Transient);
                 crate::memtel::track(&buffer, crate::memtel::SHARED, size, site);
                 Some((buffer, data.cast(), None))
             }
@@ -11623,6 +11819,7 @@ impl Host {
         match made {
             Ok(()) => {
                 let buffer = buffer?;
+                priority(&self.device, &buffer, ResidencyClass::Critical);
                 crate::memtel::track(&buffer, crate::memtel::GPU_UPLOAD, size, site);
                 Some((buffer, data.cast()))
             }
@@ -11685,7 +11882,12 @@ impl Host {
             }
         });
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    priority(&self.device, b, ResidencyClass::Critical);
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None

@@ -532,6 +532,19 @@ fn memory_map() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_MAP").is_none_or(|v| v != "0"))
 }
 
+/// Cheapest view of the last address-space walk: for each of the ten kinds
+/// below, `[reserved, committed, sampled resident]` bytes. Written only by
+/// [`log_memory_map`], which keeps the walk on its existing one-in-six,
+/// off-thread cadence; readers never walk memory.
+static MAP_AUDIT: Mutex<[[u64; 3]; 10]> = Mutex::new([[0; 3]; 10]);
+
+/// The last walk's snapshot, in bytes, for the ten kinds named in
+/// [`log_memory_map`]. All zeros mean no walk has finished yet; getting it
+/// costs one lock and a copy, not a query.
+pub(crate) fn memory_map_audit() -> [[u64; 3]; 10] {
+    *MAP_AUDIT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
@@ -647,8 +660,15 @@ fn log_memory_map() {
             7
         }
     };
+    let mut reserved = [0u64; 10];
     let mut committed = [0u64; 10];
     let mut present = [0u64; 10];
+    // Every region counts towards the kind's reserved span, committed or
+    // not; this is the same walk, no extra query.
+    for r in &regions {
+        let k = kind(r);
+        reserved[k] += r.2 as u64;
+    }
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
     let mut stands: Vec<(usize, u64)> = Vec::with_capacity(4096);
     for r in regions.iter().filter(|r| r.3) {
@@ -667,6 +687,24 @@ fn log_memory_map() {
     if !asked.is_empty() {
         in_memory(&mut asked, &mut stands, &mut present);
     }
+    // Publish the three-field snapshot from this one walk before logging.
+    let mut audit = [[0u64; 3]; 10];
+    for k in 0..10 {
+        audit[k] = [reserved[k], committed[k], present[k]];
+    }
+    *MAP_AUDIT.lock().unwrap_or_else(|e| e.into_inner()) = audit;
+    let audit_text: Vec<String> = (0..KINDS.len())
+        .map(|k| {
+            format!(
+                "{} res={} com={} now={} MB",
+                KINDS[k], audit[k][0] >> 20, audit[k][1] >> 20, audit[k][2] >> 20
+            )
+        })
+        .collect();
+    tracing::info!(
+        "memory map audit (bytes as MB, sampled resident one page in sixteen): {}",
+        audit_text.join("; ")
+    );
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
         .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))

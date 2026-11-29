@@ -120,10 +120,12 @@ struct Card {
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
     staging: ID3D12Resource,
-    /// The card side's bytes as they were when the submission's shaders
-    /// started, in the card's memory too: made when shader writes are
-    /// first declared for the copy, and compared with the card's side, on
-    /// the card, after each submission that declares some.
+    /// Hashes of the card side's 64 KiB pieces as they were when the
+    /// submission's shaders started, in the card's memory too: made when
+    /// shader writes are first declared for the copy, and compared with the
+    /// card's side on the card after each submission that declares some. A
+    /// full-size "before" copy was tried and cost the card another 399 MB
+    /// (run 75); its bytes are reserved at admission but not allocated here.
     before: Mutex<Option<ID3D12Resource>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
@@ -163,8 +165,8 @@ struct Card {
 /// before, and the ranges that changed in it are copied to the card's side
 /// before each submission (`Host::card_before`). What shaders wrote is
 /// found on the card: after the submission's lists a compute pass of ours
-/// compares each declared range, by 64 KiB piece, with the card side's
-/// bytes from before (`Card::before`), and only the pieces that differ are
+/// compares each declared range, by 64 KiB piece, with hashes of the card
+/// side's bytes from before (`Card::before`), and only the pieces that differ are
 /// fetched and merged into title memory, byte by byte as
 /// [`Shadow::copy_back`] does (`Host::card_back`, [`Shadow::card_merge`]).
 /// No snapshot is taken and nothing is compared on the CPU for such a copy.
@@ -194,8 +196,8 @@ pub(crate) fn cards() -> bool {
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
 ///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
-///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
-///   still leave headroom for textures and render targets.
+///   capping at 25% of local budget (at most 8 GiB) so copies and their small
+///   per-piece hash buffers still leave headroom for textures and render targets.
 fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     let Some(budget_bytes) = local_vram_budget else {
         return (16, 512);
@@ -228,8 +230,8 @@ fn resolve_card_limits(
 }
 
 /// The smallest title buffer whose copy goes to the card's memory, and the
-/// most bytes of such copies (their "before" twins not counted: a copy
-/// shaders write takes its size twice), both in bytes:
+/// most bytes of such copies including the reserved per-piece hash buffers
+/// that stand in for their "before" state, both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
 /// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
 /// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
@@ -267,7 +269,10 @@ fn card_limits() -> (u64, u64) {
     })
 }
 
-/// Bytes alive of copies' card sides, and of their "before" twins.
+/// Field 0: bytes charged to the card-copy limit for copies' card sides,
+/// including the hash-buffer bytes reserved at admission. Field 1: bytes of
+/// hash buffers actually made, kept separate as telemetry so the reservation
+/// is never counted twice.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the texture queue leaves room on the card for the card copies
@@ -363,8 +368,9 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
-/// [`CARD_STATS`], taken; then the copies in the card's memory, their
-/// bytes and their "before" twins' bytes.
+/// [`CARD_STATS`], taken; then the copies in the card's memory, the bytes
+/// charged for them (including reserved hash bytes), and the hash bytes
+/// actually made.
 pub(crate) fn card_stats() -> [u64; 10] {
     let mut out = [0u64; 10];
     for (i, stat) in CARD_STATS.iter().enumerate() {
@@ -382,7 +388,15 @@ pub(crate) fn card_stats() -> [u64; 10] {
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
-    (size / PIECE as u64 + 2) * 16
+    (size / PIECE as u64).saturating_add(2).saturating_mul(16)
+}
+
+/// Card-native bytes charged to [`card_limits`] for one copy with two sides:
+/// its card side plus the hash buffer that stands in for "before", once each.
+/// The hash buffer is made lazily, but its bytes are reserved at admission so
+/// late writes cannot exceed the cap.
+fn card_charge(size: u64) -> u64 {
+    size.saturating_add(card_hash_bytes(size))
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -465,13 +479,14 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    let charge = card_charge(size);
+    if CARD_BYTES[0].fetch_add(charge, Ordering::Relaxed).saturating_add(charge) > most {
+        CARD_BYTES[0].fetch_sub(charge, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        CARD_BYTES[0].fetch_sub(charge, Ordering::Relaxed);
     }
     buffer
 }
@@ -884,7 +899,7 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_charge, card_hash_bytes, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -963,6 +978,20 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    /// The card-copy cap reserves the side and its hash buffer once each,
+    /// including when the hash buffer is made later or arithmetic would
+    /// overflow.
+    #[test]
+    fn card_charge_counts_side_and_hash_once() {
+        const KIB: u64 = 1 << 10;
+        assert_eq!(card_hash_bytes(64 * KIB), 48);
+        assert_eq!(card_hash_bytes(1 << 20), 288);
+        assert_eq!(card_charge(64 * KIB), 64 * KIB + 48);
+        assert_eq!(card_charge(1 << 20), (1 << 20) + 288);
+        assert_eq!(card_charge(0), 32);
+        assert_eq!(card_charge(u64::MAX), u64::MAX);
     }
 }
 
@@ -2720,7 +2749,7 @@ impl Drop for Shadow {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                CARD_BYTES[0].fetch_sub(card_charge(card.size), Ordering::Relaxed);
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -4663,10 +4692,12 @@ impl Shadow {
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
-    /// its "before" twin with `make` (bytes to buffer) if it has none.
+    /// its "before" hash buffer with `make` (bytes to buffer) if it has none.
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
-    /// memory) every piece of a declared range is fetched.
+    /// memory) every piece of a declared range is fetched. Its bytes were
+    /// already reserved in `CARD_BYTES[0]` at admission; `CARD_BYTES[1]`
+    /// only records that the buffer was actually made.
     pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
         let Some(card) = &self.card else {
             return false;
@@ -5960,6 +5991,272 @@ pub(crate) fn exact_line(frames: f64) {
         asked as f64 / frames,
         made as f64 / frames
     );
+}
+
+/// Try-locks for the audit: a busy lock contributes zeros rather than
+/// waiting. Poison is recovered the same way as elsewhere in this module.
+fn audit_read<T>(lock: &RwLock<T>) -> Option<std::sync::RwLockReadGuard<'_, T>> {
+    match lock.try_read() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// [`audit_lock`] for `Mutex` tables.
+fn audit_lock<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// [`backing_is_discardable`]'s test for an idle-and-unheld copy, widened
+/// only to count the census tables' own `Arc`s as holders: `table_refs` is
+/// how many table entries hold it. `used` here is temperature, not authority
+/// or a reclaim decision. A dirty lock that is busy answers no, so the audit
+/// never waits on a frame path and never overstates what is idle.
+fn audit_idle(shadow: &Arc<Shadow>, table_refs: usize) -> bool {
+    if shadow.place.is_some()
+        || shadow.mapped
+        || shadow.written()
+        || Arc::strong_count(shadow) > table_refs
+        || crate::host::references(&shadow.buffer) != 1
+    {
+        return false;
+    }
+    if let Some(card) = &shadow.card {
+        if card.touched.load(Ordering::Relaxed) || crate::host::references(&card.staging) != 1 {
+            return false;
+        }
+        let Some(dirty) = audit_lock(&card.dirty) else {
+            return false;
+        };
+        if !dirty.is_empty() {
+            return false;
+        }
+    }
+    crate::host::long_ago(shadow.used.load(Ordering::Relaxed), 30_000, 0)
+}
+
+/// A conservative, measurement-only audit of committed backing copies
+/// against the title bytes they cover. The four axes stay separate here:
+/// authority (CPU / GPU / coherent), backing (unbacked / committing /
+/// backed / retiring), temperature (cold / warm / hot) and lifetime
+/// (referenced / in-flight / reclaimable). `used` is temperature only: a
+/// hot copy can be GPU-authoritative. Committed-minus-touched bytes are not
+/// thereby reclaimable; this audit does not decide authority or lifetime.
+///
+/// - 0/1: `BUFFERS` entries with a copy, and the title bytes they span:
+///   committed backing, whatever their authority or temperature.
+/// - 2/3: distinct `LOOSE` copies (one copy may stand under several keys),
+///   and the title bytes they span: committed backing, not unused capacity.
+/// - 4/5: `EXACT` off-element view copies, and each entry's own span length
+///   (not the rounded buffer it was cut from): redundant backing by identity.
+/// - 6/7: the card-backed copies of `by_address()` and `window` shadows in
+///   [`CARDED`], and their title bytes. [`CARDED`] is the list those copies
+///   use here; by-address copies with no card side are held by
+///   `crate::memory` alone and cannot be named from this module, so these
+///   two fields are a lower bound.
+/// - 8: the live `Card::size` bytes from [`CARDED`], including the
+///   hash-buffer bytes reserved at admission: committed backing overhead,
+///   independent of hotness.
+/// - 9: `Card` bookkeeping: dirty and sent range bytes, plus the "before"
+///   hashes' bytes actually made. Their reserved bytes are already in 8;
+///   sent runs are cumulative until a fetch, so this is bookkeeping traffic,
+///   not a live reservation or authority.
+/// - 10: redundant copies' bytes: every `EXACT` span (a view of bytes
+///   another copy already holds), plus each byte of a carded window copy
+///   that a `BUFFERS`, `LOOSE`, `EXACT` or other carded window copy also
+///   spans, counted once. This is duplication, not reclaimable capacity:
+///   copies held only by `crate::memory` are not in a map here, so it is a
+///   lower bound, never a guess.
+/// - 11: unused-capacity candidates: table-held copies idle for 30 s and
+///   held by no list and no slot (`Shadow::used` and
+///   `crate::host::references`), with the rest of [`backing_is_discardable`]'s
+///   test. This is a temperature/lifetime candidate, not a reclaim verdict
+///   or a statement about authority: safely reclaimable bytes are left to a
+///   later authority-aware decision. By-address copies without a table entry
+///   here are omitted, and a busy dirty lock is skipped.
+///
+/// Nothing here changes coherency, authority, dirty/before/sent state, card
+/// sharing, exact-view identity, or any frame/sync path: everything is
+/// try-locked and only read. A table whose lock is busy contributes zeros for
+/// its fields.
+pub(crate) fn audit_duplicates() -> [u64; 12] {
+    let buffers = audit_read(&BUFFERS);
+    let loose = audit_read(&LOOSE);
+    let exact = audit_lock(&EXACT);
+    let carded = audit_lock(&CARDED);
+
+    let mut seen_buffers = std::collections::HashSet::new();
+    let mut buffer_shadows: Vec<&Arc<Shadow>> = Vec::new();
+    if let Some(map) = &buffers {
+        for entry in map.values() {
+            if let Some(shadow) = &entry.shadow
+                && shadow.place.is_none()
+                && seen_buffers.insert(Arc::as_ptr(shadow) as usize)
+            {
+                buffer_shadows.push(shadow);
+            }
+        }
+    }
+    let buffers_count = buffer_shadows.len() as u64;
+    let buffers_bytes: u64 = buffer_shadows.iter().map(|shadow| shadow.len).sum();
+
+    let mut seen_loose = std::collections::HashSet::new();
+    let mut loose_shadows: Vec<&Arc<Shadow>> = Vec::new();
+    if let Some(map) = &loose {
+        for shadow in map.values() {
+            if shadow.place.is_none() && seen_loose.insert(Arc::as_ptr(shadow) as usize) {
+                loose_shadows.push(shadow);
+            }
+        }
+    }
+    let loose_count = loose_shadows.len() as u64;
+    let loose_bytes: u64 = loose_shadows.iter().map(|shadow| shadow.len).sum();
+
+    let mut seen_exact = std::collections::HashSet::new();
+    let mut exact_shadows: Vec<&Arc<Shadow>> = Vec::new();
+    let mut exact_bytes = 0u64;
+    if let Some(guard) = &exact {
+        let (_, map) = &**guard;
+        for (key, value) in map.iter() {
+            exact_bytes += key.1;
+            let shadow = &value.0;
+            if shadow.place.is_none() && seen_exact.insert(Arc::as_ptr(shadow) as usize) {
+                exact_shadows.push(shadow);
+            }
+        }
+    }
+    let exact_count = exact_shadows.len() as u64;
+
+    // The idle census uses references from the owning maps only. Do this
+    // before upgrading [`CARDED`]'s weak references, which would add holders.
+    let mut census: BTreeMap<usize, (usize, &Arc<Shadow>)> = BTreeMap::new();
+    for &shadow in buffer_shadows.iter().chain(&loose_shadows).chain(&exact_shadows) {
+        let entry = census.entry(Arc::as_ptr(shadow) as usize).or_insert((0, shadow));
+        entry.0 += 1;
+    }
+    let mut idle_bytes = 0u64;
+    for &(refs, shadow) in census.values() {
+        if audit_idle(shadow, refs) {
+            idle_bytes += shadow.len;
+        }
+    }
+
+    // `CARDED` holds weak references. Upgrade each live copy once for the
+    // card-side fields; its window shadows are the by-address/window copies.
+    let mut seen_carded = std::collections::HashSet::new();
+    let mut card_shadows: Vec<Arc<Shadow>> = Vec::new();
+    if let Some(list) = &carded {
+        for weak in list.iter() {
+            if let Some(shadow) = weak.upgrade()
+                && shadow.place.is_none()
+                && seen_carded.insert(Arc::as_ptr(&shadow) as usize)
+            {
+                card_shadows.push(shadow);
+            }
+        }
+    }
+    let by_address_count = card_shadows.iter().filter(|shadow| shadow.window).count() as u64;
+    let by_address_bytes: u64 = card_shadows.iter().filter(|shadow| shadow.window).map(|shadow| shadow.len).sum();
+
+    let mut staging_bytes = 0u64;
+    let mut bookkeeping_bytes = 0u64;
+    for shadow in &card_shadows {
+        let Some(card) = &shadow.card else {
+            continue;
+        };
+        staging_bytes += card.size;
+        if let Some(before) = audit_lock(&card.before)
+            && before.is_some()
+        {
+            bookkeeping_bytes += card_hash_bytes(card.size);
+        }
+        if let Some(dirty) = audit_lock(&card.dirty) {
+            bookkeeping_bytes += dirty.iter().map(|&(from, to)| to.saturating_sub(from) as u64).sum::<u64>();
+        }
+        if let Some(sent) = audit_lock(&card.sent) {
+            bookkeeping_bytes += sent
+                .0
+                .iter()
+                .flat_map(|(_, runs)| runs.iter())
+                .map(|&(from, to)| to.saturating_sub(from) as u64)
+                .sum::<u64>();
+        }
+    }
+
+    // Only overlaps with copies visible in these tables are counted: a
+    // by-address copy held solely by `crate::memory` has no span here. Merge
+    // the intersections so a byte duplicated by several copies counts once.
+    let mut spans: Vec<(u64, u64, usize)> = Vec::new();
+    for &shadow in buffer_shadows.iter().chain(&loose_shadows).chain(&exact_shadows) {
+        spans.push((shadow.start, shadow.len, Arc::as_ptr(shadow) as usize));
+    }
+    for shadow in card_shadows.iter().filter(|shadow| shadow.window) {
+        spans.push((shadow.start, shadow.len, Arc::as_ptr(shadow) as usize));
+    }
+    let mut overlaps: Vec<(u64, u64)> = Vec::new();
+    for shadow in card_shadows.iter().filter(|shadow| shadow.window) {
+        let (start, end) = (shadow.start, shadow.start.saturating_add(shadow.len));
+        let owner = Arc::as_ptr(shadow) as usize;
+        for &(at, bytes, holder) in &spans {
+            if holder == owner {
+                continue;
+            }
+            let from = start.max(at);
+            let to = end.min(at.saturating_add(bytes));
+            if from < to {
+                overlaps.push((from, to));
+            }
+        }
+    }
+    overlaps.sort_unstable_by_key(|&(from, _)| from);
+    let mut duplicate_bytes = 0u64;
+    let mut reached = 0u64;
+    for (from, to) in overlaps {
+        if to <= reached {
+            continue;
+        }
+        duplicate_bytes += to - from.max(reached);
+        reached = to;
+    }
+
+    [
+        buffers_count,      // 0: BUFFERS copies committed, regardless of authority/temperature.
+        buffers_bytes,      // 1: title bytes those committed BUFFERS copies span.
+        loose_count,        // 2: distinct committed LOOSE copies (several keys may share one).
+        loose_bytes,        // 3: title bytes those committed LOOSE copies span.
+        exact_count,        // 4: EXACT off-element view copies (redundant backing).
+        exact_bytes,        // 5: each EXACT entry's span length (redundant, not reclaimable).
+        by_address_count,   // 6: carded by_address()/window copies in CARDED.
+        by_address_bytes,   // 7: title bytes those committed carded windows span.
+        staging_bytes,      // 8: live Card::staging sizes (Card::size, backing overhead).
+        bookkeeping_bytes,  // 9: Card dirty/sent range bytes and before hashes.
+        exact_bytes.saturating_add(duplicate_bytes), // 10: redundant copy bytes: EXACT spans + overlapped carded windows.
+        idle_bytes,         // 11: 30 s idle/unheld capacity candidates, not a reclaim verdict.
+    ]
+}
+
+#[cfg(test)]
+mod duplicate_audit_tests {
+    use super::{audit_duplicates, exact};
+
+    /// An exact view is a second copy of bytes another copy already holds.
+    /// Requires a host device to make the view, as the other D3D12 tests do.
+    #[test]
+    #[ignore = "requires a D3D12 host device to make an exact view"]
+    fn exact_view_counted_as_duplicate_backing() {
+        let (address, len) = (0x7f40_0000_0000u64, 256u64);
+        let view = exact(address, len, None).expect("an exact view of title memory");
+        let audit = audit_duplicates();
+        assert!(audit[4] >= 1, "the view must be in the EXACT count: {audit:?}");
+        assert!(audit[5] >= len, "its span must be in the EXACT bytes: {audit:?}");
+        assert!(audit[10] >= len, "its bytes are duplicate backing: {audit:?}");
+        drop(view);
+    }
 }
 
 #[cfg(test)]

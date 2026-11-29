@@ -412,6 +412,38 @@ impl<B: Clone> Pool<B> {
     }
 }
 
+impl<B> Pool<B> {
+    /// A read-only committed-versus-used snapshot, for an occasional
+    /// diagnostics log. `spare_limit` is the limit [`Pool::reclaim`] would use
+    /// for this pool now: a sweep under pressure lets go whole free blocks
+    /// past it, which is counted as eligible without doing it. The fence and
+    /// delay test is the one `reclaim` uses; nothing here waits, mutates the
+    /// pool, or releases a piece.
+    fn audit(&self, tick: u64, finished: u64, spare_limit: usize) -> [u64; 7] {
+        let (mut allocated, mut occupied, mut free, mut touched, mut whole) = (0u64, 0u64, 0u64, 0u64, 0usize);
+        for block in self.blocks.iter().flatten() {
+            let open: u64 = block.free.0.values().sum();
+            allocated += BLOCK;
+            // The complement of the free ranges includes pieces still
+            // resting in this block; their bytes are not reusable yet.
+            occupied += BLOCK - open;
+            free += open;
+            touched += block.used_to;
+            whole += usize::from(block.free.whole(BLOCK));
+        }
+        let (mut resting, mut eligible, mut oldest) = (0u64, 0u64, 0u64);
+        for &(ready, submission, piece) in &self.resting {
+            resting += piece.len;
+            oldest = oldest.max(tick.saturating_sub(ready.saturating_sub(REST)));
+            if ready <= tick && submission.is_none_or(|at| at <= finished) {
+                eligible += piece.len;
+            }
+        }
+        eligible += whole.saturating_sub(spare_limit.min(self.most)) as u64 * BLOCK;
+        [allocated, occupied, free, touched, resting, eligible, oldest]
+    }
+}
+
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
 struct Upload(ID3D12Resource, *mut u8);
@@ -464,6 +496,38 @@ pub(crate) fn buffer_memory() -> [u64; 4] {
         mb(mapped.blocks() as u64 * BLOCK),
         mb(mapped.occupied()),
     ]
+}
+
+/// Conservative committed-versus-used audit of the four pools, for an
+/// occasional diagnostics log: [textures, staging, host copies, mapped
+/// windows], each [allocated, occupied, free, touched, resting, eligible,
+/// oldest idle ms]. Fields 0..6 are bytes, field 6 milliseconds. `touched`
+/// is the `used_to` high-water; it overlaps `occupied` rather than adding to
+/// it. A pool whose lock is busy reads as all zeros: diagnostics never waits
+/// on an allocation or a frame.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn audit_blocks() -> [[u64; 7]; 4] {
+    let tick = now();
+    let (_, finished) = crate::host::submissions();
+    let limit = SPARES.load(Ordering::Relaxed);
+    let pressure = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    let tight_ram = crate::residency::tight_host_ram();
+    let host_limit = staging_spare_limit(limit, pressure, critical, tight_ram);
+    let mut out = [[0; 7]; 4];
+    if let Some(pool) = TEXTURES.try_lock().ok() {
+        out[KIND_TEXTURE] = pool.audit(tick, finished, limit);
+    }
+    if let Some(pool) = STAGING.try_lock().ok() {
+        out[KIND_STAGING] = pool.audit(tick, finished, host_limit);
+    }
+    if let Some(pool) = SHARED.try_lock().ok() {
+        out[KIND_SHARED] = pool.audit(tick, finished, host_limit);
+    }
+    if let Some(pool) = MAPPED.try_lock().ok() {
+        out[KIND_MAPPED] = pool.audit(tick, finished, limit);
+    }
+    out
 }
 
 /// Blocks made and released since the start, in [`KIND_`] order: each pair is
@@ -551,30 +615,27 @@ pub(crate) fn shared(
 /// making another one.
 pub(crate) fn shared_block(resource: &ID3D12Resource) -> Option<SharedBlock> {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    // The same layout as `Reclaim` (both are `repr(C)`), read back through the
-    // resource's private data. The block cannot go while this resource lives.
-    #[repr(C)]
-    struct Mirror {
-        methods: &'static [*const (); 3],
-        references: AtomicU32,
-        piece: Piece,
-        pool: u8,
-    }
-    let mut mirror = std::mem::MaybeUninit::<Mirror>::uninit();
-    let mut size = std::mem::size_of::<Mirror>() as u32;
-    // SAFETY: the buffer is ours, and the mirror has `Reclaim`'s layout.
+    // `SetPrivateDataInterface` stores an `IUnknown` pointer, and
+    // `GetPrivateData` gives that pointer back with one extra reference. The
+    // object is our `Reclaim`, which names the piece and pool it returns.
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut size = std::mem::size_of::<*mut c_void>() as u32;
+    // SAFETY: a pointer-sized buffer for the interface pointer private data.
     unsafe {
-        resource.GetPrivateData(&KEY, &mut size, Some(mirror.as_mut_ptr().cast())).ok()?;
+        resource.GetPrivateData(&KEY, &mut size, Some(std::ptr::addr_of_mut!(ptr).cast())).ok()?;
     }
-    if size < std::mem::size_of::<Mirror>() as u32 {
+    if size < std::mem::size_of::<*mut c_void>() as u32 || ptr.is_null() {
         return None;
     }
-    // SAFETY: `GetPrivateData` filled the mirror.
-    let mirror = unsafe { mirror.assume_init() };
-    if mirror.pool != POOL_SHARED {
-        return None;
-    }
-    lock(&SHARED).blocks.get(mirror.piece.block).is_some().then_some(SharedBlock { block: mirror.piece.block })
+    // SAFETY: `GetPrivateData` added a reference to an interface of ours.
+    let held = unsafe { IUnknown::from_raw(ptr.cast()) };
+    // SAFETY: the private data is our `Reclaim`, alive while `held` is.
+    let (piece, pool) = unsafe {
+        let reclaim = &*ptr.cast::<Reclaim>();
+        (reclaim.piece, reclaim.pool)
+    };
+    drop(held);
+    (pool == POOL_SHARED && lock(&SHARED).blocks.get(piece.block).is_some()).then_some(SharedBlock { block: piece.block })
 }
 
 /// An exact view's host copy cut from the block named by `backing`, not from
@@ -727,6 +788,14 @@ fn host_buffer(
             return None;
         }
         if let Some(h) = &heap {
+            // Mapped card windows are read by shaders now; the other host-copy
+            // blocks are rewritten and retired as views come and go.
+            let class = if pool_kind == POOL_MAPPED {
+                crate::host::ResidencyClass::Critical
+            } else {
+                crate::host::ResidencyClass::Transient
+            };
+            crate::host::priority(&host.device, h, class);
             if crate::host::strict_resident() {
                 if let Err(e) = crate::host::resident(&host.device, h).and_then(|()| crate::host::mapped(&host.device)) {
                     tracing::warn!(error = %e, "a block of title-memory buffer copies is not resident");
@@ -1075,6 +1144,9 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "no block of texture memory");
         }
         if let Some(h) = &heap {
+            // Long-lived shader-readable textures keep the driver's normal
+            // priority: only owners and fences decide when their bytes go.
+            crate::host::priority(device, h, crate::host::ResidencyClass::Active);
             if crate::host::strict_resident() {
                 if let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)) {
                     tracing::warn!(error = %e, "a block of texture memory is not resident");
@@ -1309,6 +1381,52 @@ mod tests {
         assert_eq!(pool.occupied(), 0);
     }
 
+    /// Measurement only: a taken piece lowers free bytes and is occupied and
+    /// touched; it is resting and eligible only after it is given back and
+    /// the delay and fence allow it. No device is needed.
+    #[test]
+    fn audit_counts_a_piece_only_after_it_is_given_back() {
+        let mut pool: Pool<u32> = Pool::new(SPARE, KIND_TEXTURE);
+        pool.add(1, 0);
+        let before = pool.audit(0, 0, SPARE);
+        assert_eq!(before[0], BLOCK);
+        assert_eq!(before[2], BLOCK);
+
+        let len = BLOCK / 8;
+        let (piece, _, _) = pool.take(len, 1, 0, || Some(2)).unwrap();
+        let taken = pool.audit(0, 0, SPARE);
+        assert!(taken[2] < before[2], "free bytes went down when the piece was taken");
+        assert!(taken[0] >= taken[1] && taken[0] >= taken[3], "occupied and high-water stay inside allocated");
+        assert_eq!(taken[1] + taken[2], taken[0]);
+        assert_eq!(taken[3], len);
+        assert_eq!((taken[4], taken[5], taken[6]), (0, 0, 0));
+
+        pool.give(piece, 10);
+        let resting = pool.audit(10, u64::MAX, SPARE);
+        assert_eq!(resting[1], len, "a resting piece still occupies bytes");
+        assert_eq!(resting[4], len);
+        assert_eq!((resting[5], resting[6]), (0, 0), "not eligible before the rest");
+        let nearly = pool.audit(10 + REST - 1, u64::MAX, SPARE);
+        assert_eq!((nearly[5], nearly[6]), (0, REST - 1));
+        let ready = pool.audit(10 + REST, 0, SPARE);
+        assert_eq!((ready[5], ready[6]), (len, REST), "a piece with no fence is eligible on time");
+
+        // The same piece, held for a submission that has not finished.
+        let (piece, _, _) = pool.take(len, 1, 10 + REST, || Some(3)).unwrap();
+        pool.give_after(piece, 10 + REST, Some(u64::MAX));
+        let waiting = pool.audit(10 + 2 * REST, 0, SPARE);
+        assert_eq!(waiting[5], 0, "an unfinished submission keeps it ineligible");
+        let cleared = pool.audit(10 + 2 * REST, u64::MAX, SPARE);
+        assert_eq!(cleared[5], len);
+
+        // Whole empty blocks past the spare limit are eligible as capacity.
+        pool.add(4, 0);
+        pool.add(5, 0);
+        pool.add(6, 0);
+        let spare = pool.audit(10 + 2 * REST, u64::MAX, SPARE);
+        assert_eq!(spare[5], len + BLOCK, "one whole block beyond the spare limit");
+    }
+
     #[test]
     fn a_buffer_piece_waits_for_its_submission_as_well_as_the_rest() {
         let mut pool: Pool<u32> = Pool::new(SPARE, KIND_TEXTURE);
@@ -1371,9 +1489,8 @@ mod tests {
             return;
         }
         let site = std::panic::Location::caller();
-        let (parent, _, Some(block)) = shared(host, 64 << 10, site).expect("a host copy cut from a block") else {
-            panic!("the host copy did not name its block");
-        };
+        let (parent, _, _) = shared(host, 64 << 10, site).expect("a host copy cut from a block");
+        let found = shared_block(&parent).expect("the host copy's block can be found from its resource");
         let before = view_cuts();
         let mut ranges = Vec::new();
         // SAFETY: a live buffer.
@@ -1381,7 +1498,7 @@ mod tests {
         ranges.push((at, at + (64 << 10)));
         let mut held = vec![parent];
         for _ in 0..64 {
-            let (buffer, data) = shared_in(host, block, 4096, site).expect("an exact view cut from the block");
+            let (buffer, data) = shared_in(host, found, 4096, site).expect("an exact view cut from the block");
             // SAFETY: a mapped piece of 4096 bytes, ours alone while held.
             unsafe { std::ptr::write_bytes(data, 0x5a, 4096) };
             // SAFETY: a live buffer.

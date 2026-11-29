@@ -2625,6 +2625,57 @@ pub(crate) fn census() -> [u64; 10] {
     count
 }
 
+/// Conservative committed-vs-used audit of this layer's host textures:
+/// `[capacity, committed, occupied, idle, reclaimable, last-use age ms]`.
+///
+/// Host textures are committed resources made here (twins included), not
+/// pieces cut from a `pool` block, so field 1 does not double-count
+/// `pool::audit_blocks()`. Textures made without memory of their own (`tiles`)
+/// have no bytes here and contribute 0. Capacity is the largest alive-byte
+/// total this audit has observed, not a new counter on every allocation.
+#[allow(dead_code)]
+pub(crate) fn audit_memory() -> [u64; 6] {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static CAPACITY: AtomicU64 = AtomicU64::new(0);
+        let bytes = HOST_TEXTURES[1].load(Relaxed);
+        CAPACITY.fetch_max(bytes, Relaxed);
+        // The 30 s / 60-frame, no-list, no-slot census exists only in a
+        // diagnostics build. Other builds report 0 rather than guess.
+        #[cfg(feature = "diagnostics")]
+        let (idle, reclaimable) = {
+            let census = targets_census();
+            // Offer those bytes only when no submission (or one still
+            // preparing) can name them. This reads counters only: no fence
+            // or event wait is added here.
+            let quiet = crate::host::retirement_target() <= crate::host::submissions().1;
+            (census[5], if quiet { census[5] } else { 0 })
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let (idle, reclaimable) = (0u64, 0u64);
+        let newest = {
+            let all = textures();
+            all.iter()
+                .filter_map(|&at| {
+                    // SAFETY: a texture leaves this table before it is freed,
+                    // under the lock held here (as in `let_go_idle`).
+                    let r = unsafe { &*(at as *const Resource) };
+                    let used = r.host.used.load(Relaxed);
+                    (used != 0).then_some(used & 0xffff_ffff)
+                })
+                .max()
+        };
+        // `used` is a `host::moment`: its low half is coarse milliseconds / 100.
+        let age = newest.map_or(0, |t| {
+            crate::host::coarse_ms().saturating_sub(t.saturating_mul(100))
+        });
+        return [CAPACITY.load(Relaxed), bytes, bytes, idle, reclaimable, age];
+    }
+    #[cfg(not(windows))]
+    [0; 6]
+}
+
 /// Host textures alive (the title's and the twins) and the bytes the host
 /// gives them, for the memory line.
 #[cfg(windows)]
@@ -3113,6 +3164,9 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
+        // A new buffer at these addresses invalidates readbacks aimed at the
+        // old allocation, including ones recorded at a nonzero offset.
+        crate::texback::remapped(resource.data() as usize, desc.width as usize);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -3120,11 +3174,13 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        // Buffers too: a texture-to-buffer copy may be waiting to land in
+        // this allocation. Invalidate its ticket before the memory goes.
+        let address = std::ptr::from_ref::<Resource>(self) as usize;
+        crate::texback::released(address);
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
-            let address = std::ptr::from_ref::<Resource>(self) as usize;
-            crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

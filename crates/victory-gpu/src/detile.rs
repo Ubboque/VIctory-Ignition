@@ -1003,6 +1003,48 @@ pub(crate) fn memory() -> [u64; 5] {
     }
 }
 
+/// Conservative committed-vs-used audit of the detile rings and table buffer:
+/// `[capacity, committed, occupied, idle, reclaimable, last-use age ms]`.
+///
+/// The rings and table buffer are committed resources made directly by
+/// `Host::upload_buffer` / `uav_buffer`, not pool pieces, so field 1 does not
+/// double-count `pool::audit_blocks()`. Capacity is the largest such total
+/// this audit has seen; a shrink by [`fit`] does not erase it. Field 2 adds
+/// the table bytes actually written. Check readback buffers are excluded
+/// (they go through `shared_buffer` and may be pool-backed), as are command
+/// allocators and lists, which have no byte counter.
+#[allow(dead_code)]
+pub(crate) fn audit_memory() -> [u64; 6] {
+    static CAPACITY: AtomicU64 = AtomicU64::new(0);
+    static SEEN_DONE: AtomicU64 = AtomicU64::new(0);
+    static SEEN_AT: AtomicU64 = AtomicU64::new(0);
+    let m = memory(); // [raw used, out used, raw size, out size, refused]
+    let (table_bytes, table_used) = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or((0, 0), |s| (s.tables.3, s.tables.4));
+    let committed = m[2] + m[3] + table_bytes;
+    CAPACITY.fetch_max(committed, Relaxed);
+    let occupied = m[0] + m[1] + table_used.min(table_bytes);
+    // No per-slice 30 s / no-list census exists: slices return to the free
+    // list by fence, and readback buffers have no use timestamp. Do not
+    // count ring capacity as idle or as free now.
+    let idle = 0;
+    let reclaimable = 0;
+    // Only a change in the completed-upload counter is known as a use; the
+    // age of a use between audits is under-reported, never over-reported.
+    let done = STATS[DONE].load(Relaxed);
+    let now = crate::host::now_ms();
+    if done > SEEN_DONE.load(Relaxed) {
+        SEEN_DONE.store(done, Relaxed);
+        SEEN_AT.store(now, Relaxed);
+    }
+    let at = SEEN_AT.load(Relaxed);
+    let age = if at == 0 { 0 } else { now.saturating_sub(at) };
+    [CAPACITY.load(Relaxed), committed, occupied, idle, reclaimable, age]
+}
+
 /// Every ten seconds, with the switch on: what went to the card and what did not.
 fn status() {
     static LAST: AtomicU64 = AtomicU64::new(0);

@@ -20,7 +20,7 @@
 //! before, as it would before the console's GPU has run.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -59,7 +59,7 @@ pub(crate) fn wanted(resource: This) -> bool {
 
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
-struct Ticket {
+pub(crate) struct Ticket {
     owner: usize,
     at: usize,
     end: usize,
@@ -68,8 +68,32 @@ struct Ticket {
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
+static STALE: AtomicU64 = AtomicU64::new(0);
 
-fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
+/// Holds the registry still while a readback is checked and landed. A title
+/// allocation that is released or remapped in between must not be written
+/// through the raw destination the list recorded.
+#[allow(dead_code)] // Held for its lock, not read.
+pub(crate) struct TicketGuard(MutexGuard<'static, Vec<Weak<Ticket>>>);
+
+impl TicketGuard {
+    pub(crate) fn new() -> Self {
+        Self(TICKETS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+pub(crate) fn valid(ticket: &Ticket) -> bool {
+    ticket.valid.load(Ordering::Acquire)
+}
+
+pub(crate) fn stale() {
+    let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped.is_power_of_two() {
+        tracing::info!(skipped, "skipping readbacks whose title allocation changed");
+    }
+}
+
+pub(crate) fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
@@ -142,7 +166,7 @@ impl Back {
 
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
-    if !target.ticket.valid.load(Ordering::Acquire) {
+    if !valid(&target.ticket) {
         return None;
     }
     let host = crate::host::host()?;
@@ -200,14 +224,10 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-        }
+    let _ticket_guard = TicketGuard::new();
+    if !valid(&back.ticket) {
+        stale();
         return;
     }
     let (at, end) = back.range();
@@ -269,5 +289,18 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    /// Texture-to-buffer readbacks pin the exact destination, including one
+    /// at a nonzero offset of the title's buffer.
+    #[test]
+    fn buffer_readbacks_are_invalidated_with_their_allocation() {
+        let at_offset = track(95, 0x5100, 0x5180);
+        let elsewhere = track(96, 0x6000, 0x6080);
+        remapped(0x5000, 0x1000);
+        assert!(!valid(&at_offset));
+        assert!(valid(&elsewhere));
+        released(96);
+        assert!(!valid(&elsewhere));
     }
 }

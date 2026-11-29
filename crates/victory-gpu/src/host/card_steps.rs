@@ -149,7 +149,11 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                     }));
                 }
                 for &i in &flight.order {
-                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
+                    for back in &flight.lists[i].host().deferred().backs {
+                        if !crate::texback::valid(&back.3) {
+                            continue;
+                        }
+                        let (_, at, [row, rows, pitch], _) = *back;
                         out.push(Writer {
                             shadow: None,
                             from: at,

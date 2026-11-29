@@ -87,6 +87,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod memory_audit;
 #[cfg(windows)]
 mod memtel;
 #[cfg(windows)]

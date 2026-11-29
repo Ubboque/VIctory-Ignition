@@ -937,8 +937,10 @@ fn snapshot_two_plane_hudless(
     // SAFETY: open command list before Present; valid transitions and matching 2D resources.
     unsafe {
         list.ResourceBarrier(&pre);
+        crate::feedback::drop_transition_barriers(&mut pre);
         list.CopyResource(&dst, src);
         list.ResourceBarrier(&post);
+        crate::feedback::drop_transition_barriers(&mut post);
     }
     Some((dst, read_state.0 as u32))
 }

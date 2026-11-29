@@ -4,7 +4,7 @@
 
 use std::panic::Location;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -149,6 +149,161 @@ pub(crate) fn query_process_mem(prev_faults: Option<u32>, elapsed_ms: u64) -> Pr
     }
 }
 
+/// Counters for the future first-access fault path. A handler calls the
+/// `note_*` helpers below; until then they stay at zero. No helper takes a
+/// lock or waits, and the log's snapshot is the only reader that resets the
+/// "since last log" maxima.
+static FIRST_FAULTS: AtomicU64 = AtomicU64::new(0);
+static FIRST_FAULTS_SEEN: AtomicU64 = AtomicU64::new(0);
+static BACKING_AVOIDED: AtomicU64 = AtomicU64::new(0);
+static READBACKS: AtomicU64 = AtomicU64::new(0);
+static READBACK_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static READBACK_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static HANDLER_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static HANDLER_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static HANDLER_CONTENTION: AtomicU64 = AtomicU64::new(0);
+static COMMITS: AtomicU64 = AtomicU64::new(0);
+static DECOMMITS: AtomicU64 = AtomicU64::new(0);
+static NET_COMMITTED: AtomicI64 = AtomicI64::new(0);
+static REENTRANT_FAULTS: AtomicU64 = AtomicU64::new(0);
+static OVERLAPPING_FIXUPS: AtomicU64 = AtomicU64::new(0);
+static CONFLICTS: AtomicU64 = AtomicU64::new(0);
+static GENERATION_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Raises `at` to `value` if needed, without a lock.
+fn bump_max(at: &AtomicU64, value: u64) {
+    let mut seen = at.load(Relaxed);
+    while value > seen {
+        match at.compare_exchange_weak(seen, value, Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(actual) => seen = actual,
+        }
+    }
+}
+
+/// A first access to a cold range was taken by a fault instead of a copy.
+#[allow(dead_code)]
+pub(crate) fn note_first_access_fault() {
+    FIRST_FAULTS.fetch_add(1, Relaxed);
+}
+
+/// `bytes` of CPU backing were not allocated because the range stayed cold.
+#[allow(dead_code)]
+pub(crate) fn note_cpu_backing_avoided(bytes: u64) {
+    BACKING_AVOIDED.fetch_add(bytes, Relaxed);
+}
+
+/// A GPU readback for the fault path took `ns`.
+#[allow(dead_code)]
+pub(crate) fn note_gpu_readback(ns: u64) {
+    READBACKS.fetch_add(1, Relaxed);
+    READBACK_TOTAL_NS.fetch_add(ns, Relaxed);
+    bump_max(&READBACK_MAX_NS, ns);
+}
+
+/// Time spent in the future fault handler, in ns.
+#[allow(dead_code)]
+pub(crate) fn note_fault_handler(ns: u64) {
+    HANDLER_TOTAL_NS.fetch_add(ns, Relaxed);
+    bump_max(&HANDLER_MAX_NS, ns);
+}
+
+/// The handler found its lock held (or a fixup already in progress).
+#[allow(dead_code)]
+pub(crate) fn note_fault_handler_contention() {
+    HANDLER_CONTENTION.fetch_add(1, Relaxed);
+}
+
+/// `bytes` were committed by the fault path.
+#[allow(dead_code)]
+pub(crate) fn note_commit(bytes: u64) {
+    COMMITS.fetch_add(1, Relaxed);
+    NET_COMMITTED.fetch_add(bytes as i64, Relaxed);
+}
+
+/// `bytes` were decommitted by the fault path.
+#[allow(dead_code)]
+pub(crate) fn note_decommit(bytes: u64) {
+    DECOMMITS.fetch_add(1, Relaxed);
+    NET_COMMITTED.fetch_sub(bytes as i64, Relaxed);
+}
+
+/// A fault arrived while another fault for the same thread/range was live.
+#[allow(dead_code)]
+pub(crate) fn note_reentrant_fault() {
+    REENTRANT_FAULTS.fetch_add(1, Relaxed);
+}
+
+/// Two fixups for one range overlapped.
+#[allow(dead_code)]
+pub(crate) fn note_overlapping_fixup() {
+    OVERLAPPING_FIXUPS.fetch_add(1, Relaxed);
+}
+
+/// A concurrent access was detected as conflicting and left untouched.
+#[allow(dead_code)]
+pub(crate) fn note_conflict() {
+    CONFLICTS.fetch_add(1, Relaxed);
+}
+
+/// A handler released locks for a fence wait and, on resuming, found the
+/// range's backing generation had changed: the fixup must be abandoned and
+/// retried against the new generation. No handler is implemented here.
+#[allow(dead_code)]
+pub(crate) fn note_generation_mismatch() {
+    GENERATION_MISMATCHES.fetch_add(1, Relaxed);
+}
+
+/// One snapshot of the demand-driven counters. Cumulative fields are read
+/// without resetting; window fields are swapped out once at log time.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DemandSnapshot {
+    pub first_access_faults: u64,
+    pub first_access_faults_delta: u64,
+    pub cpu_backing_avoided_bytes: u64,
+    pub gpu_readbacks: u64,
+    pub gpu_readback_total_ns: u64,
+    pub gpu_readback_max_ns: u64,
+    pub fault_handler_total_ns: u64,
+    pub fault_handler_max_ns: u64,
+    pub fault_handler_lock_contention: u64,
+    pub commit_count: u64,
+    pub decommit_count: u64,
+    /// Signed bytes, commits minus decommits recorded through the helpers.
+    pub net_committed_delta_bytes: i64,
+    pub reentrant_fault_count: u64,
+    pub overlapping_fixup_count: u64,
+    pub conflict_count: u64,
+    pub generation_mismatches: u64,
+}
+
+/// Reads the demand-driven counters, closing the current window for the
+/// readback and handler totals and maxima. Called only by the 30 s audit.
+#[allow(dead_code)]
+pub(crate) fn demand_snapshot() -> DemandSnapshot {
+    let faults = FIRST_FAULTS.load(Relaxed);
+    let seen = FIRST_FAULTS_SEEN.swap(faults, Relaxed);
+    DemandSnapshot {
+        first_access_faults: faults,
+        first_access_faults_delta: faults.saturating_sub(seen),
+        cpu_backing_avoided_bytes: BACKING_AVOIDED.load(Relaxed),
+        gpu_readbacks: READBACKS.swap(0, Relaxed),
+        gpu_readback_total_ns: READBACK_TOTAL_NS.swap(0, Relaxed),
+        gpu_readback_max_ns: READBACK_MAX_NS.swap(0, Relaxed),
+        fault_handler_total_ns: HANDLER_TOTAL_NS.swap(0, Relaxed),
+        fault_handler_max_ns: HANDLER_MAX_NS.swap(0, Relaxed),
+        fault_handler_lock_contention: HANDLER_CONTENTION.swap(0, Relaxed),
+        commit_count: COMMITS.load(Relaxed),
+        decommit_count: DECOMMITS.load(Relaxed),
+        net_committed_delta_bytes: NET_COMMITTED.load(Relaxed),
+        reentrant_fault_count: REENTRANT_FAULTS.load(Relaxed),
+        overlapping_fixup_count: OVERLAPPING_FIXUPS.load(Relaxed),
+        conflict_count: CONFLICTS.load(Relaxed),
+        generation_mismatches: GENERATION_MISMATCHES.load(Relaxed),
+    }
+}
+
 /// Logs the process memory and D3D12 buffer breakdown at most every 15 seconds.
 /// Reports OS Committed Memory, Physical Working Set, Dedicated VRAM, and Shared
 /// GPU Memory strictly separately without double-counting system-RAM D3D12 heaps.
@@ -239,6 +394,10 @@ pub(crate) fn log_due() {
     if !sites.is_empty() {
         tracing::info!("memory minute: our buffers by site: {}", sites.join(", "));
     }
+    // Runs on this 15 s gate but self-throttles to 30 s; all of its inputs
+    // are cheap snapshots, no extra walks or waits.
+    #[cfg(feature = "diagnostics")]
+    crate::memory_audit::log_due();
 }
 
 #[cfg(test)]

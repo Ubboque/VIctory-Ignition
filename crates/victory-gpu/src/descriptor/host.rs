@@ -4063,13 +4063,17 @@ impl HostHeap {
     /// the same two nulls every time.
     fn reset_slots(&self, slots: &[u32]) {
         let mut held = Vec::new();
-        let mut reset = Vec::new();
+        let mut reset = Vec::with_capacity(slots.len());
         for &index in slots {
+            // Clear every taken slot, not just ones still holding a resource:
+            // `VICTORY_SLOT_HOLDS=0` and unsupported views leave `kept` empty
+            // but still leave a descriptor and stride word behind. A reused
+            // slot must never inherit either.
+            reset.push(index);
             if let Some(slot) = self.kept.get(index as usize)
                 && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
                 held.push(resource);
-                reset.push(index);
             }
         }
         if reset.is_empty() {
@@ -6138,7 +6142,7 @@ pub(crate) fn copy_lowest_mip(
             return false;
         };
         // Barrier: original → COPY_SOURCE, compact → COPY_DEST.
-        let barriers = [
+        let mut barriers = [
             D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -6165,6 +6169,9 @@ pub(crate) fn copy_lowest_mip(
             },
         ];
         list.ResourceBarrier(&barriers);
+        // `pResource` holds a clone AddRef'd for the barrier struct. The list
+        // has recorded it; release that reference instead of leaking it.
+        crate::feedback::drop_transition_barriers(&mut barriers);
         // Copy the lowest mip.
         let from_loc = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(original),
@@ -6178,7 +6185,7 @@ pub(crate) fn copy_lowest_mip(
         };
         list.CopyTextureRegion(&to_loc, 0, 0, 0, &from_loc, None);
         // Barrier back: original → COMMON, compact → COMMON.
-        let barriers_back = [
+        let mut barriers_back = [
             D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -6205,6 +6212,7 @@ pub(crate) fn copy_lowest_mip(
             },
         ];
         list.ResourceBarrier(&barriers_back);
+        crate::feedback::drop_transition_barriers(&mut barriers_back);
         if list.Close().is_err() {
             return false;
         }

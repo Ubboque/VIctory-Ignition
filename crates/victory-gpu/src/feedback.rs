@@ -357,7 +357,7 @@ fn transition_barrier(
     }
 }
 
-fn drop_transition_barriers(barriers: &mut [D3D12_RESOURCE_BARRIER]) {
+pub(crate) fn drop_transition_barriers(barriers: &mut [D3D12_RESOURCE_BARRIER]) {
     for b in barriers {
         if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
             // SAFETY: created with ManuallyDrop::new(Some(resource.clone())) above.

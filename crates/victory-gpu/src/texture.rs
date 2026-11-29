@@ -528,6 +528,64 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
 }
 
+/// Conservative committed-vs-used audit of texture staging buffers:
+/// `[capacity, committed, occupied, idle, reclaimable, last-use age ms]`.
+///
+/// Capacity is the largest `memory()` byte total this audit has seen (pool
+/// pieces included, as the contract asks); it is not a new counter on every
+/// allocation. Field 1 counts only the CPU-fallback buffers that own a
+/// committed upload allocation: buffers cut from a pool block are excluded
+/// because `pool::audit_blocks()` already reports their backing. The alias
+/// copy buffers in `THROUGH` have no byte counter here and are undercounted.
+/// `LET_GO` is a since-start total of buffers already released, not bytes
+/// held now, so it is not used for field 3 or 4.
+#[allow(dead_code)]
+pub(crate) fn audit_memory() -> [u64; 6] {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CAPACITY: AtomicU64 = AtomicU64::new(0);
+    let [_, occupied, _] = memory();
+    CAPACITY.fetch_max(occupied, Relaxed);
+    let mut committed = 0u64;
+    let mut idle = 0u64;
+    let mut newest = 0u64;
+    {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_ref() {
+            for s in map.values() {
+                // Only the fallback with no `StagingPiece` owns its buffer;
+                // a piece's block belongs to the pool's census.
+                if let Some((_, _, piece, _)) = s.cpu.get()
+                    && piece.is_none()
+                {
+                    committed += s.bytes;
+                }
+                let used = s.used.load(Relaxed);
+                if used != 0 {
+                    newest = newest.max(used & 0xffff_ffff);
+                    // Strong count 1 means only the table holds it: no list
+                    // recorded an upload of it. The same test `let_go_idle`
+                    // uses, with the contract's fixed 30 s instead of its
+                    // pressure-scaled timeout.
+                    if Arc::strong_count(s) == 1 && crate::host::long_ago(used, 30_000, 4) {
+                        idle += s.bytes;
+                    }
+                }
+            }
+        }
+    }
+    // Reclaim is offered only with no submission in flight or preparing;
+    // the actual release still goes through `let_go_idle` and `retire`.
+    let quiet = crate::host::retirement_target() <= crate::host::submissions().1;
+    let reclaimable = if quiet { idle } else { 0 };
+    // `used` is a `host::moment`: its low half is coarse milliseconds / 100.
+    let age = if newest == 0 {
+        0
+    } else {
+        crate::host::coarse_ms().saturating_sub(newest.saturating_mul(100))
+    };
+    [CAPACITY.load(Relaxed), committed, occupied, idle, reclaimable, age]
+}
+
 /// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
 /// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
 /// texture, kept so that an unchanged texture is not uploaded again, and

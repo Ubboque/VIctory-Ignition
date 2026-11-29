@@ -1319,16 +1319,20 @@ fn snapshot_fg_inputs(
     };
     // SAFETY: open list; sources ensured in `COPY_SOURCE`, destinations transitioned `READ -> COPY_DEST -> READ`.
     unsafe {
-        host.list.ResourceBarrier(&[
+        let mut pre = [
             barrier(&dst_depth, read_state, D3D12_RESOURCE_STATE_COPY_DEST),
             barrier(&dst_motion, read_state, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
+        ];
+        host.list.ResourceBarrier(&pre);
+        crate::feedback::drop_transition_barriers(&mut pre);
         host.list.CopyResource(&dst_depth, depth_src);
         host.list.CopyResource(&dst_motion, motion_src);
-        host.list.ResourceBarrier(&[
+        let mut post = [
             barrier(&dst_depth, D3D12_RESOURCE_STATE_COPY_DEST, read_state),
             barrier(&dst_motion, D3D12_RESOURCE_STATE_COPY_DEST, read_state),
-        ]);
+        ];
+        host.list.ResourceBarrier(&post);
+        crate::feedback::drop_transition_barriers(&mut post);
     }
     host.keep(&dst_depth);
     host.keep(&dst_motion);
@@ -1982,9 +1986,13 @@ pub(crate) fn before_target_draw(
     // SAFETY: an open list; the source is in `COPY_SOURCE`, ours transitions
     // `NON_PIXEL_SHADER_RESOURCE -> COPY_DEST -> NON_PIXEL_SHADER_RESOURCE`.
     unsafe {
-        list.list.ResourceBarrier(&[barrier(read_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        let mut pre = [barrier(read_state, D3D12_RESOURCE_STATE_COPY_DEST)];
+        list.list.ResourceBarrier(&pre);
+        crate::feedback::drop_transition_barriers(&mut pre);
         list.list.CopyResource(&copy, texture);
-        list.list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, read_state)]);
+        let mut post = [barrier(D3D12_RESOURCE_STATE_COPY_DEST, read_state)];
+        list.list.ResourceBarrier(&post);
+        crate::feedback::drop_transition_barriers(&mut post);
     }
     list.keep(&copy);
     list.keep(texture);

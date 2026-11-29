@@ -1326,6 +1326,14 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    // The list lands after the fence, when the title may have released or
+    // remapped this buffer. Pin the generation of the exact destination.
+    let at = data as usize;
+    let end = at.saturating_add(bytes as usize);
+    let ticket = crate::texback::track(dst.resource as usize, at, end);
+    if !crate::texback::valid(&ticket) {
+        return Err("a destination that changed while being recorded");
+    }
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
@@ -1355,7 +1363,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize], ticket);
     Ok(())
 }
 
