@@ -96,11 +96,40 @@ Initial shader compilation may temporarily affect performance and rendering qual
 
 ## 📋 Roadmap
 
+### Included in this candidate build
+
+These changes are present in the source and in `artifacts/victory.exe`. They are implemented features, not a claim that the final stability or memory gates have passed.
+
 - [x] Predictive zone-based streaming
 - [x] Asynchronous resource residency
 - [x] GPU texture detiling
-- [x] Reduced descriptor lock contention
 - [x] Initial loading-readiness system
+- [x] Shader/pipeline readiness marker keyed to exe path, adapter, pipeline choices and `--set` extras
+- [x] No-argument `victory play` path and double-click console launcher
+- [x] Four-way graphics modes through `GRAPHICS_MODE`, `M` cycle, `T` AutoTune and `R` safe `Performance` restore
+- [x] Safe `Dog Shit` opt-in mode using supported rendering settings only
+- [x] Pooled host copies and mapped BAR windows from reusable 64 MiB heaps, with committed-resource fallback
+- [x] Shared backing blocks for exact title resource views
+- [x] Progressive mip residency and compact-mip eviction
+- [x] D3D12 residency priority classification: `Critical`, `Active` and `Transient`
+- [x] DXGI budget-change watcher feeding only the bounded reclaimer
+- [x] Committed-memory audit ledger, duplicate-backing audit, VA cross-check and demand-risk counters
+- [x] Card-copy hash-buffer accounting fix
+- [x] Readback destination generation tickets for stale-buffer protection
+- [x] Descriptor barrier lifetime fixes and hardened slot reset
+- [x] Card-copy GPU wait moved outside the `CARD_WORK` lock
+- [x] Memory A/B scripts and audit parser
+
+### Implemented fixes still requiring measured validation
+
+- [ ] Confirm no new stutters from the new residency-priority and budget paths
+- [ ] Confirm no freeze/regression from pooled host copies, BAR windows and shared exact-view backing
+- [ ] Confirm descriptor/readback lifetime fixes under dense-city gameplay
+- [ ] Confirm `card_back()` lock release improves contention without breaking fences or lifetimes
+- [ ] Prove committed RAM, shared GPU memory, CPU submission, GPU idle and frame-time gates
+
+### Still open
+
 - [ ] Further CPU submission optimisation
 - [ ] Reduced GPU fence contention
 - [ ] Seamless menu transitions
