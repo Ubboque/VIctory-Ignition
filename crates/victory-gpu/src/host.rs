@@ -3173,6 +3173,11 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// copies' pieces, microseconds of landing in all.
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Longest single landing since the last frame-rate line (microseconds).
+/// The all-landings average in [`RELAY_STATS`] cannot show a landing long
+/// enough to explain a wait with an empty line and a reached fence.
+static RELAY_LAND_LONGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
 /// how many, from the front, can be landed when the card has reached
@@ -3181,6 +3186,30 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
+}
+
+/// The title-memory ranges whose copy-back is still owed by `items`: what
+/// their shaders may write, and what their texture read-backs may put back.
+fn written_of(items: &[Late]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for item in items {
+        if let Late::Run(flight) = item {
+            ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+            ranges.extend(flight.texture_back_ranges.iter().copied());
+        }
+    }
+    ranges
+}
+
+/// The line's "may still be writing" ranges after a batch has had its
+/// copy-back done. The landed flights' ranges no longer stop a CPU read;
+/// later flights still in the line do. This does not clear `settling`,
+/// `in_hand`, `landing` or `lists`: read-backs, bottom-of-pipe writes, fence
+/// signals and the host lists themselves are not done yet.
+fn copy_back_done_for(line: &mut Line) {
+    let ranges = written_of(&line.line);
+    line.written.clear();
+    join_ranges(&mut line.written, ranges);
 }
 
 /// Whether everything up to the flight fenced `fence` has landed: the
@@ -3221,13 +3250,16 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable, landed_through, Flight, Late, Line};
+    use super::{copy_back_done_for, flagged_pieces, landable, landed_through, read_blocked, Flight, Late, Line};
 
     fn line_of(items: Vec<Late>, settling: bool) -> Line {
         Line { line: items, written: Vec::new(), lists: 0, target: 0, settling, poke: false, landed: Vec::new(), in_hand: Vec::new(), landing: Vec::new() }
     }
     fn run(fence: u64) -> Late {
-        Late::Run(Flight { number: 1, fence, lists: Vec::new(), order: Vec::new(), card: None, back: Vec::new(), own: None, texture_back_ranges: Vec::new() })
+        run_with_ranges(fence, &[])
+    }
+    fn run_with_ranges(fence: u64, ranges: &[(usize, usize)]) -> Late {
+        Late::Run(Flight { number: 1, fence, lists: Vec::new(), order: Vec::new(), card: None, back: Vec::new(), own: None, texture_back_ranges: ranges.to_vec() })
     }
 
     /// A present waits only up to its own fence: the flight it depends on,
@@ -3244,6 +3276,35 @@ mod relay_tests {
         assert!(!landed_through(&line_of(vec![run(10)], false), 10));
         // A later flight may stay in progress.
         assert!(!landed_through(&line_of(vec![run(9)], false), 10));
+    }
+
+    /// When a batch has landed, only the flights left in the line still
+    /// hold up CPU reads. The rest of the landing (read-backs and telling
+    /// the title) must not keep a read waiting, but the full-drain state
+    /// must remain in progress until all of it is done.
+    #[test]
+    fn copy_back_done_clears_only_the_landed_flights_write_ranges() {
+        let mut line = line_of(vec![run_with_ranges(10, &[(0x3000, 0x4000)])], true);
+        line.written = vec![(0x1000, 0x2000), (0x3000, 0x4000)];
+        line.lists = 2;
+        line.in_hand = vec![(0x10, crate::queue::Written::Value(1), 4)];
+        assert!(read_blocked(&line.written, 0x1000, 0x10));
+        copy_back_done_for(&mut line);
+        assert!(!read_blocked(&line.written, 0x1000, 0x10));
+        assert!(read_blocked(&line.written, 0x3000, 0x10));
+        assert_eq!(line.lists, 2);
+        assert!(line.settling);
+        assert_eq!(line.in_hand.len(), 1);
+    }
+
+    /// An empty line while a landing is in progress is not a full drain:
+    /// present and full-settle waiters still have to wait.
+    #[test]
+    fn empty_line_while_settling_is_not_settled() {
+        let mut line = line_of(Vec::new(), true);
+        line.in_hand = vec![(0x10, crate::queue::Written::Value(1), 4)];
+        assert!(!(line.line.is_empty() && !line.settling));
+        assert!(!landed_through(&line, 7));
     }
 
     /// A write or a signal sits behind its own flight, so an earlier
@@ -4533,6 +4594,10 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        tracing::info!(
+            "longest single landing since the last frame line: {:.1} ms; a landing in progress holds up a wait even when the line is empty and the fence is reached",
+            RELAY_LAND_LONGEST.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+        );
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -5817,6 +5882,17 @@ impl Host {
                     }
                 }
                 crate::land::spent(crate::land::stat::DONE, finishing);
+                // The batch's copy-back is complete. Stop holding up CPU
+                // reads on its ranges now, rather than for the rest of the
+                // landing (read-backs, telling the title). A submission that
+                // needs the frame's fences or host lists still waits for the
+                // final state below; a submission that only reads memory can
+                // go on while this thread finishes telling the title.
+                {
+                    let mut line = line();
+                    copy_back_done_for(&mut line);
+                }
+                LINE_LANDED.notify_all();
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
@@ -5863,7 +5939,9 @@ impl Host {
         stage.next("landing: the rest");
         self.log_messages();
         crate::land::spent(crate::land::stat::REST, telling);
-        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let landing_us = landing.elapsed().as_micros() as u64;
+        RELAY_STATS[4].fetch_add(landing_us, Ordering::Relaxed);
+        RELAY_LAND_LONGEST.fetch_max(landing_us, Ordering::Relaxed);
         {
             let mut line = line();
             let Line {
@@ -5881,17 +5959,14 @@ impl Host {
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
-            written.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
                 }
             }
-            join_ranges(written, ranges);
+            written.clear();
+            join_ranges(written, written_of(items));
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
