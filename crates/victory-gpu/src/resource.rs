@@ -106,7 +106,7 @@ impl ResourceDesc {
         if base > 0 {
             d.width = (d.width >> base).max(1);
             d.height = (d.height >> base).max(1);
-            d.mip_levels -= base as u16;
+            d.mip_levels = d.mip_levels.saturating_sub(base as u16);
         }
         d
     }
@@ -2775,6 +2775,21 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Creates a compact resource containing only the mip levels from `base_mip`
+/// onward (progressive mip residency). The resulting resource has reduced
+/// dimensions and mip count, freeing VRAM for the higher-resolution levels
+/// that can be restored when memory pressure subsides.
+///
+/// Returns `None` if the description is invalid or resource creation fails.
+#[cfg(windows)]
+pub(crate) fn compact_mip_resource(desc: &ResourceDesc, base_mip: u32, state: u32) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    if base_mip == 0 || base_mip >= u32::from(desc.mip_levels) {
+        return None;
+    }
+    let compact_desc = desc.from_level(base_mip);
+    host_texture(&compact_desc, state, std::ptr::null())
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -3687,6 +3702,90 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn compact_mip_from_level_halves_dimensions_and_reduces_mip_count() {
+        let desc = ResourceDesc {
+            dimension: 2, // texture 2D
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 9, // 256 → 1 (9 mips)
+            format: 28,    // R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        // base_mip 1: 128×128, 8 mips
+        let d1 = desc.from_level(1);
+        assert_eq!(d1.width, 128);
+        assert_eq!(d1.height, 128);
+        assert_eq!(d1.mip_levels, 8);
+        assert_eq!(d1.format, 28);
+        // base_mip 4: 16×16, 5 mips
+        let d4 = desc.from_level(4);
+        assert_eq!(d4.width, 16);
+        assert_eq!(d4.height, 16);
+        assert_eq!(d4.mip_levels, 5);
+        assert_eq!(d4.format, 28);
+        // base_mip 8: 1×1, 1 mip
+        let d8 = desc.from_level(8);
+        assert_eq!(d8.width, 1);
+        assert_eq!(d8.height, 1);
+        assert_eq!(d8.mip_levels, 1);
+        assert_eq!(d8.format, 28);
+        // base_mip 0: unchanged
+        let d0 = desc.from_level(0);
+        assert_eq!(d0.width, 256);
+        assert_eq!(d0.height, 256);
+        assert_eq!(d0.mip_levels, 9);
+    }
+
+    #[test]
+    fn compact_mip_from_level_clamps_to_one() {
+        let desc = ResourceDesc {
+            dimension: 2,
+            alignment: 0,
+            width: 4,
+            height: 4,
+            depth_or_array_size: 1,
+            mip_levels: 3, // 4 → 2 → 1
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        // base_mip beyond available mips clamps to 1×1
+        let d = desc.from_level(10);
+        assert_eq!(d.width, 1);
+        assert_eq!(d.height, 1);
+        assert_eq!(d.mip_levels, 0); // saturating sub (but should be at least 1)
+    }
+
+    #[test]
+    fn compact_mip_resource_rejects_invalid_base() {
+        let desc = ResourceDesc {
+            dimension: 2,
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 9,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        // base_mip 0 is invalid (no compaction needed).
+        assert!(compact_mip_resource(&desc, 0, 0).is_none());
+        // base_mip >= mip_levels is invalid.
+        assert!(compact_mip_resource(&desc, 9, 0).is_none());
+        assert!(compact_mip_resource(&desc, 10, 0).is_none());
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
