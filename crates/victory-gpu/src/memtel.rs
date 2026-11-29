@@ -182,6 +182,7 @@ pub(crate) fn log_due() {
     let untracked = card[3].saturating_sub(d3d[0] + d3d[1]);
     let staged = crate::texture::memory();
     let [pool_tex, pool_stage] = crate::pool::memory();
+    let [pool_shared, pool_shared_used, pool_mapped, pool_mapped_used] = crate::pool::buffer_memory();
     let det = crate::detile::memory();
     let host_tex = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
     let host_alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
@@ -193,7 +194,8 @@ pub(crate) fn log_due() {
          subsystems: host_tex {} ({} MB), pool_tex {} MB, pool_stage {} MB; \
          staging {} ({} MB, {} kept); detile raw {}/{} MB card {}/{} MB (cpu {}); \
          scratch {} chunks ({} MB, spare {} chunks {} MB), list_other {} MB; \
-         our_d3d12: {} MB upload ({}) + {} MB shared ({}) + {} MB gpu_upload ({}), driver_shared {} MB",
+         our_d3d12: {} MB upload ({}) + {} MB shared ({}) + {} MB gpu_upload ({}), driver_shared {} MB; \
+          buffer blocks: {} allocated / {} occupied MB in PC, {} allocated / {} occupied MB on card",
         mb(snap.committed_bytes),
         mb(snap.working_set_bytes),
         snap.page_faults,
@@ -229,6 +231,10 @@ pub(crate) fn log_due() {
         mb(d3d[2]),
         BUFFERS[2].load(Relaxed),
         mb(untracked),
+        pool_shared,
+        pool_shared_used,
+        pool_mapped,
+        pool_mapped_used,
     );
     if !sites.is_empty() {
         tracing::info!("memory minute: our buffers by site: {}", sites.join(", "));

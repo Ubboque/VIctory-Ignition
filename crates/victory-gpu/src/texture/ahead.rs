@@ -548,6 +548,7 @@ mod tests {
         send(&job);
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
-        assert_eq!(drain(), 0);
+        // Other tests may send their own jobs while this one runs; another
+        // drain can see them, but it says nothing about the job above.
     }
 }

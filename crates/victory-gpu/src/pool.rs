@@ -10,12 +10,14 @@
 //! forty seconds of a world without its textures.
 //! `VICTORY_TEXTURE_POOL=0` makes every one an allocation of its own again.
 //!
-//! A piece given back is used again only two seconds later (nothing the card
-//! was told before that is still running: Windows resets a card that takes
-//! that long over one submission), and by then no list names it (the owners' rule, as for allocations of their own): a
+//! A piece given back is used again only two seconds later, and by then no
+//! list names it (the owners' rule, as for allocations of their own): a
 //! texture's piece comes back when the last reference to the host texture
 //! goes (an object of ours the texture holds says so), a staging buffer's
-//! when the last list that recorded its copy is reset.
+//! when the last list that recorded its copy is reset. A host-copy buffer's
+//! piece also waits for the submission the title may have put it in to
+//! finish, so a dense-city pass that takes seconds cannot hand its bytes to
+//! another buffer while the card still reads the first.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -47,14 +49,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
+    let critical = crate::residency::critical_commit();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    if let Ok(mut pool) = MAPPED.try_lock() {
+        pool.reclaim(tick, limit, true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = staging_spare_limit(limit, pressure, crate::residency::critical_commit(), tight_ram);
-        pool.reclaim(tick, staging_limit, true);
+        pool.reclaim(tick, staging_spare_limit(limit, pressure, critical, tight_ram), true);
+    }
+    if let Ok(mut pool) = SHARED.try_lock() {
+        pool.reclaim(tick, staging_spare_limit(limit, pressure, critical, tight_ram), true);
     }
 }
 
@@ -202,8 +210,9 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back, when each may be used again, and the submission
+    /// they must wait for (`None` for pieces nothing on the card can name).
+    resting: VecDeque<(u64, Option<u64>, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -308,7 +317,13 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.give_after(piece, now, None);
+    }
+
+    /// The same for a buffer a submission may name: its piece is not free
+    /// until that submission has finished as well as the rest has passed.
+    fn give_after(&mut self, piece: Piece, now: u64, submission: Option<u64>) {
+        self.resting.push_back((now + REST, submission, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -319,8 +334,10 @@ impl<B: Clone> Pool<B> {
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        let finished = crate::host::submissions().1;
+        while let Some(&(ready, submission, piece)) = self.resting.front()
             && ready <= now
+            && submission.is_none_or(|at| at <= finished)
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -347,6 +364,16 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Bytes of the blocks not in free ranges: held by live pieces or resting
+    /// after their owners let go, and so not yet safe to hand to another.
+    fn occupied(&self) -> u64 {
+        self.blocks
+            .iter()
+            .flatten()
+            .map(|b| BLOCK - b.free.0.values().sum::<u64>())
+            .sum()
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -357,6 +384,17 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+/// Host copies of title buffers, and mapped windows of title memory. Each was
+/// a committed buffer of its own: the first dense-city buffer-view pass made
+/// thousands of them and took seconds. They now share blocks, with the same
+/// owner rule as textures: the piece comes back when the last reference to
+/// the buffer goes, then rests before reuse.
+static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT));
+static MAPPED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT));
+
+const POOL_TEXTURE: u8 = 0;
+const POOL_SHARED: u8 = 1;
+const POOL_MAPPED: u8 = 2;
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -374,6 +412,22 @@ pub(crate) fn texture_room() -> u64 {
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+}
+
+/// For the memory line: [allocated, occupied] MiB of host-copy blocks in PC
+/// memory, then the same of mapped windows in the card's memory. Occupied
+/// bytes are live pieces plus pieces still resting after their resource went;
+/// the difference from allocated is free range a new copy can take at once.
+pub(crate) fn buffer_memory() -> [u64; 4] {
+    let shared = lock(&SHARED);
+    let mapped = lock(&MAPPED);
+    let mb = |bytes| bytes >> 20;
+    [
+        mb(shared.blocks() as u64 * BLOCK),
+        mb(shared.occupied()),
+        mb(mapped.blocks() as u64 * BLOCK),
+        mb(mapped.occupied()),
+    ]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -417,6 +471,145 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     Some((owned, memory.0, piece.start, data))
 }
 
+/// A host copy of title memory (`SHARED`) cut from a block instead of made
+/// with a committed allocation of its own.
+pub(crate) fn shared(host: &crate::host::Host, bytes: u64, site: &'static std::panic::Location<'static>) -> Option<(ID3D12Resource, *mut u8)> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        ..Default::default()
+    };
+    host_buffer(
+        host,
+        bytes,
+        heap,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        crate::memtel::SHARED,
+        POOL_SHARED,
+        &SHARED,
+        site,
+    )
+}
+
+/// A mapped window of title memory in the card's memory (`GPU_UPLOAD`) cut
+/// from a block instead of made with a committed allocation of its own.
+pub(crate) fn mapped(host: &crate::host::Host, bytes: u64, written: bool, site: &'static std::panic::Location<'static>) -> Option<(ID3D12Resource, *mut u8)> {
+    if !host.mapped_card_memory() {
+        return None;
+    }
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+        ..Default::default()
+    };
+    let flags = if written { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
+    host_buffer(
+        host,
+        bytes,
+        heap,
+        flags,
+        crate::memtel::GPU_UPLOAD,
+        POOL_MAPPED,
+        &MAPPED,
+        site,
+    )
+}
+
+fn host_buffer(
+    host: &crate::host::Host,
+    bytes: u64,
+    properties: D3D12_HEAP_PROPERTIES,
+    resource_flags: D3D12_RESOURCE_FLAGS,
+    memtel_kind: usize,
+    pool_kind: u8,
+    pool: &'static Mutex<Pool<ID3D12Heap>>,
+    site: &'static std::panic::Location<'static>,
+) -> Option<(ID3D12Resource, *mut u8)> {
+    if !on() || bytes == 0 || bytes > BLOCK / 2 {
+        return None;
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: resource_flags,
+        ..Default::default()
+    };
+    // SAFETY: the buffer description just made.
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+    if info.SizeInBytes == u64::MAX || info.SizeInBytes > BLOCK / 2 {
+        return None;
+    }
+    let (piece, block, again) = lock(pool).take(info.SizeInBytes, info.Alignment.max(1), now(), || {
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: properties,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        if let Err(e) = unsafe { host.device.CreateHeap(&heap_desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "no block of title-memory buffer copies");
+            return None;
+        }
+        if let Some(h) = &heap {
+            if crate::host::strict_resident() {
+                if let Err(e) = crate::host::resident(&host.device, h).and_then(|()| crate::host::mapped(&host.device)) {
+                    tracing::warn!(error = %e, "a block of title-memory buffer copies is not resident");
+                    return None;
+                }
+            } else {
+                crate::host::mark_unmapped();
+            }
+        }
+        heap
+    })?;
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the block lives while it is taken.
+    let result = unsafe {
+        host.device.CreatePlacedResource(
+            &block,
+            piece.start,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    };
+    let buffer = match (result, buffer) {
+        (Ok(()), Some(buffer)) => buffer,
+        _ => {
+            lock(pool).give(piece, now());
+            return None;
+        }
+    };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a live, mapped, CPU-visible resource.
+    if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+        tracing::warn!(error = %e, "no mapping of a pooled title-memory buffer");
+        lock(pool).give(piece, now());
+        return None;
+    }
+    if again {
+        // Stale bytes from the last owner are never read by a new one: a
+        // refresh writes what shaders need. Zeroing is cheap beside the
+        // allocation it saves and keeps short-lived views safe.
+        // SAFETY: the piece is ours alone.
+        unsafe { std::ptr::write_bytes(data, 0, info.SizeInBytes as usize) };
+    }
+    crate::memtel::track(&buffer, memtel_kind, bytes, site);
+    give_buffer_back_with(&buffer, piece, pool_kind);
+    #[cfg(feature = "diagnostics")]
+    crate::book::made(&buffer, || "a title-memory buffer cut from a block".into());
+    Some((buffer, data.cast()))
+}
+
 /// An object the host texture holds and releases when it goes: its piece
 /// is free then.
 #[repr(C)]
@@ -424,6 +617,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    pool: u8,
 }
 
 struct Methods([*const (); 3]);
@@ -460,8 +654,18 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            match gone.pool {
+                POOL_TEXTURE => {
+                    HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                    lock(&TEXTURES).give(gone.piece, now());
+                }
+                // A command list may still name this buffer when the title
+                // drops it: wait for the submission it could be in, not just
+                // for the clock, before another owner gets the same bytes.
+                POOL_SHARED => lock(&SHARED).give_after(gone.piece, now(), Some(crate::host::retirement_target())),
+                POOL_MAPPED => lock(&MAPPED).give_after(gone.piece, now(), Some(crate::host::retirement_target())),
+                _ => {}
+            }
         }
         left
     }
@@ -631,15 +835,29 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+    give_back(texture, piece, POOL_TEXTURE);
+}
+
+/// The same for a host-copy buffer, from whichever block pool it was cut.
+fn give_buffer_back_with(buffer: &ID3D12Resource, piece: Piece, pool: u8) {
+    give_back(buffer, piece, pool);
+}
+
+fn give_back(resource: &ID3D12Resource, piece: Piece, pool: u8) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        pool,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
-    // drops at the end; the texture takes its own.
+    // drops at the end; the resource takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if resource.SetPrivateDataInterface(&KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
-            // under a texture that may be alive.
+            // under a resource that may be alive.
             std::mem::forget(object);
         }
     }
@@ -902,6 +1120,97 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn occupied_heaps_count_live_and_resting_but_not_free() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        assert_eq!(pool.occupied(), 0);
+        let (a, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
+        assert_eq!(pool.occupied(), BLOCK / 4);
+        let (b, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(2)).unwrap();
+        assert_eq!(pool.occupied(), BLOCK / 2);
+        // Given back but not rested yet: still not free for another owner.
+        pool.give(a, 0);
+        assert_eq!(pool.occupied(), BLOCK / 2);
+        pool.reclaim(REST, SPARE, true);
+        assert_eq!(pool.occupied(), BLOCK / 4);
+        pool.give(b, REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.occupied(), 0);
+    }
+
+    #[test]
+    fn a_buffer_piece_waits_for_its_submission_as_well_as_the_rest() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let (piece, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
+        pool.give_after(piece, 0, Some(u64::MAX));
+        pool.reclaim(REST, SPARE, true);
+        assert_eq!(pool.occupied(), BLOCK / 4, "the card may still read those bytes");
+        assert_eq!(pool.resting.len(), 1);
+        pool.resting.front_mut().unwrap().1 = Some(crate::host::submissions().1);
+        pool.reclaim(REST, SPARE, true);
+        assert_eq!(pool.occupied(), 0);
+        assert!(pool.resting.is_empty());
+    }
+
+    /// The new host-copy pools must place live buffers in disjoint ranges,
+    /// whether the buffer is in PC memory or in card memory the CPU maps.
+    #[test]
+    fn host_copies_from_blocks_have_disjoint_addresses() {
+        let Some(host) = crate::host::host() else { return };
+        if !on() {
+            return;
+        }
+        let site = std::panic::Location::caller();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut held: Vec<ID3D12Resource> = Vec::new();
+        for _ in 0..256 {
+            let (buffer, data) = shared(host, 4096, site).expect("a host copy cut from a block");
+            // SAFETY: a mapped piece of 4096 bytes, ours alone while held.
+            unsafe { std::ptr::write_bytes(data, 0x5a, 4096) };
+            // SAFETY: a live buffer.
+            let at = unsafe { buffer.GetGPUVirtualAddress() };
+            ranges.push((at, at + 4096));
+            held.push(buffer);
+        }
+        if host.mapped_card_memory() {
+            for _ in 0..64 {
+                let (buffer, data) = mapped(host, 4096, true, site).expect("a mapped window cut from a block");
+                // SAFETY: as above.
+                unsafe { std::ptr::write_bytes(data, 0xa5, 4096) };
+                // SAFETY: a live buffer.
+                let at = unsafe { buffer.GetGPUVirtualAddress() };
+                ranges.push((at, at + 4096));
+                held.push(buffer);
+            }
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "two live pooled buffers overlap");
+        }
+        // SAFETY: plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// An unusually large host copy must still get the committed buffer it
+    /// had before pooling; only the small ones are cut from blocks.
+    #[test]
+    fn a_buffer_too_large_for_a_block_keeps_the_committed_path() {
+        let Some(host) = crate::host::host() else { return };
+        let over = BLOCK / 2 + 1;
+        let (buffer, data) = host.shared_buffer(over).expect("a committed shared buffer");
+        // SAFETY: our mapping, `over` bytes long.
+        unsafe { data.write(0x7f) };
+        drop(buffer);
+        if host.mapped_card_memory() {
+            let (buffer, data) = host.mapped_card_buffer(over, true).expect("a committed mapped window");
+            // SAFETY: as above.
+            unsafe { data.write(0x7f) };
+            drop(buffer);
+        }
+        // SAFETY: plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     #[test]

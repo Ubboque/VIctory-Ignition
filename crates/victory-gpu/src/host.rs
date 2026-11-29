@@ -689,16 +689,21 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
-pub(crate) fn retire<T: 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers,
-    // including any submission currently preparing before `STARTED` advances.)
-    let started = retire_target(
+/// The submission number an object let go now must wait for: those the title
+/// made and the host has not begun get the next numbers, including any
+/// submission currently preparing before `STARTED` advances.
+pub(crate) fn retirement_target() -> u64 {
+    retire_target(
         STARTED.load(Ordering::Acquire),
         crate::queue::queued(),
         PREPARING_SUBMISSIONS.load(Ordering::Acquire),
-    );
+    )
+}
+
+/// Drops `object` once every submission running now has finished: at once
+/// if none is.
+pub(crate) fn retire<T: 'static>(object: T) {
+    let started = retirement_target();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -713,11 +718,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let started = retire_target(
-        STARTED.load(Ordering::Acquire),
-        crate::queue::queued(),
-        PREPARING_SUBMISSIONS.load(Ordering::Acquire),
-    );
+    let started = retirement_target();
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -11453,6 +11454,12 @@ impl Host {
         let site = std::panic::Location::caller();
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        // The dense-city view pass makes thousands of these in one frame. Cut
+        // them from reusable blocks first; a buffer too big for one, or a
+        // pool that refuses, keeps the committed path below.
+        if let Some(made) = crate::pool::shared(self, size, site) {
+            return Some(made);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -11550,6 +11557,12 @@ impl Host {
         }
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // Mapped windows of title memory are made in bursts too. Reuse a
+        // block first; the committed path remains for a window too large for
+        // one and for a pool that refuses.
+        if let Some(made) = crate::pool::mapped(self, size, written, site) {
+            return Some(made);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
             ..Default::default()
