@@ -9909,6 +9909,7 @@ mod meter_tests {
         let ft = frame_time_stats(&samples[..50], &samples[50..]);
         assert!((ft.p50_ms - 33.3).abs() < 0.01);
         assert!((ft.p95_ms - 33.3).abs() < 0.01);
+        assert!((ft.p99_9_ms - 50.0).abs() < 0.01);
         assert!((ft.max_ms - 50.0).abs() < 0.01);
         assert!((ft.low_0_1pct_fps - 20.0).abs() < 0.01);
         assert_eq!(percentile_stats(&[], &[]), (0.0, 0.0));
@@ -9943,6 +9944,7 @@ struct Presenter {
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub(crate) static METER_LOW_1PCT_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub(crate) static METER_P99_MS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static METER_P99_9_MS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 const METER_WINDOW: usize = 300;
 
@@ -9953,6 +9955,7 @@ struct FrameTimeStats {
     p50_ms: f64,
     p95_ms: f64,
     p99_ms: f64,
+    p99_9_ms: f64,
     max_ms: f64,
 }
 
@@ -9974,6 +9977,7 @@ fn frame_time_stats(a: &[f64], b: &[f64]) -> FrameTimeStats {
     let p50_ms = sorted[(n * 50 / 100).min(n - 1)];
     let p95_ms = sorted[(n * 95 / 100).min(n - 1)];
     let p99_ms = sorted[(n * 99 / 100).min(n - 1)];
+    let p99_9_ms = sorted[(n * 999 / 1_000).min(n - 1)];
     let max_ms = sorted[n - 1];
     let tail_1 = (n / 100).max(1);
     let tail_0_1 = (n / 1000).max(1);
@@ -9985,6 +9989,7 @@ fn frame_time_stats(a: &[f64], b: &[f64]) -> FrameTimeStats {
         p50_ms,
         p95_ms,
         p99_ms,
+        p99_9_ms,
         max_ms,
     }
 }
@@ -10029,8 +10034,8 @@ impl Meter {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
 
-    /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    /// Counts a presented frame, and closes that frame's stall attribution.
+    fn frame(&mut self, hwnd: HWND, frame: u64) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -10042,6 +10047,7 @@ impl Meter {
             self.history_ms.pop_front();
         }
         self.history_ms.push_back(dt_ms);
+        crate::stalls::frame_done(frame, dt_ms);
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -10057,10 +10063,11 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let (slices_a, slices_b) = self.history_ms.as_slices();
         let ft = frame_time_stats(slices_a, slices_b);
-        let (low_1pct, p99_ms) = (ft.low_1pct_fps, ft.p99_ms);
+        let (low_1pct, p99_ms, p99_9_ms) = (ft.low_1pct_fps, ft.p99_ms, ft.p99_9_ms);
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         METER_LOW_1PCT_TENTHS.store((low_1pct * 10.0).round() as u32, Ordering::Relaxed);
         METER_P99_MS_TENTHS.store((p99_ms * 10.0).round() as u32, Ordering::Relaxed);
+        METER_P99_9_MS_TENTHS.store((p99_9_ms * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
         LAST_FRAME_DRAWS.store(draws.round().max(0.0) as u64, Ordering::Relaxed);
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
@@ -10419,8 +10426,9 @@ impl Meter {
             let reclaim_deferred = RECLAIM_DEFERRED.swap(0, Ordering::Relaxed);
             let fg_fps = fps * f64::from(crate::streamline::shown_per_frame());
             let (low_0_1, p50_ms, p95_ms, max_ms) = (ft.low_0_1pct_fps, ft.p50_ms, ft.p95_ms, ft.max_ms);
+            crate::stalls::hitch_line(p99_ms, p99_9_ms);
             tracing::info!(
-                "{fps:.1} native fps (FG {fg_fps:.1} fps, 1% low {low_1pct:.1}, 0.1% low {low_0_1:.1}), {ms:.1} ms/frame [p50 {p50_ms:.1}, p95 {p95_ms:.1}, p99 {p99_ms:.1}, max {max_ms:.1} ms] ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                "{fps:.1} native fps (FG {fg_fps:.1} fps, 1% low {low_1pct:.1}, 0.1% low {low_0_1:.1}), {ms:.1} ms/frame [p50 {p50_ms:.1}, p95 {p95_ms:.1}, p99 {p99_ms:.1}, p99.9 {p99_9_ms:.1}, max {max_ms:.1} ms] ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB, pipe_wait {pipe_wait_ms:.1} ms, bake_wait {bake_wait_ms:.1} ms, sweep {sweep_ms:.2} ms, reclaim {reclaim_ms:.2} ms off-thread ({reclaim_deferred} deferred); {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} [compiling {drop_compiling:.0}, translate {drop_translate:.0}, refused {drop_refused:.0}, null_pso {drop_null:.0}, bind/geom {drop_bind:.0}, bvh_off {drop_builder:.0}] ({making} being made) and \
@@ -10834,7 +10842,7 @@ impl Host {
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame);
             showing.end();
             #[cfg(feature = "diagnostics")]
             let is_black = probe.is_some_and(|b| crate::capture::black(&b));
