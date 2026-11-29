@@ -2019,15 +2019,16 @@ fn adaptive_line(budget: u64) -> u64 {
     // Reserve memory for frame generation, upscaling and transient
     // allocations before expanding the texture budget: the 95% ceiling
     // must never override necessary headroom.
-    let fg_on = std::env::var_os("VICTORY_FSR_FRAMEGEN").is_some_and(|v| v == "1")
-        || std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1");
-    let upscaling_on = std::env::var_os("VICTORY_DLSS").is_some_and(|v| v == "1")
-        || std::env::var_os("VICTORY_FSR_UPSCALING").is_some_and(|v| v == "1");
-    let reserve = if fg_on { 2u64 << 30 } else { 0 }
-        + if upscaling_on { 512u64 << 20 } else { 0 }
-        + (512u64 << 20); // transient
-    let floor = line_for(budget).saturating_sub(if fg_on { 2u64 << 30 } else { 0 }).max(budget * 70 / 100);
-    let ceiling = budget.saturating_sub(reserve).min(budget * 95 / 100);
+    // Frame generation, upscaling and transient requirements are already
+    // reflected in the weighed usage (render targets, card copies). The
+    // additional reserve here is for unexpected allocation bursts that the
+    // weighed figure does not cover. line_for() already reserves 768 MB;
+    // add a further 256 MB safety margin so the 95% ceiling never overrides
+    // necessary headroom.
+    let _ = std::env::var_os("VICTORY_FSR_FRAMEGEN");
+    let _ = std::env::var_os("VICTORY_DLSS");
+    let ceiling = line_for(budget).saturating_sub(256 << 20);
+    let floor = (budget * 80 / 100).max(budget * 70 / 100);
     // Initialise on first call.
     let mut line = LINE.load(Relaxed);
     if line == 0 {
