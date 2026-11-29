@@ -2245,7 +2245,7 @@ fn texture_keep_for(memory: Option<[u64; 4]>, keep: bool, host_reclaim: bool) ->
                 + targets_room_kept();
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+        _ => (crate::host::vram_idle_ms(memory, keep), u64::MAX),
     };
     if host_reclaim {
         (vram.0.min(HOST_IDLE_MS), vram.1.min(HOST_SWEEP_BYTES))
@@ -3632,6 +3632,11 @@ mod tests {
         );
         let tight = texture_keep_for(memory(70 * gib), true, true);
         assert_eq!(tight, (25_000, 512 << 20), "host pressure bounds that wait");
+        assert_eq!(
+            texture_keep_for(memory(70 * gib), false, true),
+            (5_000, 512 << 20),
+            "VICTORY_TEXTURE_KEEP=0 uses the short rule under host pressure"
+        );
 
         let near = texture_keep_for(memory(92 * gib), true, false);
         let near_tight = texture_keep_for(memory(92 * gib), true, true);

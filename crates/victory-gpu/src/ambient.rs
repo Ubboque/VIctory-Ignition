@@ -465,12 +465,19 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     if (alpha_surface) {
         // Transparent surfaces (`MISS_ALPHA`, layer 1: indoor glass, terrariums,
-        // floor decals; open water is layer 2 `MissNote::Water` and is left untouched
-        // by `draw.rs`): strictly attenuate excess sky cubemap luminance without
-        // adding opaque `found` glow onto clear glass.
-        float room_luma = clamp(dot(found, LUMA), 1e-4, 0.08);
-        if (has > room_luma) {
-            reflected[at.xy] = was * (room_luma / max(has, 1e-6));
+        // floor decals and contact/wake pixels). In bright or distant outdoor
+        // views the depth here is of what lies behind the alpha surface, so a
+        // room-luminance cap would crush sky reflections at water contacts and
+        // leave blotches. Keep the title's reflection there. Only dim, near
+        // indoor surfaces get the strict attenuation, without adding opaque
+        // `found` glow onto clear glass. Open water (layer 2) is left untouched
+        // by `draw.rs`.
+        float mean_luma = dot(cells[CELLS].rgb, LUMA);
+        if (mean_luma < 0.22 && c.z < 30.0) {
+            float room_luma = clamp(dot(found, LUMA), 1e-4, 0.08);
+            if (has > room_luma) {
+                reflected[at.xy] = was * (room_luma / max(has, 1e-6));
+            }
         }
         return;
     }
@@ -1074,6 +1081,8 @@ mod tests {
         // sky cubemap reflections uncrushed while dim indoor rooms stay clamped.
         assert!(SOURCE.contains("p.z >= 999.0 ? 0.0 : z_area * z_area"));
         assert!(SOURCE.contains("c /= 1.0 + dot(c, LUMA);"));
+        assert!(SOURCE.contains("float mean_luma = dot(cells[CELLS].rgb, LUMA);"));
+        assert!(SOURCE.contains("if (mean_luma < 0.22 && c.z < 30.0) {"));
         assert!(SOURCE.contains("float room_luma = clamp(dot(found, LUMA), 1e-4, 0.08);"));
     }
 
@@ -1100,6 +1109,32 @@ mod tests {
         // local estimate to it, so clear glass cannot turn cyan or white.
         assert!(capped.iter().all(|v| *v >= 0.0));
         assert!((capped[0] / capped[2] - was[0] / was[2]).abs() < 1e-6);
+    }
+
+    /// CPU form of the outdoor/contact gate: dim near alpha surfaces keep the
+    /// attenuation, while bright or distant outdoor water/wakes keep the
+    /// title's sky reflection instead of being crushed to room luminance.
+    #[test]
+    fn alpha_reflection_cap_keeps_outdoor_water_wakes() {
+        let luma = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+        let was = [3.0, 12.0, 20.0];
+        let found = [0.02, 0.05, 0.03];
+        let cap = |mean_luma: f32, z: f32| {
+            if !(mean_luma < 0.22 && z < 30.0) {
+                return was;
+            }
+            let room = luma(found).clamp(1e-4, 0.08);
+            let has = luma(was);
+            if has > room {
+                let scale = room / has;
+                [was[0] * scale, was[1] * scale, was[2] * scale]
+            } else {
+                was
+            }
+        };
+        assert!(luma(cap(0.1, 5.0)) <= 0.08 + 1e-6, "dim indoor glass is capped");
+        assert_eq!(cap(0.3, 5.0), was, "bright outdoor water is untouched");
+        assert_eq!(cap(0.1, 40.0), was, "distant outdoor water is untouched");
     }
 
     /// The passes compile with the system's compiler and the host takes them.

@@ -212,9 +212,7 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
 /// of them (31 GB) went after 5 s with 7 GB of the card free, and 24,700
 /// (12 GB) had to be made and uploaded again.
 /// `VICTORY_TEXTURE_KEEP=0`: 5 s there too, as before.
-pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_KEEP").is_none_or(|v| v != "0"));
+pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     vram_idle_for(video_memory, keep)
 }
 
@@ -6321,10 +6319,14 @@ impl Host {
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
         let mut batch = Batch::reused();
+        let mut lists = std::mem::take(&mut batch.lists);
+        lists.clear();
+        lists.reserve(2 * runs.len());
+        // Where each run's lists start in `lists`.
+        let mut firsts = std::mem::take(&mut batch.firsts);
+        firsts.clear();
+        firsts.reserve(runs.len());
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -6364,8 +6366,11 @@ impl Host {
             settled += settling.elapsed();
         }
         split.part(1);
-        // What flights in the air may write.
-        let air = line().written.clone();
+        // What flights in the air may write. Reuse this thread's room: it is
+        // a snapshot, taken under the line lock and used until lists run.
+        let mut air = std::mem::take(&mut batch.air);
+        air.clear();
+        air.extend_from_slice(&line().written);
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -6512,6 +6517,9 @@ impl Host {
                 texture_back_ranges,
                 writes,
             };
+            batch.lists = std::mem::take(&mut lists);
+            batch.firsts = std::mem::take(&mut firsts);
+            batch.air = air;
             batch.give_back();
             working(was_working);
             return Some((submitted, sent));
@@ -6667,6 +6675,9 @@ impl Host {
         if relay() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
+        batch.lists = std::mem::take(&mut lists);
+        batch.firsts = std::mem::take(&mut firsts);
+        batch.air = air;
         batch.give_back();
         working(was_working);
         None
@@ -8824,6 +8835,12 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// Room for the command lists and their run boundaries, kept between
+    /// submissions on this thread: ~28 submissions a frame grew these anew.
+    lists: Vec<Option<ID3D12CommandList>>,
+    firsts: Vec<usize>,
+    /// Room for the snapshot of what flights in the air may write.
+    air: Vec<(usize, usize)>,
 }
 
 thread_local! {
@@ -9073,6 +9090,9 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.lists.clear();
+        self.firsts.clear();
+        self.air.clear();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -9273,6 +9293,43 @@ impl Batch {
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Bring already-collected due spans up to date. With `strip`, the
+    /// submission's one asking stands, so spans that copy nothing are known
+    /// before a worker is woken. Without it, the worker-side check stays as
+    /// it was for `VICTORY_ASK_ONCE=0`.
+    fn refresh_due(
+        &mut self,
+        mut due: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        strip: bool,
+    ) -> (usize, usize) {
+        let all = due.len();
+        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        if strip {
+            let stripped = {
+                due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                all - due.len()
+            };
+            FLUSHES[2].fetch_add(stripped as u64, Ordering::Relaxed);
+        }
+        let ran = due.len();
+        if ran < 4 {
+            for (shadow, from, to) in &due {
+                Self::update(shadow, *from, *to);
+            }
+        } else if ran > 0 {
+            FLUSHES[3].fetch_add(ran as u64, Ordering::Relaxed);
+            crate::shadow::wide_each(ran, move |i| {
+                let (shadow, from, to) = &due[i];
+                if !strip && shadow.nothing_new(*from, *to - *from) {
+                    return;
+                }
+                Self::update(shadow, *from, *to);
+            });
+        }
+        (all - ran, ran)
+    }
+
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
@@ -9302,12 +9359,7 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
-        });
+        let _ = self.refresh_due(due, crate::watch::light() && crate::watch::once());
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -12075,6 +12127,49 @@ mod refresh_tests {
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));
         }
+    }
+
+    /// Due spans that the submission's one asking knows are clean are not
+    /// dispatched; spans it wrote since are still refreshed, and the ahead
+    /// bookkeeping is done by the caller before this helper is called.
+    #[test]
+    fn refresh_due_strips_only_spans_known_clean() {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        const LEN: usize = 2 * PAGE;
+        let region = title(LEN, false);
+        let data = memory(LEN);
+        // SAFETY: the test's own title and copy memory.
+        unsafe {
+            std::ptr::write_bytes(region as *mut u8, 1, LEN);
+            std::ptr::write_bytes(data, 0, LEN);
+        }
+        let copy = Shadow::unbacked(region as u64, data, LEN as u64, false);
+        let (at, len) = (region + 500, PAGE);
+        crate::watch::ask_once(&[(at, at + len)]);
+        copy.update(at, len);
+        crate::watch::ask_once_end();
+        assert_eq!(unsafe { *data.add(500) }, 1);
+
+        crate::watch::ask_once(&[(at, at + len)]);
+        let mut batch = Batch::default();
+        assert_eq!(
+            batch.refresh_due(vec![(copy.clone(), at, at + len)], true),
+            (1, 0)
+        );
+        crate::watch::ask_once_end();
+        assert_eq!(unsafe { *data.add(500) }, 1);
+
+        // SAFETY: the test's own title memory.
+        unsafe { (region as *mut u8).add(500).write_volatile(2) };
+        crate::watch::ask_once(&[(at, at + len)]);
+        let mut batch = Batch::default();
+        assert_eq!(
+            batch.refresh_due(vec![(copy.clone(), at, at + len)], true),
+            (0, 1)
+        );
+        crate::watch::ask_once_end();
+        assert_eq!(unsafe { *data.add(500) }, 2);
     }
 
     /// Of a copy in the card's memory only the dwords title memory changed go

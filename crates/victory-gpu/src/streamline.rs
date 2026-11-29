@@ -1486,14 +1486,24 @@ fn pending() -> std::sync::MutexGuard<'static, Vec<Noted>> {
 
 /// The entry to pair with a present of `shown`, with FIFO as a fallback when
 /// the title's presented texture is not one of the upscaling outputs (the
-/// two-plane path composes elsewhere). Split out to test pairing on its own.
-fn input_index<T>(entries: &[T], shown: usize, target: impl Fn(&T) -> usize) -> Option<usize> {
+/// two-plane path composes elsewhere). An exact texture match still wins even
+/// if an earlier frame had the higher id: presents can be consumed out of
+/// submission order. The fallback only takes a submission newer than the last
+/// paired id, so an unknown presented texture cannot tag stale depth, motion
+/// or camera again. Split out to test pairing on its own.
+fn input_index<T>(
+    entries: &[T],
+    shown: usize,
+    target: impl Fn(&T) -> usize,
+    id: impl Fn(&T) -> u64,
+    presented: u64,
+) -> Option<usize> {
     if shown != 0
         && let Some(at) = entries.iter().position(|n| target(n) == shown)
     {
         return Some(at);
     }
-    (!entries.is_empty()).then_some(0)
+    entries.iter().position(|n| id(n) > presented)
 }
 
 /// Retires a snapshot that will never be paired with a present (only when
@@ -1515,7 +1525,14 @@ fn retire_noted(noted: &Noted) {
 /// Takes the upscaling paired with this present and marks its snapshot busy.
 fn take_fresh(shown: usize) -> Option<Noted> {
     let mut submitted = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-    let at = input_index(submitted.make_contiguous(), shown, |n: &Noted| n.target)?;
+    let presented = PRESENTED_ID.load(Relaxed);
+    let at = input_index(
+        submitted.make_contiguous(),
+        shown,
+        |n: &Noted| n.target,
+        |n: &Noted| n.id,
+        presented,
+    )?;
     let noted = submitted.remove(at)?;
     PRESENTED_ID.fetch_max(noted.id, Relaxed);
     if noted.slot != usize::MAX {
@@ -2809,19 +2826,26 @@ mod tests {
     fn an_input_is_paired_by_the_texture_that_is_shown() {
         struct Entry {
             target: usize,
+            id: u64,
         }
         let entries = [
-            Entry { target: 11 },
-            Entry { target: 22 },
-            Entry { target: 11 },
+            Entry { target: 11, id: 1 },
+            Entry { target: 22, id: 2 },
+            Entry { target: 11, id: 3 },
         ];
         let target = |e: &Entry| e.target;
-        assert_eq!(input_index(&entries, 22, target), Some(1));
-        assert_eq!(input_index(&entries, 11, target), Some(0));
+        let id = |e: &Entry| e.id;
+        assert_eq!(input_index(&entries, 22, target, id, 0), Some(1));
+        // A later present can consume an older texture; identity still wins.
+        assert_eq!(input_index(&entries, 11, target, id, 9), Some(0));
         // When the presented texture is not an upscaling output, submission
-        // order is the only pairing we have.
-        assert_eq!(input_index(&entries, 99, target), Some(0));
-        assert_eq!(input_index(&[], 11, target), None);
+        // order is the only pairing we have, but already-paired frames are
+        // never tagged twice.
+        assert_eq!(input_index(&entries, 99, target, id, 0), Some(0));
+        assert_eq!(input_index(&entries, 99, target, id, 1), Some(1));
+        assert_eq!(input_index(&entries, 99, target, id, 2), Some(2));
+        assert_eq!(input_index(&entries, 99, target, id, 3), None);
+        assert_eq!(input_index(&[], 11, target, id, 0), None);
     }
 
     #[test]

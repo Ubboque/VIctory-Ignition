@@ -87,6 +87,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "1"),
+    // Keep title-filled texture host copies for the normal 5 s instead of
+    // VRAM-room retention: on 16 GB hosts the copies take gigabytes of
+    // system RAM. Only copies nothing names are released, and they are
+    // remade from title memory on next use.
+    ("VICTORY_TEXTURE_KEEP", "0"),
     ("VICTORY_TEXTURE_STAGE_MS", "45"),
     ("VICTORY_EARLY_TEXTURES_MS", "20"),
     ("VICTORY_BAKE_TEXTURES_MS", "40"),
