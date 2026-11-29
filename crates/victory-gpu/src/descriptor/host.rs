@@ -2627,7 +2627,6 @@ impl HostHeap {
     /// Called from `heap_textures` each frame. Bounded: at most one
     /// publication per call.
     pub(crate) fn poll_pending_evictions(&self) {
-        use std::sync::atomic::Ordering::Relaxed;
         let mut pending = PENDING_EVICTIONS.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < pending.len() {
@@ -2748,21 +2747,23 @@ impl HostHeap {
             return false;
         };
         // Create a fence for completion tracking.
-        let Some(fence): Option<ID3D12Fence> = (unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }).ok() else {
+        let fence_opt: Option<ID3D12Fence> = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok();
+        let Some(fence) = fence_opt else {
             *self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(resource);
             crate::host::retire_resource(compact);
             return false;
         };
-        // Spawn a background thread to do the copy + signal.
+        // Spawn a background thread to do the async copy + fence completion.
         let orig_clone = resource.clone();
         let compact_clone = compact.clone();
         let fence_clone = fence.clone();
         std::thread::spawn(move || {
-            if copy_lowest_mip(&orig_clone, &compact_clone, orig_mip) {
-                let _ = unsafe { fence_clone.Signal(1) };
-            }
+            // copy_lowest_mip runs the copy on a copy queue and signals +
+            // waits on the caller's fence before returning.
+            let _ = copy_lowest_mip(&orig_clone, &compact_clone, orig_mip, &fence_clone);
         });
         // Store the pending eviction (descriptor not published yet).
+        tracing::info!(slot = index, "progressive mip: eviction queued (async copy)");
         let mut pending = PENDING_EVICTIONS.lock().unwrap_or_else(|e| e.into_inner());
         pending.push(PendingEviction {
             slot: index,
@@ -6114,13 +6115,15 @@ pub(crate) fn make_fallback_view(
 }
 
 /// Copies the lowest mip (subresource `orig_mip`) from `original` to
-/// subresource 0 of `compact`, waiting for completion. Returns `true` on
-/// success. Used by progressive mip residency to preserve valid texture
-/// data in the compact fallback resource.
+/// subresource 0 of `compact`, signalling and waiting on `fence` for
+/// completion. Returns `true` on success. Used by progressive mip
+/// residency to preserve valid texture data in the compact fallback
+/// resource (the caller owns the fence: an async copy signals it when done).
 pub(crate) fn copy_lowest_mip(
     original: &ID3D12Resource,
     compact: &ID3D12Resource,
     orig_mip: u32,
+    fence: &ID3D12Fence,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
@@ -6217,13 +6220,10 @@ pub(crate) fn copy_lowest_mip(
             unsafe { std::mem::transmute_copy(&list) }
         });
         queue.ExecuteCommandLists(&[Some(cmd_list)]);
-        // Wait for completion via fence.
-        let Some(fence): Option<ID3D12Fence> = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok() else {
-            return false;
-        };
+        // Wait for completion via the caller's fence.
         let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None);
         let Ok(event) = event else { return false };
-        if queue.Signal(&fence, 1).is_err() {
+        if queue.Signal(fence, 1).is_err() {
             let _ = windows::Win32::Foundation::CloseHandle(event);
             return false;
         }
