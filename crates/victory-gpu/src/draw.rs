@@ -3305,12 +3305,10 @@ impl State {
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
-            // LRU eviction: free one cold texture to make room instead of
-            // indefinitely deferring all new uploads (which leaves black
-            // patches on visible geometry). Fence-safe via reset_slots.
-            if host.evict_one_cold_texture(frame) {
-                room = crate::resource::room(memory);
-            }
+            // NOTE: LRU eviction with null fallback (evict_one_cold_texture)
+            // is implemented but not called here because nullifying descriptors
+            // creates black patches, which is unacceptable. Proper LRU with
+            // fallback mip levels is the next implementation stage.
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
