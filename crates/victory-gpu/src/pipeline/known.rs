@@ -229,6 +229,12 @@ pub fn keep_library() {
     super::library::save(true);
 }
 
+/// Whether the saved host pipeline library can be opened on this host. Used
+/// by the launcher before it writes a marker that says all caches are ready.
+pub fn library_blob_ok(dir: &Path) -> bool {
+    super::library::blob_ok(dir)
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether

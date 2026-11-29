@@ -1282,9 +1282,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // at best); all of them every 16 passes, because a view of a
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
+    let opened = std::time::Instant::now();
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    crate::stalls::observe("heap sweep lock wait", "the buffer sweep", opened.elapsed());
+    let picked = std::time::Instant::now();
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
+    let changed_count = changed.len();
     let spread = heap_spread();
     let round = if spread { heap_round() } else { HEAP_ROUND };
     let all = *passes == 0 || (*passes % round == 0 && !spread);
@@ -1302,10 +1306,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         changed
     };
     *passes += 1;
+    crate::stalls::observe(
+        "heap sweep choose slots",
+        &format!("{} slots, {} changed", slots.len(), changed_count),
+        picked.elapsed(),
+    );
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+    let viewing = std::time::Instant::now();
     let mut unordered = Vec::new();
     /// The title's heap, for the threads that look.
     struct Shared<'a>(&'a crate::descriptor::Heap);
@@ -1369,6 +1379,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
+    crate::stalls::observe(
+        "heap sweep look views",
+        &format!("{} slots in {} parts", slots.len(), parts.len()),
+        viewing.elapsed(),
+    );
+    let joining = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
@@ -1409,10 +1425,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
     }
     *unwatched = next_unwatched;
+    crate::stalls::observe(
+        "heap sweep collect spans",
+        &format!("{views} views, {} copies", spans.len()),
+        joining.elapsed(),
+    );
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
+    let holes = std::time::Instant::now();
     crate::watch::look_at_holes();
+    crate::stalls::observe("heap sweep stale holes", &format!("{} slots", slots.len()), holes.elapsed());
     let took = started.elapsed();
     // The old dense-city pass crossed seconds without any operation the
     // stall tracer watched. Attribute it here, after the sweep lock is gone

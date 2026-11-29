@@ -813,6 +813,11 @@ fn log_memory() {
             shared.saturating_sub(shared_used),
             mapped.saturating_sub(mapped_used),
         );
+        let [views, view_bytes] = crate::pool::view_cuts();
+        tracing::info!(
+            "exact title views cut from a block another copy already made: {views} views, {:.0} MB, rather than making a block of their own",
+            mb(view_bytes)
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

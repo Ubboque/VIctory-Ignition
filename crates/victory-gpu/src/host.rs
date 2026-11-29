@@ -11451,6 +11451,17 @@ impl Host {
     /// the common state (buffers move out of it implicitly).
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_with_block(size).map(|(buffer, data, _)| (buffer, data))
+    }
+
+    /// As [`Self::shared_buffer`], but also names the 64 MiB block a host copy
+    /// was cut from, so an exact view of its title memory can be cut from the
+    /// same backing allocation.
+    #[track_caller]
+    pub(crate) fn shared_buffer_with_block(
+        &self,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8, Option<crate::pool::SharedBlock>)> {
         let site = std::panic::Location::caller();
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -11514,7 +11525,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 crate::memtel::track(&buffer, crate::memtel::SHARED, size, site);
-                Some((buffer, data.cast()))
+                Some((buffer, data.cast(), None))
             }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");

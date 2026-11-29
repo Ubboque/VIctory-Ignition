@@ -18,6 +18,12 @@
 //! piece also waits for the submission the title may have put it in to
 //! finish, so a dense-city pass that takes seconds cannot hand its bytes to
 //! another buffer while the card still reads the first.
+//!
+//! An off-element buffer view used to make a host copy of its own, often
+//! thousands of them in one dense-city frame. Where its parent copy was cut
+//! from one of these blocks, the view is now another placed resource in that
+//! same block: one backing allocation, several coherent views. The view keeps
+//! the parent copy alive, and each piece still returns only on its own fence.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
@@ -42,6 +48,10 @@ const POOLS: usize = 4;
 /// from it: the memory line reports these beside live occupancy.
 static POOL_MADE: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
 static POOL_RELEASED: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
+/// Exact views cut from a block another host copy already made: count and
+/// bytes, separate from block creations, so the saving can be measured.
+static VIEW_CUT: AtomicU64 = AtomicU64::new(0);
+static VIEW_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -199,11 +209,20 @@ impl Ranges {
 }
 
 /// A part of a block.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Piece {
     block: usize,
     start: u64,
     len: u64,
+}
+
+/// The 64 MiB block behind a pooled host-copy buffer. An exact view of title
+/// memory can be cut from the same block instead of making another one: the
+/// bytes are separate placed resources, but there is one backing allocation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SharedBlock {
+    block: usize,
 }
 
 struct Block<B> {
@@ -504,7 +523,11 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
 
 /// A host copy of title memory (`SHARED`) cut from a block instead of made
 /// with a committed allocation of its own.
-pub(crate) fn shared(host: &crate::host::Host, bytes: u64, site: &'static std::panic::Location<'static>) -> Option<(ID3D12Resource, *mut u8)> {
+pub(crate) fn shared(
+    host: &crate::host::Host,
+    bytes: u64,
+    site: &'static std::panic::Location<'static>,
+) -> Option<(ID3D12Resource, *mut u8, Option<SharedBlock>)> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_CUSTOM,
         CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -523,6 +546,119 @@ pub(crate) fn shared(host: &crate::host::Host, bytes: u64, site: &'static std::p
     )
 }
 
+/// The 64 MiB block behind `resource`, when it is a pooled host copy. An
+/// exact view of title memory can be cut from that same block instead of
+/// making another one.
+pub(crate) fn shared_block(resource: &ID3D12Resource) -> Option<SharedBlock> {
+    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+    // The same layout as `Reclaim` (both are `repr(C)`), read back through the
+    // resource's private data. The block cannot go while this resource lives.
+    #[repr(C)]
+    struct Mirror {
+        methods: &'static [*const (); 3],
+        references: AtomicU32,
+        piece: Piece,
+        pool: u8,
+    }
+    let mut mirror = std::mem::MaybeUninit::<Mirror>::uninit();
+    let mut size = std::mem::size_of::<Mirror>() as u32;
+    // SAFETY: the buffer is ours, and the mirror has `Reclaim`'s layout.
+    unsafe {
+        resource.GetPrivateData(&KEY, &mut size, Some(mirror.as_mut_ptr().cast())).ok()?;
+    }
+    if size < std::mem::size_of::<Mirror>() as u32 {
+        return None;
+    }
+    // SAFETY: `GetPrivateData` filled the mirror.
+    let mirror = unsafe { mirror.assume_init() };
+    if mirror.pool != POOL_SHARED {
+        return None;
+    }
+    lock(&SHARED).blocks.get(mirror.piece.block).is_some().then_some(SharedBlock { block: mirror.piece.block })
+}
+
+/// An exact view's host copy cut from the block named by `backing`, not from
+/// a new allocation. The view's bytes start at its own placed resource, so
+/// descriptor `FirstElement` can stay zero as before; only the backing heap is
+/// shared. Pieces still wait for the submitting submission before reuse.
+#[track_caller]
+pub(crate) fn shared_in(
+    host: &crate::host::Host,
+    backing: SharedBlock,
+    bytes: u64,
+    site: &'static std::panic::Location<'static>,
+) -> Option<(ID3D12Resource, *mut u8)> {
+    if !on() || bytes == 0 || bytes > BLOCK / 2 {
+        return None;
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    // SAFETY: the buffer description just made.
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+    if info.SizeInBytes == u64::MAX || info.SizeInBytes > BLOCK / 2 {
+        return None;
+    }
+    let (piece, heap, again) = {
+        let mut pool = lock(&SHARED);
+        let block = pool.blocks.get_mut(backing.block)?.as_mut()?;
+        let start = block.free.take(info.SizeInBytes, info.Alignment.max(1))?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + info.SizeInBytes);
+        (Piece { block: backing.block, start, len: info.SizeInBytes }, block.memory.clone(), again)
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the block lives while its owner lives.
+    let result = unsafe {
+        host.device.CreatePlacedResource(
+            &heap,
+            piece.start,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    };
+    let buffer = match (result, buffer) {
+        (Ok(()), Some(buffer)) => buffer,
+        _ => {
+            lock(&SHARED).give(piece, now());
+            return None;
+        }
+    };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a live, mapped, CPU-visible resource.
+    if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+        tracing::warn!(error = %e, "no mapping of an exact view cut from a block");
+        lock(&SHARED).give(piece, now());
+        return None;
+    }
+    if again {
+        // SAFETY: the piece is ours alone until its fence-complete return.
+        unsafe { std::ptr::write_bytes(data, 0, info.SizeInBytes as usize) };
+    }
+    crate::memtel::track(&buffer, crate::memtel::SHARED, bytes, site);
+    give_buffer_back_with(&buffer, piece, POOL_SHARED);
+    VIEW_CUT.fetch_add(1, Ordering::Relaxed);
+    VIEW_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::book::made(&buffer, || "an exact title view cut from a block".into());
+    Some((buffer, data.cast()))
+}
+
+/// Exact views cut from an existing host-copy block: count and bytes.
+pub(crate) fn view_cuts() -> [u64; 2] {
+    [VIEW_CUT.load(Ordering::Relaxed), VIEW_BYTES.load(Ordering::Relaxed)]
+}
+
 /// A mapped window of title memory in the card's memory (`GPU_UPLOAD`) cut
 /// from a block instead of made with a committed allocation of its own.
 pub(crate) fn mapped(host: &crate::host::Host, bytes: u64, written: bool, site: &'static std::panic::Location<'static>) -> Option<(ID3D12Resource, *mut u8)> {
@@ -534,7 +670,7 @@ pub(crate) fn mapped(host: &crate::host::Host, bytes: u64, written: bool, site: 
         ..Default::default()
     };
     let flags = if written { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
-    host_buffer(
+    let (buffer, data, _) = host_buffer(
         host,
         bytes,
         heap,
@@ -543,7 +679,8 @@ pub(crate) fn mapped(host: &crate::host::Host, bytes: u64, written: bool, site: 
         POOL_MAPPED,
         &MAPPED,
         site,
-    )
+    )?;
+    Some((buffer, data))
 }
 
 fn host_buffer(
@@ -555,7 +692,7 @@ fn host_buffer(
     pool_kind: u8,
     pool: &'static Mutex<Pool<ID3D12Heap>>,
     site: &'static std::panic::Location<'static>,
-) -> Option<(ID3D12Resource, *mut u8)> {
+) -> Option<(ID3D12Resource, *mut u8, Option<SharedBlock>)> {
     if !on() || bytes == 0 || bytes > BLOCK / 2 {
         return None;
     }
@@ -638,7 +775,8 @@ fn host_buffer(
     give_buffer_back_with(&buffer, piece, pool_kind);
     #[cfg(feature = "diagnostics")]
     crate::book::made(&buffer, || "a title-memory buffer cut from a block".into());
-    Some((buffer, data.cast()))
+    let backing = (pool_kind == POOL_SHARED).then_some(SharedBlock { block: piece.block });
+    Some((buffer, data.cast(), backing))
 }
 
 /// An object the host texture holds and releases when it goes: its piece
@@ -1197,7 +1335,7 @@ mod tests {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         let mut held: Vec<ID3D12Resource> = Vec::new();
         for _ in 0..256 {
-            let (buffer, data) = shared(host, 4096, site).expect("a host copy cut from a block");
+            let (buffer, data, _) = shared(host, 4096, site).expect("a host copy cut from a block");
             // SAFETY: a mapped piece of 4096 bytes, ours alone while held.
             unsafe { std::ptr::write_bytes(data, 0x5a, 4096) };
             // SAFETY: a live buffer.
@@ -1220,6 +1358,43 @@ mod tests {
         for pair in ranges.windows(2) {
             assert!(pair[0].1 <= pair[1].0, "two live pooled buffers overlap");
         }
+        // SAFETY: plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// Exact views cut from a host copy's block must not overlap it or each
+    /// other. They are separate placed resources; the heap is what is shared.
+    #[test]
+    fn exact_views_cut_from_a_block_have_disjoint_addresses() {
+        let Some(host) = crate::host::host() else { return };
+        if !on() {
+            return;
+        }
+        let site = std::panic::Location::caller();
+        let (parent, _, Some(block)) = shared(host, 64 << 10, site).expect("a host copy cut from a block") else {
+            panic!("the host copy did not name its block");
+        };
+        let before = view_cuts();
+        let mut ranges = Vec::new();
+        // SAFETY: a live buffer.
+        let at = unsafe { parent.GetGPUVirtualAddress() };
+        ranges.push((at, at + (64 << 10)));
+        let mut held = vec![parent];
+        for _ in 0..64 {
+            let (buffer, data) = shared_in(host, block, 4096, site).expect("an exact view cut from the block");
+            // SAFETY: a mapped piece of 4096 bytes, ours alone while held.
+            unsafe { std::ptr::write_bytes(data, 0x5a, 4096) };
+            // SAFETY: a live buffer.
+            let at = unsafe { buffer.GetGPUVirtualAddress() };
+            ranges.push((at, at + 4096));
+            held.push(buffer);
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "an exact view overlaps a live host copy");
+        }
+        let after = view_cuts();
+        assert!(after[0] >= before[0] + 64, "the views must be counted as cut from a block");
         // SAFETY: plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }

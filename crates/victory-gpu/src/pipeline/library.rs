@@ -550,6 +550,21 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     })
 }
 
+/// Whether the saved library blob is accepted by this adapter and driver. A
+/// file that exists but is rejected starts an empty library in `open`, so a
+/// launcher's readiness marker must not trust its presence alone.
+pub(crate) fn blob_ok(dir: &std::path::Path) -> bool {
+    let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+        return false;
+    };
+    let blob = Blob::of(dir);
+    if blob.bytes().is_empty() {
+        return false;
+    }
+    // SAFETY: the bytes outlive this call; we keep no library from them.
+    unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(blob.bytes()).is_ok() }
+}
+
 /// A pipeline's name in the library: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {

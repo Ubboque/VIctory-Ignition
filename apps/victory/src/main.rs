@@ -295,11 +295,17 @@ fn main() -> Result<()> {
         };
         // The launcher checks the caches itself and builds what is missing;
         // `--preload`, F1's restart, and an explicit rebuild still ask for it.
-        let preload = asked || rebuild || !play::pipelines_ready(options);
+        // The check is after `prepare` so it sees this start's settings, not
+        // variables a parent process happened to leave behind.
+        let attempt = if bare { play::note_launch_attempt() } else { None };
         let done = play::prepare(options).and_then(|ready| {
+            let preload = asked || rebuild || !play::pipelines_ready(options);
             if preload && play::preload(&ready.exe) {
                 if let Err(e) = play::mark_pipelines_ready(options) {
                     eprintln!("Could not mark the pipeline caches ready: {e:#}");
+                    if let Ok(state) = warm::cache_state() {
+                        eprintln!("The cache check says {}", state.describe());
+                    }
                 }
             }
             victory_core::logging::init("info");
@@ -308,6 +314,7 @@ fn main() -> Result<()> {
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
         });
+        play::finish_launch_attempt(attempt.as_deref(), done.is_ok());
         if let Err(e) = &done
             && bare
         {

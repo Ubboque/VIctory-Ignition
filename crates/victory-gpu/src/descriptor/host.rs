@@ -1768,7 +1768,7 @@ fn view_home(
     if !off_elements(offset, stride, raw, element) {
         return shadow;
     }
-    crate::shadow::exact(start, len).unwrap_or(shadow)
+    crate::shadow::exact(start, len, Some(&shadow)).unwrap_or(shadow)
 }
 
 /// For device-removed reports: what the slots of the title's view heap that

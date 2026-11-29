@@ -105,6 +105,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// The 64 MiB block this copy was cut from, when it was pooled. An exact
+    /// view of its title memory can be cut from that same block.
+    shared_block: Option<crate::pool::SharedBlock>,
+    /// The copy whose block an exact view was cut from. Holding it keeps the
+    /// backing heap alive for as long as the view's placed resource exists.
+    parent: Option<Arc<Shadow>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3358,7 +3364,28 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            shared_block: None,
+            parent: None,
         }
+    }
+
+    /// Names the pooled block this copy was cut from, for its exact views.
+    fn on_block(mut self, block: Option<crate::pool::SharedBlock>) -> Self {
+        self.shared_block = block;
+        self
+    }
+
+    /// Makes an exact view hold the copy whose block its bytes share. The
+    /// parent is an owner, not a second backing: its block lives while the
+    /// view's placed resource can still be named by a list.
+    fn viewed_from(mut self, parent: &Arc<Self>) -> Self {
+        self.parent = Some(parent.clone());
+        self
+    }
+
+    /// The block shared by this copy and the exact views cut from it.
+    pub(crate) fn shared_block(&self) -> Option<crate::pool::SharedBlock> {
+        self.shared_block
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -5464,7 +5491,7 @@ fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        let (buffer, data, block) = host()?.shared_buffer_with_block(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -5504,7 +5531,7 @@ fn lookup_inner(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 "buffer copied to the host"
             );
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len).on_block(block);
         shadow.card = card;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
@@ -5796,7 +5823,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let (buffer, data, block) = host()?.shared_buffer_with_block(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -5823,7 +5850,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         len,
         "loose memory copied to the host"
     );
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len).on_block(block);
     shadow.window = true;
     shadow.card = card;
     let shadow = Arc::new(shadow);
@@ -5855,11 +5882,14 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// own bytes, as here).
 ///
 /// The copy is brought up to date and written back like any other (a list
-/// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
+/// refreshes the copy its view's slot shows, `buffer_copy`). Its bytes are a
+/// placed resource of their own, so the view still begins at element zero;
+/// where the view came from a host copy in a reusable block, the resource is
+/// cut from that same 64 MiB block instead of making another one. Kept by
 /// (start, bytes) for as long as a list or a slot holds it; of the others,
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
-pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+pub(crate) fn exact(address: u64, len: u64, parent: Option<&Arc<Shadow>>) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;
@@ -5886,11 +5916,26 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let bytes = len.next_multiple_of(256);
+    // The view is its own resource: its first byte is element zero, as before.
+    // Only the 64 MiB allocation is shared with the copy the view came from.
+    // Holding that copy keeps the block alive until this resource can no
+    // longer be named by a list or descriptor slot.
+    let in_block = parent
+        .and_then(|parent| parent.shared_block().or_else(|| crate::pool::shared_block(&parent.buffer)))
+        .and_then(|block| crate::pool::shared_in(host()?, block, bytes, std::panic::Location::caller()));
+    let (buffer, data) = match in_block {
+        Some(made) => made,
+        None => host()?.shared_buffer(bytes)?,
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut view = Shadow::new(buffer, data, gpu, address, len);
+    if let Some(parent) = parent {
+        view = view.viewed_from(parent);
+    }
+    let shadow = Arc::new(view);
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);

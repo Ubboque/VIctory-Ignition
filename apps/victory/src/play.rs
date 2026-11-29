@@ -166,8 +166,24 @@ const KEPT: &[&str] = &[
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
 
+const CONSOLES: [&str; 2] = ["series-s", "series-x"];
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
+const FG_AMOUNTS: [&str; 6] = ["0", "2", "3", "4", "5", "6"];
+const FPS_CAPS: [&str; 3] = ["30", "60", "1000"];
+const ON_OFF: [&str; 2] = ["0", "1"];
+const GRAPHICS_MODE: &str = "VICTORY_MENU_MODE";
+const MODES: [&str; 4] = ["quality", "balanced", "performance", "dog shit"];
+/// The only visual settings Dog Shit changes beyond the low render profile.
+/// These are ordinary supported rendering settings, not shader or geometry
+/// omissions: no pass is skipped and nothing is left uninitialised.
+const DOG_QUALITY: [(&str, &str); 5] = [
+    ("VICTORY_AMBIENT", "0.2"),
+    ("VICTORY_AMBIENT_AIR", "0.2"),
+    ("VICTORY_AMBIENT_SPECULAR", "0"),
+    ("VICTORY_AMBIENT_REFLECT", "0"),
+    ("VICTORY_REFLECT_SCREEN", "0"),
+];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -393,6 +409,265 @@ impl HardwareProfile {
     fn default_pipeline_workers(self) -> Option<&'static str> {
         (self.logical_cores <= 12).then_some("5")
     }
+}
+
+/// What the launcher can say about the machine it is on. Kept separate from
+/// `HardwareProfile`, which is copied into the normal play path and only needs
+/// cheap, already-known facts.
+#[cfg(windows)]
+struct HostHardware {
+    cpu: String,
+    gpu: String,
+    ram_gb: f64,
+    vram_gb: f64,
+    dlss_framegen: bool,
+}
+
+#[cfg(windows)]
+impl HostHardware {
+    fn detect() -> Self {
+        let gpu = victory_hle::streamline::adapter_info();
+        let name = gpu.as_ref().map(|g| g.0.clone()).or_else(|| victory_hle::streamline::adapter_name()).unwrap_or_else(|| "unknown GPU".to_owned());
+        Self {
+            cpu: cpu_name().unwrap_or_else(|| "unknown CPU".to_owned()),
+            vram_gb: gpu.as_ref().map_or(0.0, |g| g.1 as f64 / (1 << 30) as f64),
+            dlss_framegen: victory_hle::streamline::dlss_framegen_card(&name),
+            gpu: name,
+            ram_gb: total_ram_gb().unwrap_or(0.0),
+        }
+    }
+
+    /// Ignition AutoTune: recommend one of the four modes. Small cards, weak
+    /// CPUs or cards without DLSS frame generation get Performance; stronger
+    /// machines get Quality. Every mode stays at 30 native frames with 2x
+    /// generation, so this never changes frame pacing or fakes native FPS.
+    fn recommend_mode(&self, logical_cores: usize) -> &'static str {
+        let small = self.vram_gb > 0.0 && self.vram_gb < 12.0
+            || self.ram_gb > 0.0 && self.ram_gb < 24.0
+            || logical_cores <= 12
+            || !self.dlss_framegen;
+        if small { "performance" } else { "quality" }
+    }
+}
+
+#[cfg(windows)]
+fn cpu_name() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let path = wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+    let value = wide("ProcessorNameString");
+    // SAFETY: registry queries with our own key and buffers.
+    unsafe {
+        let mut key: *mut std::ffi::c_void = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return None;
+        }
+        let mut bytes = 0u32;
+        let query = RegQueryValueExW(key, value.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes);
+        if query != 0 || bytes == 0 {
+            let _ = RegCloseKey(key);
+            return None;
+        }
+        let mut buf = vec![0u16; bytes as usize / 2 + 1];
+        let mut len = bytes;
+        let ok = RegQueryValueExW(key, value.as_ptr(), std::ptr::null(), std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) == 0;
+        let _ = RegCloseKey(key);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize / 2]).trim().to_owned())
+    }
+}
+
+#[cfg(windows)]
+fn total_ram_gb() -> Option<f64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: one zeroed structure, with its length set before the call.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys as f64 / (1 << 30) as f64)
+    }
+}
+
+/// One of the values the launcher knows how to show and cycle.
+fn supported(values: &[&str], value: &str) -> bool {
+    values.contains(&value)
+}
+
+fn keep_or(menu: &mut Vec<(String, String)>, key: &str, values: &[&str], default: &str, notes: &mut Vec<String>) {
+    let got = menu_get(menu, key, default);
+    if !supported(values, &got) {
+        notes.push(format!("{key}={got} was not supported; using {default}"));
+        menu_set(menu, key, default);
+    }
+}
+
+/// Makes a saved menu safe to show and to apply. The F1 menu and hand-edited
+/// settings files can hold values this launcher cannot cycle or explain; the
+/// normal play path filters most of them already, but the launcher must not
+/// display a choice that is not the one that will be used.
+fn sanitize_menu(menu: &mut Vec<(String, String)>, o: &Play, hardware: HardwareProfile, notes: &mut Vec<String>) {
+    keep_or(menu, "VICTORY_MENU_CONSOLE", &CONSOLES, if o.series_s { "series-s" } else { "series-x" }, notes);
+    keep_or(menu, "VICTORY_MENU_RES", &RESOLUTIONS, &o.res, notes);
+    keep_or(
+        menu,
+        "VICTORY_MENU_DLSS",
+        &DLSS_MODES,
+        o.dlss.as_deref().unwrap_or_else(|| hardware.default_dlss()),
+        notes,
+    );
+    // An older menu wrote 1 for 2x; play already reads it that way.
+    if menu_get(menu, "VICTORY_MENU_FRAMEGEN", "") == "1" {
+        menu_set(menu, "VICTORY_MENU_FRAMEGEN", "2");
+    }
+    keep_or(
+        menu,
+        "VICTORY_MENU_FRAMEGEN",
+        &FG_AMOUNTS,
+        &o.framegen.unwrap_or(2).to_string(),
+        notes,
+    );
+    keep_or(menu, "VICTORY_MENU_FG_TYPE", &FG_TYPES, &o.fg_type, notes);
+    let fps = menu_get(menu, "VICTORY_MENU_FPS", "");
+    let fps_ok = fps.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n));
+    if !fps_ok {
+        let default = o.fps.unwrap_or_else(|| hardware.default_fps()).to_string();
+        notes.push(format!("VICTORY_MENU_FPS={fps} was not supported; using {default}"));
+        menu_set(menu, "VICTORY_MENU_FPS", &default);
+    }
+    keep_or(menu, "VICTORY_MENU_DIAGNOSTICS", &ON_OFF, "0", notes);
+    if menu_get(menu, GRAPHICS_MODE, "").is_empty() {
+        menu_set(menu, GRAPHICS_MODE, "balanced");
+    }
+    keep_or(menu, GRAPHICS_MODE, &MODES, "balanced", notes);
+}
+
+/// A short identity for the choices that can make a start fail. Failure
+/// counting is per set of choices: changing one gives a fresh attempt.
+fn menu_signature(menu: &[(String, String)]) -> String {
+    let mut entries: Vec<&(String, String)> = menu.iter().filter(|(k, _)| k.starts_with("VICTORY_MENU_")).collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut hash = blake3::Hasher::new();
+    for (key, value) in entries {
+        hash.update(key.as_bytes());
+        hash.update(b"=");
+        hash.update(value.as_bytes());
+        hash.update(b"\n");
+    }
+    hash.finalize().to_hex().to_string()[..16].to_owned()
+}
+
+fn launch_state_file() -> Option<PathBuf> {
+    home().ok().map(|h| h.join("launch-state.txt"))
+}
+
+fn read_launch_state() -> Option<(String, u64)> {
+    let text = std::fs::read_to_string(launch_state_file()?).ok()?;
+    let signature = text.lines().find_map(|l| l.strip_prefix("signature="))?.trim().to_owned();
+    let count = text
+        .lines()
+        .find_map(|l| l.strip_prefix("count="))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    Some((signature, count))
+}
+
+fn write_launch_state(signature: &str, count: u64) -> Result<()> {
+    let path = launch_state_file().context("no place for the launch state")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::write(&path, format!("signature={signature}\ncount={count}\n"))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Marks a start as pending. The launcher calls this only for a double-click;
+/// F1's own restart is a continuation, not a fresh set of choices to judge.
+pub(crate) fn note_launch_attempt() -> Option<String> {
+    let menu = parse_menu(&std::fs::read_to_string(menu_file().ok()?).unwrap_or_default());
+    let signature = menu_signature(&menu);
+    let count = read_launch_state().filter(|(s, _)| *s == signature).map_or(0, |(_, n)| n);
+    let _ = write_launch_state(&signature, count);
+    Some(signature)
+}
+
+/// A start that returned an error is a failed start. A start that ran to a
+/// clean exit clears the count.
+pub(crate) fn finish_launch_attempt(signature: Option<&str>, ok: bool) {
+    let Some(signature) = signature else { return };
+    if ok {
+        if let Some(path) = launch_state_file() {
+            let _ = std::fs::remove_file(path);
+        }
+        return;
+    }
+    let count = read_launch_state().filter(|(s, _)| *s == signature).map_or(0, |(_, n)| n);
+    let _ = write_launch_state(signature, count + 1);
+}
+
+/// How many starts with the current choices ended in an error.
+pub(crate) fn recent_failures() -> u32 {
+    let Ok(file) = menu_file() else { return 0 };
+    let Ok(text) = std::fs::read_to_string(file) else { return 0 };
+    let menu = parse_menu(&text);
+    let signature = menu_signature(&menu);
+    read_launch_state()
+        .filter(|(s, _)| *s == signature)
+        .map_or(0, |(_, n)| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// Removes Dog Shit's visual cuts so the other three modes keep their normal
+/// lighting. Empty values are unset by `settings`, restoring the defaults.
+fn clear_dog_quality(menu: &mut Vec<(String, String)>) {
+    for (key, _) in DOG_QUALITY {
+        menu_set(menu, key, "");
+    }
+}
+
+/// Applies one of the four graphics modes. Only supported rendering choices
+/// are changed; no pass, shader or piece of geometry is skipped.
+fn apply_mode(menu: &mut Vec<(String, String)>, mode: &str, dlss_framegen: bool) {
+    let (console, res, dlss) = match mode {
+        "quality" => ("series-x", "1440", "quality"),
+        "balanced" => ("series-x", "1080to1440", "balanced"),
+        "performance" | "dog shit" => ("series-s", "1080to1440", "performance"),
+        _ => ("series-x", "1080to1440", "balanced"),
+    };
+    let fg = if dlss_framegen { "auto" } else { "fsr" };
+    for (key, value) in [
+        (GRAPHICS_MODE, mode),
+        ("VICTORY_MENU_CONSOLE", console),
+        ("VICTORY_MENU_RES", res),
+        ("VICTORY_MENU_DLSS", dlss),
+        ("VICTORY_MENU_FRAMEGEN", "2"),
+        ("VICTORY_MENU_FG_TYPE", fg),
+        ("VICTORY_MENU_FPS", "30"),
+    ] {
+        menu_set(menu, key, value);
+    }
+    if mode == "dog shit" {
+        for (key, value) in DOG_QUALITY {
+            menu_set(menu, key, value);
+        }
+    } else {
+        clear_dog_quality(menu);
+    }
+}
+
+/// The known-good Series S / 1080-to-1440 / 2x FSR / 30 FPS profile.
+fn safe_menu(menu: &mut Vec<(String, String)>) {
+    apply_mode(menu, "performance", false);
+    menu_set(menu, "VICTORY_MENU_DIAGNOSTICS", "0");
+}
+
+/// A yes/no answer in the launcher. No answer, as with a closed window, is no.
+#[cfg(windows)]
+fn ask_yes(question: &str) -> bool {
+    use std::io::Write;
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok_and(|_| answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes"))
 }
 
 /// The settings of a start and whether it is the Series S profile: the
@@ -928,41 +1203,48 @@ fn pipeline_mark(home: &Path, menu: &[(String, String)], extra: &[String]) -> Op
     Some(home.join("pipelines-ready").join(&hash.as_str()[..16]))
 }
 
-/// Marks the caches as ready after a preload that ended well. Also used to
-/// adopt caches made by an earlier run, before the launcher existed.
+/// Marks the caches as ready only when their files prove every required
+/// pipeline is there. A marker written after a preload that merely exited well
+/// is not evidence: the warm lists record whether a pipeline was really made.
 pub(crate) fn mark_pipelines_ready(o: &Play) -> Result<()> {
+    let state = crate::warm::cache_state()?;
+    anyhow::ensure!(state.complete(), "pipeline caches are incomplete: {}", state.describe());
     let home = home()?;
     let menu = parse_menu(&std::fs::read_to_string(menu_file()?).unwrap_or_default());
     let mark = pipeline_mark(&home, &menu, o.pipeline_extra()).context("no place for the pipeline marker")?;
     std::fs::create_dir_all(mark.parent().context("no parent for the pipeline marker")?)?;
-    std::fs::write(&mark, b"shaders translated and pipelines made\r\n")?;
+    std::fs::write(&mark, state.text())?;
     Ok(())
 }
 
 /// Whether the shader translations and host pipelines are already there for
-/// these settings. A run made the caches before there was a launcher, so the
-/// cache files themselves count even where the marker is missing.
+/// these settings. The marker is only a record of a check we repeat: if a cache
+/// file changed, a driver changed, or a stale marker was copied in, it is
+/// removed and the preload is asked for again.
 pub(crate) fn pipelines_ready(o: &Play) -> bool {
+    let state = match crate::warm::cache_state() {
+        Ok(state) => state,
+        Err(_) => return false,
+    };
     let Ok(home) = home() else { return false };
     let Ok(menu_file) = menu_file() else { return false };
     let menu = parse_menu(&std::fs::read_to_string(menu_file).unwrap_or_default());
     let Some(mark) = pipeline_mark(&home, &menu, o.pipeline_extra()) else { return false };
-    let Ok(cfg) = victory_core::Config::load() else { return false };
-    let Ok(shaders) = cfg.cache_subdir("shaders") else { return false };
-    let dir = shaders.with_file_name("pipelines");
-    let made = dir.join("warm-done.txt").is_file()
-        || dir.join("known-pipelines.bin").is_file()
-        || dir.join("host-pipelines.bin").is_file();
-    if !made {
+    if !state.complete() {
+        let _ = std::fs::remove_file(&mark);
         return false;
     }
-    if mark.is_file() {
+    let text = state.text();
+    if std::fs::read_to_string(&mark).unwrap_or_default() == text {
         return true;
     }
-    // Caches from an earlier run: keep them, and do not ask for a preload at
-    // every start just because the marker was added later.
-    let _ = mark_pipelines_ready(o);
-    true
+    // Complete caches from before this marker existed (or from an older
+    // launcher): adopt them, but only with the counts just proved.
+    let Some(parent) = mark.parent() else { return false };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    std::fs::write(&mark, text).is_ok()
 }
 
 /// What a start needs once its settings are in the environment.
@@ -1084,6 +1366,22 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
+    // Launcher diagnostics: one folder per start, with a timer log, the on-screen
+    // line and a sampled stack profile. Plain release builds have all three.
+    if menu_get(&menu, "VICTORY_MENU_DIAGNOSTICS", "0") == "1" {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let dir = home.join("diagnostics").join(format!("{}-{}", stamp(now), std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            println!("Diagnostics: could not make {}: {e:#}", dir.display());
+        } else {
+            let profile = dir.join("profile.txt");
+            let _ = std::fs::write(dir.join("README.txt"), "VICTORY_TIMER_LOG=1, VICTORY_FPS_LINE=1 and VICTORY_PROFILE are on for this start. The normal play log is under logs/.\r\n");
+            s.insert("VICTORY_TIMER_LOG".to_owned(), "1".to_owned());
+            s.insert("VICTORY_FPS_LINE".to_owned(), "1".to_owned());
+            s.insert("VICTORY_PROFILE".to_owned(), format!("60,300,50,{}", profile.display()));
+            println!("Diagnostics: {} (timers, FPS line, 60-300 s stack profile)", dir.display());
+        }
+    }
 
     let leftover: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
@@ -1121,35 +1419,28 @@ pub(crate) fn show_launcher(o: &mut Play) -> Result<LauncherAction> {
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let file = menu_file()?;
     let mut menu = parse_menu(&std::fs::read_to_string(&file).unwrap_or_default());
+    let mut notes = Vec::new();
     fn get(menu: &[(String, String)], key: &str) -> String {
         menu_get(menu, key, "")
     }
 
+    let host = HostHardware::detect();
+    let hardware = HardwareProfile::detect(Some(host.gpu.as_str()));
+    sanitize_menu(&mut menu, o, hardware, &mut notes);
     let beside = here.join(GAME);
     let default_game = o.exe.clone().unwrap_or_else(|| if beside.is_file() { beside } else { PathBuf::from(GAME) });
     let saved_game = get(&menu, "VICTORY_MENU_GAME");
     let mut game = if saved_game.is_empty() { default_game } else { PathBuf::from(saved_game) };
     menu_set(&mut menu, "VICTORY_MENU_GAME", &game.to_string_lossy());
 
-    let card = victory_hle::streamline::adapter_name();
-    let hardware = HardwareProfile::detect(card.as_deref());
-    if get(&menu, "VICTORY_MENU_CONSOLE").is_empty() {
-        menu_set(&mut menu, "VICTORY_MENU_CONSOLE", if o.series_s { "series-s" } else { "series-x" });
-    }
-    if get(&menu, "VICTORY_MENU_RES").is_empty() {
-        menu_set(&mut menu, "VICTORY_MENU_RES", &o.res);
-    }
-    if get(&menu, "VICTORY_MENU_DLSS").is_empty() {
-        menu_set(&mut menu, "VICTORY_MENU_DLSS", o.dlss.as_deref().unwrap_or_else(|| hardware.default_dlss()));
-    }
-    if get(&menu, "VICTORY_MENU_FRAMEGEN").is_empty() {
-        menu_set(&mut menu, "VICTORY_MENU_FRAMEGEN", &o.framegen.unwrap_or(2).to_string());
-    }
-    if get(&menu, "VICTORY_MENU_FG_TYPE").is_empty() {
-        menu_set(&mut menu, "VICTORY_MENU_FG_TYPE", &o.fg_type);
-    }
-    if get(&menu, "VICTORY_MENU_FPS").is_empty() {
-        menu_set(&mut menu, "VICTORY_MENU_FPS", &o.fps.unwrap_or_else(|| hardware.default_fps()).to_string());
+    let failures = recent_failures();
+    if failures >= 2 {
+        println!("The last {failures} starts with these settings ended in an error.");
+        if ask_yes("Restore the known-good Series S / 1080-to-1440 / 2x FSR / 30 FPS settings?") {
+            safe_menu(&mut menu);
+            notes.push("restored the safe settings after repeated startup failures".to_owned());
+            save_menu(&file, &menu)?;
+        }
     }
 
     let mut rebuild = false;
@@ -1160,9 +1451,27 @@ pub(crate) fn show_launcher(o: &mut Play) -> Result<LauncherAction> {
         let fps = get(&menu, "VICTORY_MENU_FPS");
         let fps = if fps == "1000" { "uncapped".to_owned() } else { fps };
         let ready = if rebuild { "will rebuild" } else if pipelines_ready(o) { "ready" } else { "missing; will build before the game" };
+        let mode = get(&menu, GRAPHICS_MODE);
+        let mode_label = match mode.as_str() {
+            "quality" => "Quality",
+            "balanced" => "Balanced",
+            "performance" => "Performance",
+            "dog shit" => "Dog Shit",
+            other => other,
+        };
         println!();
+        println!("Hardware: {} ({} logical CPUs), {:.1} GB RAM", host.cpu, hardware.logical_cores, host.ram_gb);
+        println!("          {} with {:.1} GB dedicated VRAM", host.gpu, host.vram_gb);
+        println!(
+            "Ignition AutoTune: {} (30 native / 2x displayed)",
+            host.recommend_mode(hardware.logical_cores)
+        );
+        for note in &notes {
+            println!("Note: {note}");
+        }
         println!("VIctory launcher  (1 start, Q quit)");
         println!("  1  Start");
+        println!("  M  Graphics mode: {mode_label}");
         println!("  2  Xbox console: {console}");
         println!("  3  Resolution: {}", get(&menu, "VICTORY_MENU_RES"));
         println!("  4  Upscaling: {}", get(&menu, "VICTORY_MENU_DLSS"));
@@ -1171,6 +1480,9 @@ pub(crate) fn show_launcher(o: &mut Play) -> Result<LauncherAction> {
         println!("  7  FPS cap: {fps}");
         println!("  8  Game: {} ({})", game.display(), if game.is_file() { "found" } else { "not found" });
         println!("  9  Rebuild pipelines: {}", if rebuild { "on" } else { "off" });
+        println!("  T  Apply Ignition AutoTune recommendation");
+        println!("  R  Restore safe settings");
+        println!("  D  Diagnostics: {}", if get(&menu, "VICTORY_MENU_DIAGNOSTICS") == "1" { "on" } else { "off" });
         println!("Pipelines: {ready}");
         print!("Choice: ");
         let _ = std::io::stdout().flush();
@@ -1178,11 +1490,17 @@ pub(crate) fn show_launcher(o: &mut Play) -> Result<LauncherAction> {
         if std::io::stdin().read_line(&mut answer)? == 0 {
             return Ok(LauncherAction::Quit);
         }
-        match answer.trim() {
-            "" | "1" => break,
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "" | "1" => {
+                if !game.is_file() {
+                    println!("No game at {}. Use 8 to name game_scarlett_master.exe.", game.display());
+                    continue;
+                }
+                break;
+            }
             "2" => {
                 let now = get(&menu, "VICTORY_MENU_CONSOLE");
-                let next = next_value(&["series-s", "series-x"], &now).to_owned();
+                let next = next_value(&CONSOLES, &now).to_owned();
                 menu_set(&mut menu, "VICTORY_MENU_CONSOLE", &next);
             }
             "3" => {
@@ -1202,12 +1520,12 @@ pub(crate) fn show_launcher(o: &mut Play) -> Result<LauncherAction> {
             }
             "6" => {
                 let now = get(&menu, "VICTORY_MENU_FRAMEGEN");
-                let next = next_value(&["0", "2", "3", "4", "5", "6"], &now).to_owned();
+                let next = next_value(&FG_AMOUNTS, &now).to_owned();
                 menu_set(&mut menu, "VICTORY_MENU_FRAMEGEN", &next);
             }
             "7" => {
                 let now = get(&menu, "VICTORY_MENU_FPS");
-                let next = next_value(&["30", "60", "1000"], &now).to_owned();
+                let next = next_value(&FPS_CAPS, &now).to_owned();
                 menu_set(&mut menu, "VICTORY_MENU_FPS", &next);
             }
             "8" => {
@@ -1220,11 +1538,33 @@ pub(crate) fn show_launcher(o: &mut Play) -> Result<LauncherAction> {
                 let path = path.trim();
                 if !path.is_empty() {
                     game = PathBuf::from(path.trim_matches('"'));
+                    if !game.is_file() {
+                        println!("No game there; it must be an existing game_scarlett_master.exe.");
+                    }
                     menu_set(&mut menu, "VICTORY_MENU_GAME", &game.to_string_lossy());
                 }
             }
             "9" => rebuild = !rebuild,
-            "q" | "Q" => return Ok(LauncherAction::Quit),
+            "m" => {
+                let now = get(&menu, GRAPHICS_MODE);
+                let next = next_value(&MODES, &now).to_owned();
+                apply_mode(&mut menu, &next, host.dlss_framegen);
+                notes.push(format!("applied {next} mode"));
+            }
+            "t" => {
+                let mode = host.recommend_mode(hardware.logical_cores);
+                apply_mode(&mut menu, mode, host.dlss_framegen);
+                notes.push(format!("applied Ignition AutoTune: {mode}"));
+            }
+            "r" => {
+                safe_menu(&mut menu);
+                notes.push("restored the safe settings (Performance mode)".to_owned());
+            }
+            "d" => {
+                let next = next_value(&ON_OFF, &get(&menu, "VICTORY_MENU_DIAGNOSTICS")).to_owned();
+                menu_set(&mut menu, "VICTORY_MENU_DIAGNOSTICS", &next);
+            }
+            "q" => return Ok(LauncherAction::Quit),
             other => println!("No choice {other:?}."),
         }
         save_menu(&file, &menu)?;
@@ -1453,7 +1793,76 @@ mod tests {
         assert_eq!(next_value(&RESOLUTIONS, "1440"), "1080to1440");
         assert_eq!(next_value(&DLSS_MODES, "performance"), "off");
         assert_eq!(next_value(&FG_TYPES, "fsr"), "auto");
-        assert_eq!(next_value(&["30", "60", "1000"], "60"), "1000");
+        assert_eq!(next_value(&FG_AMOUNTS, "2"), "3");
+        assert_eq!(next_value(&FPS_CAPS, "60"), "1000");
+    }
+
+    #[test]
+    fn launcher_repairs_unsupported_menu_values() {
+        let mut menu = parse_menu(
+            "VICTORY_MENU_CONSOLE=series-9000\r\nVICTORY_MENU_RES=8k\r\nVICTORY_MENU_DLSS=raytracing\r\n\
+             VICTORY_MENU_FRAMEGEN=99\r\nVICTORY_MENU_FG_TYPE=faux\r\nVICTORY_MENU_FPS=0\r\n\
+             VICTORY_MENU_DIAGNOSTICS=maybe\r\n",
+        );
+        let mut notes = Vec::new();
+        sanitize_menu(&mut menu, &options(), rtx40_profile(), &mut notes);
+        let get = |key: &str| menu_get(&menu, key, "");
+        assert_eq!(get("VICTORY_MENU_CONSOLE"), "series-x");
+        assert_eq!(get("VICTORY_MENU_RES"), "1440");
+        assert_eq!(get("VICTORY_MENU_DLSS"), "quality");
+        assert_eq!(get("VICTORY_MENU_FRAMEGEN"), "2");
+        assert_eq!(get("VICTORY_MENU_FG_TYPE"), "auto");
+        assert_eq!(get("VICTORY_MENU_FPS"), "1000");
+        assert_eq!(get("VICTORY_MENU_DIAGNOSTICS"), "0");
+        assert_eq!(get(GRAPHICS_MODE), "balanced");
+        // Seven unsupported values were repaired; a missing graphics mode is
+        // filled in without calling it unsupported.
+        assert_eq!(notes.len(), 7);
+    }
+
+    #[test]
+    fn four_graphics_modes_only_change_supported_settings() {
+        let mut menu = Vec::new();
+        for (mode, console, res, dlss) in [
+            ("quality", "series-x", "1440", "quality"),
+            ("balanced", "series-x", "1080to1440", "balanced"),
+            ("performance", "series-s", "1080to1440", "performance"),
+            ("dog shit", "series-s", "1080to1440", "performance"),
+        ] {
+            apply_mode(&mut menu, mode, false);
+            let get = |key: &str| menu_get(&menu, key, "");
+            assert_eq!(get(GRAPHICS_MODE), mode);
+            assert_eq!(get("VICTORY_MENU_CONSOLE"), console);
+            assert_eq!(get("VICTORY_MENU_RES"), res);
+            assert_eq!(get("VICTORY_MENU_DLSS"), dlss);
+            assert_eq!(get("VICTORY_MENU_FRAMEGEN"), "2");
+            assert_eq!(get("VICTORY_MENU_FPS"), "30");
+            assert_eq!(get("VICTORY_MENU_FG_TYPE"), "fsr");
+        }
+        // Dog Shit lowers only supported visual settings.
+        let get = |key: &str| menu_get(&menu, key, "");
+        for (key, value) in DOG_QUALITY {
+            assert_eq!(get(key), value);
+        }
+        // Every other mode clears them, so no stale cuts leak into Quality.
+        apply_mode(&mut menu, "quality", false);
+        for (key, _) in DOG_QUALITY {
+            assert_eq!(menu_get(&menu, key, ""), "");
+        }
+    }
+
+    #[test]
+    fn dog_shit_cuts_are_applied_to_the_game_environment() {
+        let mut menu = Vec::new();
+        apply_mode(&mut menu, "dog shit", false);
+        let (s, series_s) = settings(&options(), &menu, None, rtx40_profile());
+        assert!(series_s);
+        for (key, value) in DOG_QUALITY {
+            assert_eq!(s.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        // No frame pacing or FG change: the launcher keeps its normal 30/2x shape.
+        assert_eq!(s.get("VICTORY_FRAME_INTERVAL_US").map(String::as_str), Some("33333"));
+        assert_eq!(s.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
     }
 
     #[test]

@@ -635,6 +635,25 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
+/// The default adapter's name and its two memory figures from DXGI: dedicated
+/// video memory and shared system memory, in bytes. For a launcher's hardware
+/// display and hardware-aware settings, not for the title's memory accounting
+/// (`Host::video_memory`, which asks for live budgets).
+pub fn adapter_info() -> Option<(String, u64, u64)> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some((
+            String::from_utf16_lossy(&desc.Description[..len]),
+            desc.DedicatedVideoMemory as u64,
+            desc.SharedSystemMemory as u64,
+        ))
+    }
+}
+
 /// Whether a card of this name runs DLSS Frame Generation: a GeForce RTX of
 /// the 40 or 50 series ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090 Laptop GPU").
 pub fn dlss_framegen_card(name: &str) -> bool {
