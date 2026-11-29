@@ -552,24 +552,13 @@ fn sweep() {
     let started = std::time::Instant::now();
     let phase = PHASE.fetch_add(1, Ordering::Relaxed) & 3;
     let phase_started = started;
-    match phase {
-        0 => {
-            #[cfg(feature = "diagnostics")]
-            crate::book::check();
-            crate::residency::refresh();
-            if crate::residency::pressured()
-                || (crate::residency::tight_host_ram()
-                    && crate::residency::headroom().is_some_and(|h| h < 6 << 30))
-            {
-                trim_spare_chunks();
-            }
-            crate::pool::room(host().and_then(|h| h.video_memory()));
-        }
-        _ => reclaim(phase),
-    }
-    // Phase 0 runs here; the others only hand a bounded request to the
-    // reclamation worker, which measures its own duration. Attribute either
-    // kind by name so a freeze says which subsystem kept the frame waiting.
+    // Every phase goes through the bounded reclamation worker, phase 0
+    // (residency and pools) included: the refresh is reclamation, and it
+    // must not sit on a frame-critical thread (the submitting thread).
+    reclaim(phase);
+    // Every phase hands a bounded request to the reclamation worker, which
+    // measures its own duration; attribute by name so a freeze says which
+    // subsystem kept the frame waiting.
     const PHASES: [&str; 4] = [
         "sweep: residency and pools",
         "sweep: shadow windows",
@@ -661,6 +650,19 @@ fn reclaim(phase: u64) {
 fn reclaim_work(phase: u64) {
     let began = std::time::Instant::now();
     let op = match phase {
+        0 => {
+            #[cfg(feature = "diagnostics")]
+            crate::book::check();
+            crate::residency::refresh();
+            if crate::residency::pressured()
+                || (crate::residency::tight_host_ram()
+                    && crate::residency::headroom().is_some_and(|h| h < 6 << 30))
+            {
+                trim_spare_chunks();
+            }
+            crate::pool::room(host().and_then(|h| h.video_memory()));
+            "sweep: residency and pools"
+        }
         1 => {
             crate::shadow::let_go_idle();
             "sweep: shadow windows"
