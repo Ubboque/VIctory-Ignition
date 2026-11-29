@@ -152,6 +152,11 @@ struct ZoneRecord {
     buffers: Vec<(u64, u64)>,
     last_active_frame: u64,
     last_submission: u64,
+    /// A candidate has been taken for this tick. It is not retired until the
+    /// eviction result is known, so a tick without memory pressure does not
+    /// silently make the zone ineligible forever.
+    deload_pending: bool,
+    /// All evictable assets of this zone have been retired. Reuse clears this.
     deloaded: bool,
 }
 
@@ -191,6 +196,7 @@ impl ZoneManager {
         let rec = self.zones.entry(z).or_default();
         rec.last_active_frame = frame;
         rec.last_submission = rec.last_submission.max(submission);
+        rec.deload_pending = false;
         rec.deloaded = false;
         rec
     }
@@ -227,6 +233,8 @@ impl ZoneManager {
 
     /// Collects assets from zones that fell behind `keep_radius` and whose last
     /// GPU submission has completed (`last_submission <= finished_submission`).
+    /// The record is only marked pending here; [`ZoneManager::finish_deload`]
+    /// decides whether it is actually retired.
     fn collect_deloadable(
         &mut self,
         finished_submission: u64,
@@ -238,16 +246,17 @@ impl ZoneManager {
         let mut out = Vec::new();
         for (&coord, rec) in &mut self.zones {
             if rec.deloaded
+                || rec.deload_pending
                 || coord.chebyshev_distance(cur) <= keep_radius
                 || self.predicted.contains(&coord)
                 || rec.last_submission > finished_submission
             {
                 continue;
             }
-            rec.deloaded = true;
             let slots: Vec<ZoneSlot> = rec.slots.iter().copied().collect();
             let buffers = rec.buffers.clone();
             if !slots.is_empty() || !buffers.is_empty() {
+                rec.deload_pending = true;
                 out.push((coord, slots, buffers));
                 if out.len() >= 4 {
                     break;
@@ -255,6 +264,34 @@ impl ZoneManager {
             }
         }
         out
+    }
+
+    /// Closes one staged deload. A candidate that could not be evicted (no
+    /// pressure, or assets still held by mappings/descriptors) stays eligible
+    /// for a later tick; only completed work is counted as a deloaded zone.
+    fn finish_deload(
+        &mut self,
+        coord: ZoneCoord,
+        pressured: bool,
+        slots_requested: usize,
+        slots_evicted: usize,
+        buffers_requested: usize,
+        buffers_evicted: usize,
+    ) -> bool {
+        let Some(rec) = self.zones.get_mut(&coord) else {
+            return false;
+        };
+        if !rec.deload_pending {
+            return false;
+        }
+        rec.deload_pending = false;
+        if !pressured {
+            return false;
+        }
+        let slots_done = slots_requested == 0 || slots_evicted >= slots_requested;
+        let buffers_done = buffers_requested == 0 || buffers_evicted >= buffers_requested;
+        rec.deloaded = slots_done && buffers_done;
+        rec.deloaded
     }
 }
 
@@ -305,6 +342,7 @@ pub(crate) fn observe_gbuffer_cbv(frame: u64, address: u64, size: u32) -> bool {
         }
         for z in &preload_targets {
             if let Some(rec) = mgr.zones.get_mut(z) {
+                rec.deload_pending = false;
                 rec.deloaded = false;
                 pipes.extend(rec.pipelines.iter().cloned());
                 slots.extend(rec.slots.iter().copied());
@@ -426,22 +464,39 @@ pub(crate) fn tick_present(frame: u64) {
         (deloaded, snap)
     };
 
-    for (_, mut slots, mut spans) in deloaded {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        if pressured && !slots.is_empty() {
+    for (coord, mut slots, mut spans) in deloaded {
+        let slots_requested = slots.len();
+        let buffers_requested = spans.len();
+        let mut evicted_slots = 0usize;
+        let mut evicted_buffers = 0usize;
+        if pressured && slots_requested != 0 {
             slots.sort_unstable();
             slots.dedup();
-            let mut evicted_slots = 0usize;
             crate::descriptor::with_all_view_heaps(|heap, host_heap| {
                 evicted_slots += host_heap.deload_zone_slots(heap, &slots, frame);
             });
             STATS[5].fetch_add(evicted_slots as u64, Ordering::Relaxed);
         }
-        if pressured && !spans.is_empty() {
+        if pressured && buffers_requested != 0 {
             spans.sort_unstable();
-            let (evicted_bufs, evicted_bytes) = crate::shadow::deload_zone_buffers(&spans, 64);
-            STATS[6].fetch_add(evicted_bufs as u64, Ordering::Relaxed);
-            STATS[7].fetch_add(evicted_bytes, Ordering::Relaxed);
+            let (buffers, bytes) = crate::shadow::deload_zone_buffers(&spans, 64);
+            evicted_buffers = buffers;
+            STATS[6].fetch_add(buffers as u64, Ordering::Relaxed);
+            STATS[7].fetch_add(bytes, Ordering::Relaxed);
+        }
+        let completed = {
+            let mut mgr = manager().lock().unwrap_or_else(|e| e.into_inner());
+            mgr.finish_deload(
+                coord,
+                pressured,
+                slots_requested,
+                evicted_slots,
+                buffers_requested,
+                evicted_buffers,
+            )
+        };
+        if completed {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -521,10 +576,22 @@ mod tests {
         // Before submission 10 finishes on the GPU fence, Zone(0, 0) MUST NOT deload!
         assert!(mgr.collect_deloadable(9, 3).is_empty());
 
-        // Once submission 12 finishes, Zone(0, 0) (last seen at step 2 = sub 12) is 5 cells behind (> keep_radius 3) and deloads!
+        // Once submission 12 finishes, Zone(0, 0) (last seen at step 2 = sub 12) is 5 cells behind (> keep_radius 3) and can be staged.
         assert!(mgr.collect_deloadable(11, 3).is_empty());
-        let deloaded = mgr.collect_deloadable(12, 3);
-        assert!(deloaded.iter().any(|(z, slots, bufs)| *z == ZoneCoord(0, 0) && slots == &[ZoneSlot { heap: 9, index: 42, key: 1 }] && bufs.len() == 1));
+        let staged = mgr.collect_deloadable(12, 3);
+        assert!(staged.iter().any(|(z, slots, bufs)| *z == ZoneCoord(0, 0) && slots == &[ZoneSlot { heap: 9, index: 42, key: 1 }] && bufs.len() == 1));
+        // A staged candidate is not retired twice in one tick.
+        assert!(mgr.collect_deloadable(12, 3).is_empty());
+
+        // No memory pressure: nothing was evicted, so the candidate stays retryable.
+        assert!(!mgr.finish_deload(ZoneCoord(0, 0), false, 1, 0, 1, 0));
+        assert!(!mgr.zones[&ZoneCoord(0, 0)].deloaded);
+        assert!(mgr.collect_deloadable(12, 3).iter().any(|(z, _, _)| *z == ZoneCoord(0, 0)));
+
+        // Under pressure, a complete eviction closes the zone.
+        assert!(mgr.finish_deload(ZoneCoord(0, 0), true, 1, 1, 1, 1));
+        assert!(mgr.zones[&ZoneCoord(0, 0)].deloaded);
+        assert!(!mgr.collect_deloadable(12, 3).iter().any(|(z, _, _)| *z == ZoneCoord(0, 0)));
 
         // A sudden >150 m/s camera cut resets velocity instead of predicting wild zones.
         let _ = mgr.update_camera([8000.0, 8000.0, 5.0], 18_000, 20, 30, 128.0);
