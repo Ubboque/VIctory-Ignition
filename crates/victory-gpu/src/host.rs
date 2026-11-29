@@ -3181,6 +3181,27 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
+/// Whether everything up to the flight fenced `fence` has landed: the
+/// line holds what has not landed yet, in order, so a dependency on that
+/// fence is met once nothing before it is still in flight. A later flight
+/// may stay in progress (the caller decides how far the dependency
+/// reaches); [`Host::settle`] keeps the complete-drain gate for the callers
+/// that need it.
+fn landed_through(line: &Line, fence: u64) -> bool {
+    if line.settling {
+        return false;
+    }
+    match line.line.first() {
+        // Nothing is in the line: everything has landed.
+        None => true,
+        // The front flight is past the one waited for: the dependency is met.
+        Some(Late::Run(f)) => f.fence > fence,
+        // A write or signal sits in front of its own flight, so the flight
+        // before it has landed and the dependency behind it is met.
+        Some(_) => true,
+    }
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -3198,7 +3219,38 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{flagged_pieces, landable, landed_through, Flight, Late, Line};
+
+    fn line_of(items: Vec<Late>, settling: bool) -> Line {
+        Line { line: items, written: Vec::new(), lists: 0, target: 0, settling, poke: false, landed: Vec::new(), in_hand: Vec::new(), landing: Vec::new() }
+    }
+    fn run(fence: u64) -> Late {
+        Late::Run(Flight { number: 1, fence, lists: Vec::new(), order: Vec::new(), card: None, back: Vec::new(), own: None, texture_back_ranges: Vec::new() })
+    }
+
+    /// A present waits only up to its own fence: the flight it depends on,
+    /// and nothing behind it.
+    #[test]
+    fn landed_through_measures_the_dependency_up_to_a_fence() {
+        // Nothing is in the line: the dependency is met.
+        assert!(landed_through(&line_of(Vec::new(), false), 7));
+        // A settle in progress is not done.
+        assert!(!landed_through(&line_of(Vec::new(), true), 7));
+        // A flight fenced before the one waited for has landed.
+        assert!(landed_through(&line_of(vec![run(11)], false), 10));
+        // The flight itself is still in the line.
+        assert!(!landed_through(&line_of(vec![run(10)], false), 10));
+        // A later flight may stay in progress.
+        assert!(!landed_through(&line_of(vec![run(9)], false), 10));
+    }
+
+    /// A write or a signal sits behind its own flight, so an earlier
+    /// dependency is met without waiting for the whole line.
+    #[test]
+    fn a_write_or_signal_behind_their_flight_meets_an_earlier_fence() {
+        let line = Line { line: vec![Late::Write(0, crate::queue::Written::Value(1), 4)], written: Vec::new(), lists: 0, target: 0, settling: false, poke: false, landed: Vec::new(), in_hand: Vec::new(), landing: Vec::new() };
+        assert!(landed_through(&line, 7));
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -4034,9 +4086,29 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// Settles the flights a present depends on, for reason `why`: as
+/// [`Host::settle`], but for a present only up to the flight whose fence the
+/// present's submission signalled (`fence`) — the flights behind it are for
+/// later frames and may stay in progress. The general complete-drain gate is
+/// not weakened for the callers that need one.
+fn settle_present(host: &Host, submitted: &mut u64, why: usize) {
+    if !late() {
+        return;
+    }
+    if relay() {
+        relay_wait(why, |line| landed_through(line, *submitted));
+        return;
+    }
+    host.settle(submitted, why);
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
-    settle_now(WHY_SYNC);
+    let Some(host) = host() else {
+        return;
+    };
+    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    settle_present(host, &mut submitted, WHY_SYNC);
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
