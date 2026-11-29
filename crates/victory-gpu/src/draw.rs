@@ -1413,6 +1413,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
     crate::watch::look_at_holes();
+    let took = started.elapsed();
+    // The old dense-city pass crossed seconds without any operation the
+    // stall tracer watched. Attribute it here, after the sweep lock is gone
+    // and before any list or present, so a freeze can be blamed on the pass
+    // rather than left unattributed.
+    crate::stalls::observe(
+        "buffer-view heap pass",
+        &format!("{} slots, {views} views, {bytes} bytes, {} copies", slots.len(), spans.len()),
+        took,
+    );
     #[cfg(feature = "diagnostics")]
     for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
         sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
@@ -1427,7 +1437,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             views,
             copies = spans.len(),
             mb = bytes >> 20,
-            ms = started.elapsed().as_millis(),
+            ms = took.as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
         );
     }

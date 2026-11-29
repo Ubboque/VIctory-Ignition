@@ -30,6 +30,18 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+/// Which pool an allocation census line counts (also the order of
+/// [`POOL_MADE`]/[`POOL_RELEASED`]).
+const KIND_TEXTURE: usize = 0;
+const KIND_STAGING: usize = 1;
+const KIND_SHARED: usize = 2;
+const KIND_MAPPED: usize = 3;
+const POOLS: usize = 4;
+/// D3D12 blocks made and let go since the start, by [`KIND_`]. A block is one
+/// `CreateHeap` (or one upload buffer) rather than the thousands of pieces cut
+/// from it: the memory line reports these beside live occupancy.
+static POOL_MADE: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
+static POOL_RELEASED: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -208,6 +220,8 @@ struct Block<B> {
 }
 
 struct Pool<B> {
+    /// Where this pool's block creations and releases are counted.
+    kind: usize,
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, when each may be used again, and the submission
@@ -220,8 +234,8 @@ struct Pool<B> {
 }
 
 impl<B: Clone> Pool<B> {
-    const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+    const fn new(most: usize, kind: usize) -> Pool<B> {
+        Pool { kind, blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -298,7 +312,9 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         let block = make();
-        if block.is_none() {
+        if block.is_some() {
+            POOL_MADE[self.kind].fetch_add(1, Ordering::Relaxed);
+        } else {
             self.retry_growth_at = now.saturating_add(500);
         }
         block
@@ -355,6 +371,7 @@ impl<B: Clone> Pool<B> {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        POOL_RELEASED[self.kind].fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -382,15 +399,15 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, KIND_TEXTURE));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, KIND_STAGING));
 /// Host copies of title buffers, and mapped windows of title memory. Each was
 /// a committed buffer of its own: the first dense-city buffer-view pass made
 /// thousands of them and took seconds. They now share blocks, with the same
 /// owner rule as textures: the piece comes back when the last reference to
 /// the buffer goes, then rests before reuse.
-static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT));
-static MAPPED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT));
+static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, KIND_SHARED));
+static MAPPED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, KIND_MAPPED));
 
 const POOL_TEXTURE: u8 = 0;
 const POOL_SHARED: u8 = 1;
@@ -428,6 +445,20 @@ pub(crate) fn buffer_memory() -> [u64; 4] {
         mb(mapped.blocks() as u64 * BLOCK),
         mb(mapped.occupied()),
     ]
+}
+
+/// Blocks made and released since the start, in [`KIND_`] order: each pair is
+/// one D3D12 block allocation and one let go under memory pressure. Unlike
+/// `memtel`'s per-buffer counters, this is the underlying allocation count the
+/// pools were added to reduce.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn allocation_census() -> [u64; POOLS * 2] {
+    let mut out = [0; POOLS * 2];
+    for (i, (made, released)) in POOL_MADE.iter().zip(&POOL_RELEASED).enumerate() {
+        out[2 * i] = made.load(Ordering::Relaxed);
+        out[2 * i + 1] = released.load(Ordering::Relaxed);
+    }
+    out
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -982,7 +1013,7 @@ mod tests {
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
-        let mut pool: Pool<u32> = Pool::new(2);
+        let mut pool: Pool<u32> = Pool::new(2, KIND_TEXTURE);
         let calls = std::cell::Cell::new(0);
         let refuse = || { calls.set(calls.get() + 1); None };
         for size in [704008, 179720, 179720, 24080, 48648, 524288, 89616, 351760] {
@@ -994,7 +1025,7 @@ mod tests {
 
     #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
-        let mut pool = Pool::new(STAGING_KEPT);
+        let mut pool = Pool::new(STAGING_KEPT, KIND_STAGING);
         let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
         let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
         pool.give(resting, 0);
@@ -1016,7 +1047,7 @@ mod tests {
 
     #[test]
     fn pieces_never_overlap_and_rest_before_they_are_used_again() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let mut pool: Pool<u32> = Pool::new(SPARE, KIND_TEXTURE);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -1046,13 +1077,13 @@ mod tests {
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
-        let mut none: Pool<u32> = Pool::new(SPARE);
+        let mut none: Pool<u32> = Pool::new(SPARE, KIND_TEXTURE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 
     #[test]
     fn pieces_come_from_blocks_older_than_the_lists_that_run() {
-        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT, KIND_TEXTURE);
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
@@ -1124,7 +1155,7 @@ mod tests {
 
     #[test]
     fn occupied_heaps_count_live_and_resting_but_not_free() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let mut pool: Pool<u32> = Pool::new(SPARE, KIND_TEXTURE);
         assert_eq!(pool.occupied(), 0);
         let (a, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
         assert_eq!(pool.occupied(), BLOCK / 4);
@@ -1142,7 +1173,7 @@ mod tests {
 
     #[test]
     fn a_buffer_piece_waits_for_its_submission_as_well_as_the_rest() {
-        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let mut pool: Pool<u32> = Pool::new(SPARE, KIND_TEXTURE);
         let (piece, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1)).unwrap();
         pool.give_after(piece, 0, Some(u64::MAX));
         pool.reclaim(REST, SPARE, true);

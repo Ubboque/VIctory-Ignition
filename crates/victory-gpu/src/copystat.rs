@@ -804,10 +804,14 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         let [shared, shared_used, mapped, mapped_used] = crate::pool::buffer_memory();
+        let [tm, tr, sm, sr, mm, mr, stm, str] = crate::pool::allocation_census();
         tracing::info!(
             "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers; \
-             host-copy blocks: {shared} MB allocated, {shared_used} MB occupied in PC memory; \
-             mapped-window blocks: {mapped} MB allocated, {mapped_used} MB occupied in card memory"
+             host-copy blocks: {shared} MB allocated, {shared_used} MB occupied, {} MB free in PC memory; \
+             mapped-window blocks: {mapped} MB allocated, {mapped_used} MB occupied, {} MB free in card memory; \
+             D3D12 blocks made/released since the start: textures {tm}/{tr}, staging {stm}/{str}, host copies {sm}/{sr}, mapped windows {mm}/{mr}",
+            shared.saturating_sub(shared_used),
+            mapped.saturating_sub(mapped_used),
         );
     }
     let targets = crate::resource::targets_census();
