@@ -211,6 +211,13 @@ pub(crate) struct Play {
     pub(crate) preload: bool,
 }
 
+impl Play {
+    /// Command-line overrides a cache must account for as well as the menu.
+    pub(crate) fn pipeline_extra(&self) -> &[String] {
+        &self.more
+    }
+}
+
 /// What a preload is, said before it begins.
 pub(crate) fn explain_preload() {
     println!();
@@ -224,8 +231,10 @@ pub(crate) fn explain_preload() {
 }
 
 /// Runs `victory preload` over the title's folder with this start's settings
-/// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path) {
+/// (the translations depend on them). `true`: it ended well and the cache can
+/// be marked ready. A failed preload is kept (it goes on where it stopped) but
+/// is tried again next start, so the caller may still go into the game.
+pub(crate) fn preload(exe: &Path) -> bool {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
@@ -238,9 +247,18 @@ pub(crate) fn preload(exe: &Path) {
     });
     let minutes = began.elapsed().as_secs_f64() / 60.0;
     match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
-        Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
-        Err(e) => println!("The preload did not start ({e}). Starting the game."),
+        Ok(s) if s.success() => {
+            println!("Shaders preloaded in {minutes:.1} min. Starting the game.");
+            true
+        }
+        Ok(s) => {
+            println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game.");
+            false
+        }
+        Err(e) => {
+            println!("The preload did not start ({e}). Starting the game.");
+            false
+        }
     }
 }
 
@@ -297,6 +315,56 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
             k.starts_with("VICTORY_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
         .collect()
+}
+
+/// Where the F1 menu and the launcher keep the choices that outlive a start.
+fn menu_file() -> Result<PathBuf> {
+    Ok(home()?.join("victory-settings.txt"))
+}
+
+/// The last saved value of `key`, or `default` when the menu never set it.
+fn menu_get(menu: &[(String, String)], key: &str, default: &str) -> String {
+    menu.iter().rev().find(|(k, _)| k == key).map_or_else(|| default.to_owned(), |(_, v)| v.clone())
+}
+
+/// Sets a menu choice in place, dropping older copies of the same key.
+fn menu_set(menu: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if let Some(at) = menu.iter().position(|(k, _)| k == key) {
+        menu[at].1 = value.to_owned();
+        let mut first = true;
+        menu.retain(|(k, _)| {
+            if k == key {
+                let keep = first;
+                first = false;
+                keep
+            } else {
+                true
+            }
+        });
+    } else {
+        menu.push((key.to_owned(), value.to_owned()));
+    }
+}
+
+/// Writes the choices back for the F1 menu and the next start. Unknown
+/// `VICTORY_` lines are kept: the launcher only owns the keys it shows.
+fn save_menu(path: &Path, menu: &[(String, String)]) -> Result<()> {
+    let mut text = String::from("# Saved by the F1 menu and the launcher; an empty value unsets a switch.\r\n");
+    for (key, value) in menu {
+        text.push_str(key);
+        text.push('=');
+        text.push_str(value);
+        text.push_str("\r\n");
+    }
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// The next value in a cycle, used by the small launcher menu.
+fn next_value<'a>(values: &'a [&'a str], current: &str) -> &'a str {
+    values
+        .iter()
+        .position(|v| *v == current)
+        .map_or(values[0], |at| values[(at + 1) % values.len()])
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -822,6 +890,81 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     Some(home.join("warmed").join(&hash.as_str()[..16]))
 }
 
+/// The choices that change which shaders are translated and which pipelines
+/// are worth making. The launcher's own marker is keyed by them, not by the
+/// exe's bytes: rebuilding this program with no change to the translator does
+/// not need another minutes-long preload.
+const PIPELINE_CHOICES: [&str; 7] = [
+    "VICTORY_MENU_CONSOLE",
+    "VICTORY_MENU_RES",
+    "VICTORY_MENU_DLSS",
+    "VICTORY_MENU_FRAMEGEN",
+    "VICTORY_MENU_FG_TYPE",
+    "VICTORY_MENU_FPS",
+    "VICTORY_MENU_GAME",
+];
+
+fn pipeline_mark(home: &Path, menu: &[(String, String)], extra: &[String]) -> Option<PathBuf> {
+    let mut hash = blake3::Hasher::new();
+    // The driver keeps made pipelines by the program that made them (warm.rs);
+    // the launcher's marker must not outlive that program's path.
+    let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    hash.update(program.as_bytes());
+    hash.update(victory_hle::known_pipelines::fingerprint().as_bytes());
+    hash.update(victory_hle::streamline::adapter_name().unwrap_or_default().as_bytes());
+    for key in PIPELINE_CHOICES {
+        hash.update(key.as_bytes());
+        hash.update(b"=");
+        hash.update(menu_get(menu, key, "").as_bytes());
+        hash.update(b"\n");
+    }
+    let mut extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    extra.sort_unstable();
+    for line in extra {
+        hash.update(line.as_bytes());
+        hash.update(b"\n");
+    }
+    let hash = hash.finalize().to_hex();
+    Some(home.join("pipelines-ready").join(&hash.as_str()[..16]))
+}
+
+/// Marks the caches as ready after a preload that ended well. Also used to
+/// adopt caches made by an earlier run, before the launcher existed.
+pub(crate) fn mark_pipelines_ready(o: &Play) -> Result<()> {
+    let home = home()?;
+    let menu = parse_menu(&std::fs::read_to_string(menu_file()?).unwrap_or_default());
+    let mark = pipeline_mark(&home, &menu, o.pipeline_extra()).context("no place for the pipeline marker")?;
+    std::fs::create_dir_all(mark.parent().context("no parent for the pipeline marker")?)?;
+    std::fs::write(&mark, b"shaders translated and pipelines made\r\n")?;
+    Ok(())
+}
+
+/// Whether the shader translations and host pipelines are already there for
+/// these settings. A run made the caches before there was a launcher, so the
+/// cache files themselves count even where the marker is missing.
+pub(crate) fn pipelines_ready(o: &Play) -> bool {
+    let Ok(home) = home() else { return false };
+    let Ok(menu_file) = menu_file() else { return false };
+    let menu = parse_menu(&std::fs::read_to_string(menu_file).unwrap_or_default());
+    let Some(mark) = pipeline_mark(&home, &menu, o.pipeline_extra()) else { return false };
+    let Ok(cfg) = victory_core::Config::load() else { return false };
+    let Ok(shaders) = cfg.cache_subdir("shaders") else { return false };
+    let dir = shaders.with_file_name("pipelines");
+    let made = dir.join("warm-done.txt").is_file()
+        || dir.join("known-pipelines.bin").is_file()
+        || dir.join("host-pipelines.bin").is_file();
+    if !made {
+        return false;
+    }
+    if mark.is_file() {
+        return true;
+    }
+    // Caches from an earlier run: keep them, and do not ask for a preload at
+    // every start just because the marker was added later.
+    let _ = mark_pipelines_ready(o);
+    true
+}
+
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
     pub(crate) exe: PathBuf,
@@ -958,6 +1101,146 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     Ok(Ready { exe, series_s })
 }
 
+/// The small double-click launcher's answer.
+pub(crate) enum LauncherAction {
+    Start { rebuild: bool },
+    Quit,
+}
+
+/// The menu a double click opens before the game. It edits the same
+/// `victory-settings.txt` the in-game F1 menu saves, so a choice made here is
+/// what F1 shows and what the next start uses. A start with arguments (the
+/// menu's own restart) goes straight to the game.
+#[cfg(windows)]
+pub(crate) fn show_launcher(o: &mut Play) -> Result<LauncherAction> {
+    if !std::io::stdin().is_terminal() {
+        return Ok(LauncherAction::Start { rebuild: false });
+    }
+
+    let program = std::env::current_exe().context("this program's own path")?;
+    let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let file = menu_file()?;
+    let mut menu = parse_menu(&std::fs::read_to_string(&file).unwrap_or_default());
+    fn get(menu: &[(String, String)], key: &str) -> String {
+        menu_get(menu, key, "")
+    }
+
+    let beside = here.join(GAME);
+    let default_game = o.exe.clone().unwrap_or_else(|| if beside.is_file() { beside } else { PathBuf::from(GAME) });
+    let saved_game = get(&menu, "VICTORY_MENU_GAME");
+    let mut game = if saved_game.is_empty() { default_game } else { PathBuf::from(saved_game) };
+    menu_set(&mut menu, "VICTORY_MENU_GAME", &game.to_string_lossy());
+
+    let card = victory_hle::streamline::adapter_name();
+    let hardware = HardwareProfile::detect(card.as_deref());
+    if get(&menu, "VICTORY_MENU_CONSOLE").is_empty() {
+        menu_set(&mut menu, "VICTORY_MENU_CONSOLE", if o.series_s { "series-s" } else { "series-x" });
+    }
+    if get(&menu, "VICTORY_MENU_RES").is_empty() {
+        menu_set(&mut menu, "VICTORY_MENU_RES", &o.res);
+    }
+    if get(&menu, "VICTORY_MENU_DLSS").is_empty() {
+        menu_set(&mut menu, "VICTORY_MENU_DLSS", o.dlss.as_deref().unwrap_or_else(|| hardware.default_dlss()));
+    }
+    if get(&menu, "VICTORY_MENU_FRAMEGEN").is_empty() {
+        menu_set(&mut menu, "VICTORY_MENU_FRAMEGEN", &o.framegen.unwrap_or(2).to_string());
+    }
+    if get(&menu, "VICTORY_MENU_FG_TYPE").is_empty() {
+        menu_set(&mut menu, "VICTORY_MENU_FG_TYPE", &o.fg_type);
+    }
+    if get(&menu, "VICTORY_MENU_FPS").is_empty() {
+        menu_set(&mut menu, "VICTORY_MENU_FPS", &o.fps.unwrap_or_else(|| hardware.default_fps()).to_string());
+    }
+
+    let mut rebuild = false;
+    loop {
+        let console = if get(&menu, "VICTORY_MENU_CONSOLE") == "series-s" { "Series S" } else { "Series X" };
+        let fg = get(&menu, "VICTORY_MENU_FRAMEGEN");
+        let fg = if fg == "0" { "off".to_owned() } else { format!("{fg}x") };
+        let fps = get(&menu, "VICTORY_MENU_FPS");
+        let fps = if fps == "1000" { "uncapped".to_owned() } else { fps };
+        let ready = if rebuild { "will rebuild" } else if pipelines_ready(o) { "ready" } else { "missing; will build before the game" };
+        println!();
+        println!("VIctory launcher  (1 start, Q quit)");
+        println!("  1  Start");
+        println!("  2  Xbox console: {console}");
+        println!("  3  Resolution: {}", get(&menu, "VICTORY_MENU_RES"));
+        println!("  4  Upscaling: {}", get(&menu, "VICTORY_MENU_DLSS"));
+        println!("  5  Frame generation: {}", get(&menu, "VICTORY_MENU_FG_TYPE"));
+        println!("  6  FG amount: {fg}");
+        println!("  7  FPS cap: {fps}");
+        println!("  8  Game: {} ({})", game.display(), if game.is_file() { "found" } else { "not found" });
+        println!("  9  Rebuild pipelines: {}", if rebuild { "on" } else { "off" });
+        println!("Pipelines: {ready}");
+        print!("Choice: ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer)? == 0 {
+            return Ok(LauncherAction::Quit);
+        }
+        match answer.trim() {
+            "" | "1" => break,
+            "2" => {
+                let now = get(&menu, "VICTORY_MENU_CONSOLE");
+                let next = next_value(&["series-s", "series-x"], &now).to_owned();
+                menu_set(&mut menu, "VICTORY_MENU_CONSOLE", &next);
+            }
+            "3" => {
+                let now = get(&menu, "VICTORY_MENU_RES");
+                let next = next_value(&RESOLUTIONS, &now).to_owned();
+                menu_set(&mut menu, "VICTORY_MENU_RES", &next);
+            }
+            "4" => {
+                let now = get(&menu, "VICTORY_MENU_DLSS");
+                let next = next_value(&DLSS_MODES, &now).to_owned();
+                menu_set(&mut menu, "VICTORY_MENU_DLSS", &next);
+            }
+            "5" => {
+                let now = get(&menu, "VICTORY_MENU_FG_TYPE");
+                let next = next_value(&FG_TYPES, &now).to_owned();
+                menu_set(&mut menu, "VICTORY_MENU_FG_TYPE", &next);
+            }
+            "6" => {
+                let now = get(&menu, "VICTORY_MENU_FRAMEGEN");
+                let next = next_value(&["0", "2", "3", "4", "5", "6"], &now).to_owned();
+                menu_set(&mut menu, "VICTORY_MENU_FRAMEGEN", &next);
+            }
+            "7" => {
+                let now = get(&menu, "VICTORY_MENU_FPS");
+                let next = next_value(&["30", "60", "1000"], &now).to_owned();
+                menu_set(&mut menu, "VICTORY_MENU_FPS", &next);
+            }
+            "8" => {
+                print!("Game path (Enter keeps {}): ", game.display());
+                let _ = std::io::stdout().flush();
+                let mut path = String::new();
+                if std::io::stdin().read_line(&mut path)? == 0 {
+                    return Ok(LauncherAction::Quit);
+                }
+                let path = path.trim();
+                if !path.is_empty() {
+                    game = PathBuf::from(path.trim_matches('"'));
+                    menu_set(&mut menu, "VICTORY_MENU_GAME", &game.to_string_lossy());
+                }
+            }
+            "9" => rebuild = !rebuild,
+            "q" | "Q" => return Ok(LauncherAction::Quit),
+            other => println!("No choice {other:?}."),
+        }
+        save_menu(&file, &menu)?;
+    }
+
+    o.exe = Some(game);
+    o.series_s = get(&menu, "VICTORY_MENU_CONSOLE") == "series-s";
+    o.res = get(&menu, "VICTORY_MENU_RES");
+    o.dlss = Some(get(&menu, "VICTORY_MENU_DLSS"));
+    let times = get(&menu, "VICTORY_MENU_FRAMEGEN").parse::<u32>().unwrap_or(0);
+    o.framegen = (times >= 2).then_some(times);
+    o.fg_type = get(&menu, "VICTORY_MENU_FG_TYPE");
+    o.fps = get(&menu, "VICTORY_MENU_FPS").parse::<u32>().ok();
+    Ok(LauncherAction::Start { rebuild })
+}
+
 /// After a start that went wrong in a window of its own (a double click):
 /// the text stays until a key is pressed.
 pub(crate) fn hold_window() {
@@ -1008,7 +1291,8 @@ mod tests {
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
         // frame generation ready, off, with a little memory held back for it
         assert_eq!((get("VICTORY_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        // The texture cache line is adaptive; no fixed percentage is forced.
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), None);
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
@@ -1022,7 +1306,8 @@ mod tests {
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
         // FSR 3 frame generation is made ready instead (the layer says whether it can run)
         assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("86"));
+        // The texture cache line is adaptive; no fixed percentage is forced.
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), None);
         assert_eq!(get("VICTORY_MENU_FG_TYPE"), Some("auto"));
     }
 
@@ -1055,7 +1340,7 @@ mod tests {
         // the Series S profile has no picture size of its own
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), None);
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
@@ -1067,7 +1352,11 @@ mod tests {
     fn options_and_set_are_applied() {
         let mut o = options();
         (o.res, o.dlss, o.framegen, o.fps) = ("1080to1440".to_owned(), Some("off".to_owned()), Some(4), Some(30));
-        o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
+        o.more = vec![
+            "VICTORY_AMBIENT=0".to_owned(),
+            "VICTORY_NEW = 2".to_owned(),
+            "VICTORY_TEXTURE_ROOM_PERCENT=90".to_owned(),
+        ];
         let (s, _) = settings(&o, &[], Some(Path::new("x")), rtx40_profile());
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_RENDER_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
@@ -1075,6 +1364,7 @@ mod tests {
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("90"));
     }
 
     #[test]
@@ -1090,7 +1380,7 @@ mod tests {
         assert_eq!(get("VICTORY_MENU_FPS"), Some("30"));
         assert_eq!(get("VICTORY_FRAMEGEN"), None);
         assert_eq!(get("VICTORY_FSR_FRAMEGEN"), Some("1"));
-        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("78"));
+        assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), None);
         assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("0"));
         assert_eq!(get("VICTORY_PLACED_ORDER"), Some("1"));
         assert_eq!(get("VICTORY_WINDOW_KB"), Some("512"));
@@ -1141,5 +1431,41 @@ mod tests {
         assert_eq!(stamp(0), "19700101-000000");
         assert_eq!(stamp(1_795_753_200), "20261127-042000");
         assert_eq!(stamp(951_782_400), "20000229-000000");
+    }
+
+    #[test]
+    fn launcher_menu_has_one_value_per_choice() {
+        let mut menu = parse_menu("VICTORY_MENU_FPS=30\r\nVICTORY_MENU_RES=1440\r\nVICTORY_MENU_FPS=60\r\n");
+        assert_eq!(menu_get(&menu, "VICTORY_MENU_FPS", ""), "60");
+        menu_set(&mut menu, "VICTORY_MENU_FPS", "30");
+        assert_eq!(menu.iter().filter(|(k, _)| k == "VICTORY_MENU_FPS").count(), 1);
+        assert_eq!(menu_get(&menu, "VICTORY_MENU_FPS", ""), "30");
+        assert_eq!(menu_get(&menu, "VICTORY_MENU_RES", ""), "1440");
+        menu_set(&mut menu, "VICTORY_MENU_GAME", r"C:\Games\game_scarlett_master.exe");
+        assert_eq!(menu_get(&menu, "VICTORY_MENU_GAME", ""), r"C:\Games\game_scarlett_master.exe");
+    }
+
+    #[test]
+    fn launcher_cycles_the_graphics_choices() {
+        assert_eq!(next_value(&["series-s", "series-x"], "series-s"), "series-x");
+        assert_eq!(next_value(&["series-s", "series-x"], "series-x"), "series-s");
+        assert_eq!(next_value(&["series-s", "series-x"], "?"), "series-s");
+        assert_eq!(next_value(&RESOLUTIONS, "1440"), "1080to1440");
+        assert_eq!(next_value(&DLSS_MODES, "performance"), "off");
+        assert_eq!(next_value(&FG_TYPES, "fsr"), "auto");
+        assert_eq!(next_value(&["30", "60", "1000"], "60"), "1000");
+    }
+
+    #[test]
+    fn launcher_saves_the_menu_file() {
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("victory-menu-test-{}-{when}.txt", std::process::id()));
+        let menu = parse_menu("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_FPS=30\r\n");
+        save_menu(&path, &menu).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("VICTORY_MENU_CONSOLE=series-s\r\n"));
+        assert!(saved.contains("VICTORY_MENU_FPS=30\r\n"));
+        assert_eq!(parse_menu(&saved), menu);
+        std::fs::remove_file(&path).unwrap();
     }
 }

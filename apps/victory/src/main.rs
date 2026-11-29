@@ -268,16 +268,39 @@ fn main() -> Result<()> {
     }
     // Started with nothing after its name (a double click): play.
     let bare = std::env::args_os().len() == 1;
-    let cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
+    let mut cli = if bare && cfg!(windows) { Cli::parse_from(["victory", "play"]) } else { Cli::parse() };
     // Play puts its settings into the environment and names its log file
     // before anything else is set up.
     #[cfg(windows)]
-    if let Command::Play(options) = &cli.command {
+    if let Command::Play(options) = &mut cli.command {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        let asked = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        // A double click gets the small launcher first; a start with arguments
+        // (the F1 menu's restart) goes straight into the game.
+        let action = if bare {
+            play::show_launcher(options)
+        } else {
+            Ok(play::LauncherAction::Start { rebuild: false })
+        };
+        let rebuild = match action {
+            Ok(play::LauncherAction::Start { rebuild }) => rebuild,
+            Ok(play::LauncherAction::Quit) => return Ok(()),
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                if bare {
+                    play::hold_window();
+                }
+                return Err(e);
+            }
+        };
+        // The launcher checks the caches itself and builds what is missing;
+        // `--preload`, F1's restart, and an explicit rebuild still ask for it.
+        let preload = asked || rebuild || !play::pipelines_ready(options);
         let done = play::prepare(options).and_then(|ready| {
-            if preload {
-                play::preload(&ready.exe);
+            if preload && play::preload(&ready.exe) {
+                if let Err(e) = play::mark_pipelines_ready(options) {
+                    eprintln!("Could not mark the pipeline caches ready: {e:#}");
+                }
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
