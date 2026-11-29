@@ -9306,8 +9306,11 @@ impl Batch {
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
         if strip {
+            // Acquire the journal guard once for all spans (~9,500 checks)
+            // instead of once per span.
+            let journal = crate::watch::journal();
             let stripped = {
-                due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+                due.retain(|(shadow, from, to)| !shadow.nothing_new_j(&journal, *from, *to - *from));
                 all - due.len()
             };
             FLUSHES[2].fetch_add(stripped as u64, Ordering::Relaxed);
