@@ -183,3 +183,9 @@ production behavior.
   generation, and no-wait-under-lock contracts above. No game process, deployed
   executable, settings, readiness marker, or cache is touched by integration
   probes.
+- Multiple placed `ID3D12Resource` objects in one `ID3D12Heap` share backing.
+  That is heap placement only; it is not byte-for-byte content deduplication and
+  must never be reported as proven data sharing.
+- `GetResourceAllocationInfo` fields are measured device values. Aligned stride
+  and heap size are derived. Actual commitment must be confirmed with
+  process-scoped `QueryVideoMemoryInfo` before/after creation and after release.

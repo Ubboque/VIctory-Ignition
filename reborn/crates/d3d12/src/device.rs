@@ -17,7 +17,7 @@ pub struct DeviceError {
 }
 
 impl DeviceError {
-    fn new(operation: &'static str, error: impl core::fmt::Display) -> Self {
+    pub(crate) fn new(operation: &'static str, error: impl core::fmt::Display) -> Self {
         Self {
             operation,
             detail: error.to_string(),

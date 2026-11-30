@@ -1,7 +1,7 @@
-//! Deterministic synthetic Phase 1 benchmark.
+//! Deterministic synthetic benchmarks and explicit standalone hardware probes.
 //!
-//! This measures in-process allocator counters and CPU wall time only. It does
-//! not query DXGI/D3D12, launch a game, or claim any hardware improvement.
+//! Synthetic entry points measure in-process counters only. Hardware entry
+//! points are opt-in and never launch a game, deploy, or change settings.
 
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use victory_reborn_core::config::Preset;
 use victory_reborn_core::hw::HardwareProfile;
 use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
-use victory_reborn_d3d12::detect_device;
+use victory_reborn_d3d12::{HeapKind, VideoMemorySample, create_buffer_heap, detect_device};
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
 };
@@ -27,6 +27,16 @@ type TestRegistry = UnifiedRegistry<PooledBacking>;
 
 fn ms(elapsed: std::time::Duration) -> f64 {
     elapsed.as_secs_f64() * 1000.0
+}
+
+fn print_video_memory_stage(stage: &str, sample: &VideoMemorySample) {
+    for line in sample.report_lines() {
+        println!("{stage}_{line}");
+    }
+}
+
+fn delta_bytes(before: u64, after: u64) -> i128 {
+    i128::from(after) - i128::from(before)
 }
 
 fn declare_owner(
@@ -480,6 +490,95 @@ pub fn run_hw_memory() {
     println!("device_create=ok class=measured");
     println!("device_create_wall_ms={create_ms:.3} class=measured source=std_instant");
     println!("video_memory_query_wall_ms={query_ms:.3} class=measured source=std_instant");
+}
+
+/// Standalone real heap-backed resource probe. It creates one real D3D12 heap,
+/// places four buffers in it, and measures process-scoped DXGI usage before,
+/// after, and after release. Heap sharing is not content deduplication.
+pub fn run_hw_heap() {
+    const BUFFER_BYTES: u64 = 1024 * 1024;
+    const BUFFER_COUNT: usize = 4;
+
+    println!("run_id=hw-heap-probe-v1");
+    println!("classification=measured-hardware-and-derived-layout");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=standalone heap and placed buffers; no game/deploy");
+    println!("backing_sharing=heap-placement-not-content-deduplication");
+
+    let device = detect_device().expect("a real hardware D3D12 device");
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+
+    let before = device.query_video_memory().expect("baseline memory query");
+    print_video_memory_stage("before", &before);
+
+    let heap_started = Instant::now();
+    let heap = create_buffer_heap(
+        &device.device,
+        HeapKind::Default,
+        BUFFER_BYTES,
+        BUFFER_COUNT,
+    )
+    .expect("a real D3D12 buffer heap");
+    let heap_create_ms = ms(heap_started.elapsed());
+    for line in heap.report_lines() {
+        println!("{line}");
+    }
+    println!("heap_create_wall_ms={heap_create_ms:.3} class=measured source=std_instant");
+
+    let place_started = Instant::now();
+    let mut buffers = Vec::with_capacity(BUFFER_COUNT);
+    for index in 0..BUFFER_COUNT {
+        let offset = (index as u64) * heap.layout.stride;
+        buffers.push(
+            heap.place_buffer(offset, BUFFER_BYTES)
+                .expect("a placed D3D12 buffer"),
+        );
+    }
+    let place_ms = ms(place_started.elapsed());
+    println!(
+        "placed_buffer_count={} class=measured source=successful_createplacedresource_calls",
+        buffers.len()
+    );
+    println!(
+        "heap_backing_share=one-heap-four-placed-resources class=measured source=api-placement"
+    );
+    println!("place_buffers_wall_ms={place_ms:.3} class=measured source=std_instant");
+
+    let after = device
+        .query_video_memory()
+        .expect("after-heap memory query");
+    print_video_memory_stage("after_heap", &after);
+    println!(
+        "dedicated_current_usage_delta_after_heap_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_after_heap_bytes={} class=derived source=after_minus_before",
+        delta_bytes(before.shared.current_usage, after.shared.current_usage)
+    );
+
+    drop(buffers);
+    drop(heap);
+    let after_drop = device
+        .query_video_memory()
+        .expect("after-release memory query");
+    print_video_memory_stage("after_release", &after_drop);
+    println!(
+        "dedicated_current_usage_delta_after_release_bytes={} class=derived source=after_release_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after_drop.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_after_release_bytes={} class=derived source=after_release_minus_before",
+        delta_bytes(before.shared.current_usage, after_drop.shared.current_usage)
+    );
 }
 
 /// Exercises the classified run-identity contract. The synthetic binary has no

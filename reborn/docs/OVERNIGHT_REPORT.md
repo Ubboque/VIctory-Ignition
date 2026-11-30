@@ -168,13 +168,17 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 10 — real D3D12 boundary
 
-- **State:** Checkpoints 14–15 complete; full integration not started.
+- **State:** Checkpoints 14–16 complete; full integration not started.
 - A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
   reads DXGI adapter capacities, identity, LUID, node count, and creation wall
-  time. No heap, resource, queue, fence, swap chain, upload, or game is created.
+  time.
 - A second opt-in probe queries process-scoped DXGI current usage, budget, and
   reservation for dedicated and shared segments. These values are process
   accounting, not total GPU usage, allocation attribution, or gameplay VRAM.
+- A third opt-in probe creates a real default heap and four placed buffers.
+  Dedicated usage increases by the derived heap size and returns to baseline
+  after release. Heap placement is backing sharing, not content deduplication.
+- Queues, fences, uploads, swap chain, and game paths remain uncreated.
 - Real D3D12 work is confined to `victory-reborn-d3d12`; default tests and
   synthetic benchmarks still create no device.
 
@@ -411,6 +415,34 @@ Current video-memory query validation:
   `phase10-hw-memory-bench-v1-repeat.log` (SHA-256
   `E86732752E4EA931B38E03E6A9B2B8CF75F336FCD274666E14540BB7CD81F6EE`).
 
+Real heap-backed buffer validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `106 passed, 0 failed`
+  (`core` 14, `d3d12` 8, `gpu` 16, `memory` 31, `runtime` 37, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --hw-heap` — 1 recorded run and
+  3 repeated runs, `4` successes, `0` failures. Measured allocation size
+  `1,048,576` bytes and alignment `65,536`; derived heap size `4,194,304`;
+  four successful placed-resource calls in one heap. Dedicated process usage
+  delta `+4,194,304` bytes after creation and `0` after release; shared delta
+  `0` in all four runs. Heap creation `0.509–3.857 ms`, placement of four
+  buffers `0.046–1.363 ms`. Classification: measured hardware API values and
+  wall time; layout and deltas derived; not gameplay performance.
+- Release executable SHA-256:
+  `47276397E7C1E8C64AB117931A8DBD086882284B7505AB33F00EC582FDA90C79`.
+- Raw evidence: `local-kbm/phase10-hw-heap-validation-v1.log` (SHA-256
+  `C09F841CE3791710C5A88473EBC4A4C70F6BA8140FE76F559F3F0B13165BB7A1`),
+  `phase10-hw-heap-concurrent-stress-v1.log` (SHA-256
+  `619E6DA1E8819C99EF9ECB4355B21E68D526B770E0DDB27D5922110B41CABEC7`),
+  `phase10-hw-heap-bench-v1.log` (SHA-256
+  `5A5DB7CDB5479345ABA3B83BF2B6DE2D76040A267248C0B43AF5ED39D17610E3`), and
+  `phase10-hw-heap-bench-v1-repeat.log` (SHA-256
+  `3AE9CFCD7F31D2E1FBFC6294A4161EE2F777F155DF75D1D85325560751B98C69`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -447,14 +479,19 @@ Current video-memory query validation:
   `7,938,048` shared bytes in the standalone probe, with query wall time
   `0.005–0.009 ms`. Classification: measured process accounting; it is not a
   gameplay VRAM result and not comparable to synthetic allocator counters.
+- A real 4 MiB D3D12 default heap with four placed buffers increased dedicated
+  process usage by `4,194,304` bytes and returned to baseline after release in
+  `4/4` probes. Classification: measured stage values plus derived delta; heap
+  placement is not content deduplication and not a gameplay saving.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
 ## Remaining problems
 
-1. A real device probe now exists, but no real D3D12 heap, resource, queue,
-   fence, upload, swap chain, or measured gate sample is connected, so Phase 1
-   is not yet hardware validated end to end. Confidence: high.
+1. Real device, process-memory, heap, and placed-buffer probes now exist, but
+   the registry, queues, fences, uploads, swap chain, and measured gate sample
+   are not connected, so Phase 1 is not yet hardware validated end to end.
+   Confidence: high.
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
@@ -463,18 +500,18 @@ Current video-memory query validation:
    Streamline, or a swap chain. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample after the memory query: C free `20.95 GB`, D free
-   `684.29 GB`, free physical RAM `6.07 GB`, visible RAM `15.85 GB`; continued
+5. Latest resource sample after the heap probe: C free `20.95 GB`, D free
+   `684.29 GB`, free physical RAM `5.70 GB`, visible RAM `15.85 GB`; continued
    work must remain bounded. Classification: measured. Confidence: high.
 
 ## Next steps
 
-1. Standalone real D3D12 integration is now explicitly authorized. Device and
-   process-scoped memory checkpoints are complete; the next checkpoint is real
-   D3D12 heap-backed resource allocation and measured commitment.
-2. Continue with UnifiedRegistry integration for physical GPU resources, then
-   graphics/compute/copy queues, queue-scoped fences, uploads, swap chain,
-   measured frame timing, and hardware-aware AutoTune as separate checkpoints.
+1. Standalone real D3D12 integration is now explicitly authorized. Device,
+   process-memory, heap, and placed-buffer checkpoints are complete; the next
+   checkpoint is UnifiedRegistry integration for physical GPU resources.
+2. Continue with graphics/compute/copy queues, queue-scoped fences, real
+   uploads, swap chain, measured frame timing, and hardware-aware AutoTune as
+   separate checkpoints.
 3. Keep the pure gate contract fail-closed until real measured samples exist.
 4. Preserve the checkpoint pattern: fmt, strict Clippy, full tests, repeated
    concurrency stress, and raw hardware/synthetic logs outside the source tree.

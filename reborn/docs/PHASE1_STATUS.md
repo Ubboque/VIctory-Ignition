@@ -776,3 +776,62 @@ These process-scoped values are not comparable to the `71,303,168`-byte
 synthetic allocator saving; that number came from in-memory CPU/backing
 counters, not DXGI. No gameplay FPS, VRAM increase/reduction, or stutter result
 is claimed.
+
+## Checkpoint 16 — real D3D12 heap-backed buffers
+
+### Implemented
+
+- `victory-reborn-d3d12::heap` creates a real `ID3D12Heap` with
+  `D3D12_HEAP_TYPE_DEFAULT` and `D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS`.
+- `GetResourceAllocationInfo` supplies measured allocation size and alignment;
+  the aligned stride and heap size are derived with checked arithmetic.
+- `RealHeap::place_buffer()` creates real `ID3D12Resource` objects placed at
+  aligned offsets and keeps the heap handle alive for each resource.
+- `victory-reborn --hw-heap` is opt-in. It places four 1 MiB buffers in one real
+  heap, queries process-scoped DXGI usage before, after heap creation, and after
+  release, and labels deltas as derived.
+- One heap backing four resources is reported as heap placement only, not
+  byte-for-byte content deduplication.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 106 passed, 0 failed
+  (`core` 14, `d3d12` 8, `gpu` 16, `memory` 31, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-heap` — 1 recorded run plus
+  3 repeated runs, 4 successes, 0 failures.
+
+### Measured and derived hardware results
+
+Raw log: `local-kbm/phase10-hw-heap-validation-v1.log`, SHA-256
+`C09F841CE3791710C5A88473EBC4A4C70F6BA8140FE76F559F3F0B13165BB7A1`.
+Stress log: `local-kbm/phase10-hw-heap-concurrent-stress-v1.log`, SHA-256
+`619E6DA1E8819C99EF9ECB4355B21E68D526B770E0DDB27D5922110B41CABEC7`.
+Bench log: `local-kbm/phase10-hw-heap-bench-v1.log`, SHA-256
+`5A5DB7CDB5479345ABA3B83BF2B6DE2D76040A267248C0B43AF5ED39D17610E3`.
+Repeat log: `local-kbm/phase10-hw-heap-bench-v1-repeat.log`, SHA-256
+`3AE9CFCD7F31D2E1FBFC6294A4161EE2F777F155DF75D1D85325560751B98C69`.
+Release executable SHA-256:
+`47276397E7C1E8C64AB117931A8DBD086882284B7505AB33F00EC582FDA90C79`.
+
+Across all 4 runs:
+
+- D3D12 allocation size `1,048,576` bytes and alignment `65,536` bytes —
+  measured from `GetResourceAllocationInfo`.
+- Derived stride `1,048,576` bytes and heap size `4,194,304` bytes; four
+  successful `CreatePlacedResource` calls in one heap — derived layout and
+  measured successful API calls.
+- Dedicated process usage rose by `4,194,304` bytes after heap creation and
+  returned to the `7,778,304`-byte baseline after release; shared usage delta
+  was `0` bytes — measured stage values with derived deltas.
+- Heap creation wall time `0.509–3.857 ms`; placing four buffers took
+  `0.046–1.363 ms` — measured `std::Instant`, not frame timing.
+- Resource sample after probe: C free `20.95 GB`, D free `684.29 GB`, free
+  physical RAM `5.70 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint does not connect these resources to `UnifiedRegistry`, queues,
+fences, uploads, a swap chain, or a game. It does not claim FPS, stutter,
+content deduplication, or a gameplay VRAM improvement.

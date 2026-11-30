@@ -57,6 +57,10 @@ fn main() {
         bench::run_hw_memory();
         return;
     }
+    if args.iter().any(|arg| arg == "--hw-heap") {
+        bench::run_hw_heap();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

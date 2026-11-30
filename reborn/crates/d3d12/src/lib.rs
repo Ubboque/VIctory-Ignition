@@ -9,8 +9,10 @@
 //! capacities are adapter-reported limits, not current VRAM usage.
 
 pub mod device;
+pub mod heap;
 
 pub use device::{
     AdapterInfo, DeviceError, DeviceProbe, RealDevice, VideoMemorySample, VideoMemorySegment,
     detect_device,
 };
+pub use heap::{HeapKind, HeapLayout, PlacedBuffer, RealHeap, create_buffer_heap};
