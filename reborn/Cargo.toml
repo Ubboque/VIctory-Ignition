@@ -6,6 +6,7 @@ members = [
     "crates/gpu",
     "crates/d3d12",
     "crates/runtime",
+    "crates/title-adapter",
     "apps/victory-reborn",
 ]
 
@@ -22,6 +23,7 @@ victory-reborn-memory = { path = "crates/memory" }
 victory-reborn-gpu = { path = "crates/gpu" }
 victory-reborn-runtime = { path = "crates/runtime" }
 victory-reborn-d3d12 = { path = "crates/d3d12" }
+victory-reborn-title-adapter = { path = "crates/title-adapter" }
 windows = "0.62.2"
 
 [profile.dev.package."*"]

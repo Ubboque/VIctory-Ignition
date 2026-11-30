@@ -46,6 +46,7 @@ dependencies = [
  "victory-reborn-gpu",
  "victory-reborn-memory",
  "victory-reborn-runtime",
+ "victory-reborn-title-adapter",
  "windows",
 ]
 
@@ -83,6 +84,15 @@ name = "victory-reborn-runtime"
 version = "0.0.1"
 dependencies = [
  "victory-reborn-core",
+]
+
+[[package]]
+name = "victory-reborn-title-adapter"
+version = "0.0.1"
+dependencies = [
+ "victory-reborn-core",
+ "victory-reborn-memory",
+ "victory-reborn-runtime",
 ]
 
 [[package]]

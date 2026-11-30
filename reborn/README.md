@@ -104,3 +104,37 @@ near 0.45 ms, so this synthetic path is CPU-bound. The hidden-window Present
 path is DWM-paced near 30 Hz; 60 FPS output and frame generation are not
 claimed. See [CP34](docs/CP34_STRESS_BENCHMARK.md) and
 [the memory report](../memory-investigation/reborn-cp34.md).
+
+## Runtime integration fixture
+
+`--runtime-smoke` drives a guarded runtime path rather than the stress-only
+scene: a bounded guest-memory command ingress, registry-owned resources,
+verified COPY mip uploads, a fail-closed readiness gate, native depth and swap
+chain, synthetic controller/menu state, a silent audio boundary, a generated
+environment transition, fence-safe retired-texture reclamation and per-frame
+marker/coverage readback. It explicitly prints
+`runtime_claim=not-title-not-gameplay` and the unimplemented title interfaces.
+
+On this machine, 3,000 presented 1080p frames measured 29.707 FPS (33.657 ms
+average, 34.342 ms P99, 37.922 ms max, zero frames over 40 ms); a 512-object
+dense run and a 2560x1440 run both held the hidden-DWM 30 Hz cap with P99 below
+35 ms and zero frames over 40 ms. The fixture uses about 398 MB of OS commit and
+62 MB of dedicated VRAM at 1080p. These are fixture numbers, not title gameplay,
+and the hidden Present path cannot establish displayed 60 FPS or frame
+generation. See [runtime status](docs/RUNTIME_INTEGRATION_STATUS.md).
+
+## Title adapter boundary
+
+`--title-adapter-smoke` validates the generated title-adapter path: checked
+guest reads, RGBA8 descriptor gating, DXBC container probing, typed command
+translation, one `ResourceHandle` per title identity, verified COPY uploads, a
+native Reborn draw, and fence-safe destruction of the index buffer. It uses
+only generated resources and explicitly does not link or launch the legacy
+backend or any title.
+
+The adapter reuses concepts from `victory-formats`, `victory-shader` and the
+legacy resource/list boundaries, but rewrites host allocation, command replay
+and synchronous submission. BCn/array/depth formats, shader translation,
+bindless descriptors, real input/audio and the title loader remain blockers.
+See [the adapter architecture](docs/TITLE_ADAPTER_ARCHITECTURE.md) and
+[runtime status](docs/RUNTIME_INTEGRATION_STATUS.md).

@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod runtime_bridge;
 mod scene;
 mod scene_textures;
 mod shader_stress;
 mod stress_scene;
+mod title_adapter_smoke;
 
 use victory_reborn_core::{config::Preset, hw::HardwareProfile};
 use victory_reborn_gpu::{descriptor::DescriptorTable, sync::SyncPlan};
@@ -21,6 +23,20 @@ fn main() {
     {
         if let Err(error) = scene::run(&args) {
             eprintln!("scene_result=failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--title-adapter-smoke") {
+        if let Err(error) = title_adapter_smoke::run(&args) {
+            eprintln!("title_adapter_result=failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--runtime-smoke") {
+        if let Err(error) = runtime_bridge::run(&args) {
+            eprintln!("runtime_result=failed error={error}");
             std::process::exit(1);
         }
         return;

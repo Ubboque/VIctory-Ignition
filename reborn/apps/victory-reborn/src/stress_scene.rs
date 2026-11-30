@@ -236,24 +236,24 @@ fn make_cube(color: [f32; 4]) -> (Vec<u8>, Vec<u8>, u32) {
 }
 
 #[derive(Clone, Copy)]
-struct Mesh {
-    vertex: ResourceHandle,
-    index: ResourceHandle,
-    index_count: u32,
-    triangles: u32,
+pub(crate) struct Mesh {
+    pub(crate) vertex: ResourceHandle,
+    pub(crate) index: ResourceHandle,
+    pub(crate) index_count: u32,
+    pub(crate) triangles: u32,
 }
 
-struct Texture {
-    handle: ResourceHandle,
-    shape: Texture2d,
-    first_mip: u32,
+pub(crate) struct Texture {
+    pub(crate) handle: ResourceHandle,
+    pub(crate) shape: Texture2d,
+    pub(crate) first_mip: u32,
 }
 
-struct Assets {
-    meshes: Vec<Mesh>,
-    textures: Vec<Texture>,
-    texture_bytes: u64,
-    shared_views: u64,
+pub(crate) struct Assets {
+    pub(crate) meshes: Vec<Mesh>,
+    pub(crate) textures: Vec<Texture>,
+    pub(crate) texture_bytes: u64,
+    pub(crate) shared_views: u64,
 }
 
 struct Object {
@@ -266,7 +266,7 @@ struct Object {
     pipeline: u32,
 }
 
-fn texture_shape(index: usize) -> Texture2d {
+pub(crate) fn texture_shape(index: usize) -> Texture2d {
     let width = [32u32, 64, 128, 64][index % 4];
     Texture2d {
         width,
@@ -275,7 +275,7 @@ fn texture_shape(index: usize) -> Texture2d {
     }
 }
 
-fn texture_mip_bytes(index: usize, mip: u32, shape: Texture2d) -> Vec<u8> {
+pub(crate) fn texture_mip_bytes(index: usize, mip: u32, shape: Texture2d) -> Vec<u8> {
     let (width, height) = shape.dimensions(mip).expect("valid mip");
     let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
@@ -292,7 +292,7 @@ fn texture_mip_bytes(index: usize, mip: u32, shape: Texture2d) -> Vec<u8> {
     bytes
 }
 
-fn upload_batch(
+pub(crate) fn upload_batch(
     transfers: &mut TransferQueue,
     registry: &Registry,
     requests: Vec<TransferRequest>,
@@ -319,7 +319,7 @@ fn upload_batch(
     Ok(())
 }
 
-fn build_assets(
+pub(crate) fn build_assets(
     registry: &Registry,
     transfers: &mut TransferQueue,
     texture_count: usize,
@@ -463,7 +463,7 @@ fn reclaim_cycle(
     Ok(reclaimed)
 }
 
-fn update_first_mips(registry: &Registry, textures: &mut [Texture]) -> Result<()> {
+pub(crate) fn update_first_mips(registry: &Registry, textures: &mut [Texture]) -> Result<()> {
     for texture in textures {
         let mask = registry.texture_mips(texture.handle)?;
         texture.first_mip = (0..texture.shape.mip_levels)

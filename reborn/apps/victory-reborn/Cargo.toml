@@ -12,6 +12,7 @@ victory-reborn-memory.workspace = true
 victory-reborn-gpu.workspace = true
 victory-reborn-runtime.workspace = true
 victory-reborn-d3d12.workspace = true
+victory-reborn-title-adapter.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
