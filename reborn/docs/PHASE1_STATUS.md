@@ -1188,3 +1188,86 @@ This checkpoint does not connect RTV/present work to `UnifiedRegistry`
 authority, submit registry-owned GPU resources, connect the runtime frame loop,
 measure native gameplay frames, evaluate a real gate sample, or claim gameplay
 FPS, VRAM improvement, or stutter improvement.
+
+## Checkpoint 22 — registry-owned GPU write and queue-scoped fence authority
+
+### Implemented
+
+- `victory-reborn-d3d12::integration` declares one resource in
+  `UnifiedRegistry<D3dBackingProvider>` and commits it only through
+  `materialise()`. The registry still owns identity, authority, dirty ranges,
+  fence records, lifetime, and reclamation.
+- One real copy queue submits two command lists against the registry-owned
+  placed resource: a deterministic synthetic upload into the resource, then a
+  copy to a probe-local readback buffer. Bytes are compared only from mapped
+  readback after the copy queue's own fence completes.
+- `submit_gpu_write()` records two `QueueId::COPY` fences. `complete_fence()` is
+  called only for that queue and serial after the external fence wait; graphics
+  and compute queues are created as negative controls and remain at fence `0`.
+- Reclamation follows `claim_reclaim()` → external queue wait →
+  `finalize_reclaim()`. The generation check rejects a stale direct reclaim of
+  the finalized handle.
+- `victory-reborn --hw-registry-gpu` is opt-in and reports labeled measured
+  bytes, fence values, queue-local controls, provider counters, ledger values,
+  `std::Instant` wall times, and `gameplay_fps_claim=false`.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 115 passed, 0 failed
+  (`core` 14, `d3d12` 16, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-registry-gpu` — 1 recorded
+  success plus 3 repeated successes, 4 successes, 0 failures.
+
+### Measured hardware evidence
+
+Clippy log: `local-kbm/phase11-hw-registry-gpu-clippy-v1.log`, SHA-256
+`976D5E2CA8CB62A41440CA17CDA11AE5EA854A67DEFCD7A88033208893E2758E`.
+Validation log: `local-kbm/phase11-hw-registry-gpu-validation-v1.log`, SHA-256
+`42F33AEB14FA0F96E35D5432F1BABB6AA94B7E890E339BDBD45C1A5BB115FD6E`.
+Stress log: `local-kbm/phase11-hw-registry-gpu-concurrent-stress-v1.log`, SHA-256
+`95F0AC5F75FA3A65C4C8A4FC8AD4C9F37B19E72A3682634163E8C4CD28E0EF05`.
+Bench log: `local-kbm/phase11-hw-registry-gpu-bench-v1.log`, SHA-256
+`DD918FCF9D2ECF5CC7A04ED79A2DFBFF109013C661A380D5274B803DB09C7231`.
+Repeat log: `local-kbm/phase11-hw-registry-gpu-bench-v1-repeat.log`, SHA-256
+`D9F3572D68F4C25A592658CB942B6C326BD148E751C0B06B3EC36A32461FE65C`.
+Release executable SHA-256:
+`FD27B3D93D9565A4DADDFBD4423625396B018F936F315ED7F5F796126AFB9068`.
+
+Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+processors; NVIDIA GeForce RTX 3060 driver `32.0.16.2101` dated `2026-10-19`.
+Build configuration: Cargo release profile reported as `optimized + debuginfo`.
+Scenario: one process per run, one real copy queue with one queue-local fence,
+two real graphics/compute fence controls, one committed placed resource, one
+upload buffer, one readback buffer, one copy allocator, and one copy command
+list reused for two submissions. Allocation stack capture is unavailable;
+ownership is source-traced to the registry, provider, probe, and COM handles.
+
+Across all 4 successes:
+
+- `65,536` synthetic bytes were verified from mapped readback after the copy
+  fence; equality was `true` in `4/4` — measured hardware byte equality, not a
+  game asset or gameplay content deduplication.
+- Copy fence serials `1` and `2` were each observed as their own values; registry
+  fences went `0 → 2 → 0`; graphics and compute fences stayed `0 → 0` while
+  copy went `0 → 2` — measured.
+- One generation-checked reclaim claim finalized `65,536` bytes, and the stale
+  direct reclaim was rejected in `4/4` — measured registry/provider bookkeeping;
+  not an OS release-to-baseline claim.
+- Probe wall times: commit `0.339–0.401 ms`, first submit `0.564–2.224 ms`,
+  readback verify `0.178–0.216 ms`, reclaim `0.007–0.009 ms`, total
+  `2.139–3.848 ms` — measured from `std::Instant`; not gameplay frame time.
+- Process-scoped dedicated usage stayed at `16,576,512` bytes, derived delta
+  `0`; shared usage stayed at `46,305,280` bytes from a `44,175,360` baseline,
+  derived delta `+2,129,920` in `4/4`. Queues, upload/readback buffers, and
+  the device remained live; no release-to-baseline claim is made.
+- Resource sample after probing: C free `20.72 GB`, D free `684.05 GB`, free
+  physical RAM `6.54 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint does not connect registry-owned GPU work to `FrameLoop` or
+`SubmissionQueue`, does not present a registry-owned frame, does not feed
+AutoTune with measured native frames, does not evaluate a real gate sample, and
+does not claim gameplay FPS, VRAM improvement, or stutter improvement.

@@ -11,6 +11,7 @@
 pub mod backing;
 pub mod device;
 pub mod heap;
+pub mod integration;
 pub mod present;
 pub mod queue;
 pub mod swapchain;
@@ -22,6 +23,7 @@ pub use device::{
     detect_device,
 };
 pub use heap::{HeapKind, HeapLayout, PlacedBuffer, RealHeap, create_buffer_heap};
+pub use integration::{RegistryGpuProbe, submit_registry_gpu_write};
 pub use present::{PresentProbe, present_clear_frames};
 pub use queue::{QueueKind, RealCommandQueue, WaitResult, create_command_queue};
 pub use swapchain::{

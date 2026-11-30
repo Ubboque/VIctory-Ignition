@@ -236,3 +236,20 @@ production behavior.
   from the probe's own `std::Instant` calls. They are never native gameplay FPS,
   displayed FPS with frame generation, or stutter evidence. A checkpoint must
   print `gameplay_fps_claim=false` until a real game-frame source exists.
+- Registry-connected GPU work may commit real D3D12 backing only through
+  `materialise()`. The registry retains resource identity, authority, dirty
+  ranges, fence records, lifetime, and reclamation; a provider must never
+  become a second authority.
+- `submit_gpu_write()` records a queue-and-serial fence. Only after an external
+  queue-local fence wait may `complete_fence()` clear that queue's serials.
+  Signals and completions from one queue must never advance another queue's
+  fence, and a checkpoint must report the unaffected control queues.
+- Byte equality for real GPU backing is proven only from mapped readback after
+  the producing queue's fence completes. A deterministic synthetic payload is
+  not a game asset and proves no gameplay content deduplication.
+- Reclamation must use `claim_reclaim()` → external fence wait →
+  `finalize_reclaim()` with generation revalidation. Bytes returned by that
+  path are registry/provider bookkeeping; they are not OS release-to-baseline,
+  game VRAM savings, or a leak claim.
+- Probe-local upload, readback, allocator, and command-list objects remain
+  outside registry authority and must be labeled by source-traced ownership.

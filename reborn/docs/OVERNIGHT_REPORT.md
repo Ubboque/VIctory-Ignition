@@ -168,7 +168,7 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 10 — real D3D12 boundary
 
-- **State:** Checkpoints 14–21 complete; full runtime integration not started.
+- **State:** Checkpoints 14–22 complete; full runtime integration not started.
 - A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
   reads DXGI adapter capacities, identity, LUID, node count, and creation wall
   time.
@@ -197,6 +197,11 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   calls DXGI `Present` 30 times. The first attempt failed at allocator reset;
   the fix and the failed raw log are preserved. The successful workload reports
   standalone clear/present intervals, not gameplay FPS.
+- A ninth opt-in probe commits a registry-owned real placed resource through
+  `materialise()`, records two copy-queue fences through `submit_gpu_write()`,
+  verifies 64 KiB of synthetic bytes via mapped readback, completes only that
+  queue's fences, and reclaims through claim → wait → finalize with generation
+  revalidation. Graphics and compute fences remain unchanged.
 - Registry content equality without verified readback still fails closed; the
   standalone upload readback proves only its synthetic payload.
 - No game authorship, shader/pipeline path, Streamline/FSR proxy, or game path
@@ -633,6 +638,46 @@ Real clear/present validation:
   `phase10-hw-present-bench-v2-repeat.log` (SHA-256
   `43321FD711205FE93856CBE0C83CB76074F2E20D827BDA97803A94D2B21C5614`).
 
+Registry-connected GPU validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `115 passed, 0 failed`
+  (`core` 14, `d3d12` 16, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --hw-registry-gpu` — `4/4`
+  successes, `0 failures`. Classification: measured standalone hardware.
+- In `4/4`: `65,536` synthetic bytes matched after mapped readback; registry
+  fences went `0 → 2 → 0`; copy fence serials `1` and `2` were observed as their
+  own values; graphics and compute fences stayed `0 → 0` while copy went
+  `0 → 2`; one generation-checked claim finalized `65,536` bytes and stale
+  direct reclaim was rejected.
+- Probe wall times: commit `0.339–0.401 ms`, first submit `0.564–2.224 ms`,
+  readback verify `0.178–0.216 ms`, reclaim `0.007–0.009 ms`, total
+  `2.139–3.848 ms`. Classification: measured `std::Instant`, not frame timing.
+- Process-scoped dedicated delta `0` and shared delta `+2,129,920` bytes while
+  queues, buffers, and device remained live. Classification: derived deltas;
+  no release-to-baseline claim.
+- Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+  processors; RTX 3060 driver `32.0.16.2101` dated `2026-10-19`; Cargo release
+  profile reported as `optimized + debuginfo`. Allocation stack capture is
+  unavailable; ownership is source-traced to registry, provider, probe, and COM
+  handles.
+- Release executable SHA-256:
+  `FD27B3D93D9565A4DADDFBD4423625396B018F936F315ED7F5F796126AFB9068`.
+- Raw evidence: `local-kbm/phase11-hw-registry-gpu-clippy-v1.log` (SHA-256
+  `976D5E2CA8CB62A41440CA17CDA11AE5EA854A67DEFCD7A88033208893E2758E`),
+  `phase11-hw-registry-gpu-validation-v1.log` (SHA-256
+  `42F33AEB14FA0F96E35D5432F1BABB6AA94B7E890E339BDBD45C1A5BB115FD6E`),
+  `phase11-hw-registry-gpu-concurrent-stress-v1.log` (SHA-256
+  `95F0AC5F75FA3A65C4C8A4FC8AD4C9F37B19E72A3682634163E8C4CD28E0EF05`),
+  `phase11-hw-registry-gpu-bench-v1.log` (SHA-256
+  `DD918FCF9D2ECF5CC7A04ED79A2DFBFF109013C661A380D5274B803DB09C7231`), and
+  `phase11-hw-registry-gpu-bench-v1-repeat.log` (SHA-256
+  `D9F3572D68F4C25A592658CB942B6C326BD148E751C0B06B3EC36A32461FE65C`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -693,39 +738,46 @@ Real clear/present validation:
   command lists in `4/4` probes, with graphics fence `30` observed as `30`.
   Derived probe rate was `30.804–30.959 Hz`; frame interval p95 was
   `33.350–33.428 ms`. Classification: measured standalone timing, not gameplay.
+- A registry-owned real placed resource accepted two copy-queue submissions,
+  verified `65,536` synthetic bytes by mapped readback, completed only its own
+  fences, and reclaimed with generation revalidation in `4/4`. Graphics and
+  compute fences stayed at `0`. Classification: measured hardware authority and
+  byte equality; not gameplay VRAM savings.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
 ## Remaining problems
 
 1. Real device, process-memory, heap, placed-buffer, registry-backed, queue,
-   fence, standalone upload, swap-chain, and clear/present probes now exist, but
-   queues/fences are not connected to registry authority, and registry-owned GPU
-   submission, measured native frame timing, and measured gate sample remain
-   absent, so Phase 1 is not yet hardware validated end to end. Confidence: high.
+   fence, standalone upload, swap-chain, clear/present, and registry-connected
+   GPU submission probes now exist, but registry-owned resources are not yet
+   connected to the runtime frame loop, and measured native frame timing and a
+   measured gate sample remain absent, so Phase 1 is not yet hardware validated
+   end to end. Confidence: high.
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
 3. Synthetic submission, present, AutoTune, frame-loop, and launcher policies
-   exist, and one copy command list, one swap chain, and one standalone
-   clear/present path have been created, but no real runtime path connects the
-   gate, registry authority, Streamline, or registry-owned resources to the
-   presented frame. Confidence: high.
+   exist, and one copy command list, one swap chain, one standalone
+   clear/present path, and one registry-owned GPU write have been created, but
+   no real runtime path connects the gate, frame loop, Streamline, or
+   registry-owned resources to the presented frame. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample after the clear/present probe: C free `20.72 GB`, D
-   free `684.07 GB`, free physical RAM `6.54 GB`, visible RAM `15.85 GB`;
-   continued work must remain bounded. Classification: measured. Confidence: high.
+5. Latest resource sample after the registry-connected GPU probe: C free
+   `20.72 GB`, D free `684.05 GB`, free physical RAM `6.54 GB`, visible RAM
+   `15.85 GB`; continued work must remain bounded. Classification: measured.
+   Confidence: high.
 
 ## Next steps
 
 1. Standalone real D3D12 integration is now explicitly authorized. Device,
    process-memory, heap, placed-buffer, registry-backing, queue, fence, verified
-   upload, swap-chain, and clear/present checkpoints are complete; the next
-   checkpoint is registry-connected GPU resources with queue-scoped fence
-   authority.
-2. Continue with full runtime integration, hardware-aware AutoTune inputs, and a
-   fail-closed measured gate sample as separate checkpoints.
+   upload, swap-chain, clear/present, and registry-connected GPU checkpoints are
+   complete; the next checkpoint is real runtime integration of
+   `SubmissionQueue`/`FrameLoop` with registry-owned GPU work.
+2. Continue with measured native frame timing, hardware-aware AutoTune inputs,
+   and a fail-closed measured gate sample as separate checkpoints.
 3. Keep the pure gate contract fail-closed until real measured samples exist.
 4. Preserve the checkpoint pattern: fmt, strict Clippy, full tests, repeated
    concurrency stress, and raw hardware/synthetic logs outside the source tree.

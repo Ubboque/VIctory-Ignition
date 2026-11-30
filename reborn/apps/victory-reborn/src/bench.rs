@@ -13,7 +13,7 @@ use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, Resourc
 use victory_reborn_d3d12::{
     D3dBackingProvider, HeapKind, QueueKind, VideoMemorySample, create_buffer_heap,
     create_command_queue, create_probe_window, create_swap_chain, detect_device,
-    present_clear_frames, upload_and_verify,
+    present_clear_frames, submit_registry_gpu_write, upload_and_verify,
 };
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
@@ -1091,6 +1091,152 @@ pub fn run_hw_present() {
         delta_bytes(before.shared.current_usage, after.shared.current_usage)
     );
     println!("release_to_baseline_claimed=false class=contract");
+}
+
+/// Standalone registry-connected D3D12 GPU write. The registry commits a real
+/// placed resource through `D3dBackingProvider`, records two copy-queue fences,
+/// completes only that queue's serials, and reclaims through the generation-
+/// checked claim/wait/finalize contract. No game, deploy, shader, or present is
+/// involved.
+pub fn run_hw_registry_gpu() {
+    const BYTES: u64 = 65_536;
+    const RESOURCE_ID: u64 = 10;
+    const FRAME: u64 = 1;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    println!("run_id=hw-registry-gpu-probe-v1");
+    println!("classification=measured-hardware-and-derived-ledger");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=registry-owned-gpu-write-and-queue-local-fence; no game/deploy");
+    println!("payload_bytes={BYTES} class=policy-input");
+    println!("payload_pattern=deterministic-synthetic class=policy-input");
+    println!("content_equality_source=mapped-readback-after-queue-fence class=contract");
+    println!("os_committed=unavailable; registry-ledger-is-tracked-bytes-only");
+    println!("streamline_fsr_attached=false class=fact");
+    println!("gameplay_fps_claim=false class=contract");
+
+    let device = detect_device().expect("a real hardware D3D12 device");
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+
+    let copy =
+        create_command_queue(&device.device, QueueKind::Copy).expect("a real copy command queue");
+    let graphics = create_command_queue(&device.device, QueueKind::Graphics)
+        .expect("a real graphics command queue for fence isolation");
+    let compute = create_command_queue(&device.device, QueueKind::Compute)
+        .expect("a real compute command queue for fence isolation");
+    for line in copy.report_lines() {
+        println!("copy_{line}");
+    }
+
+    let graphics_before = graphics.completed_value().expect("graphics fence baseline");
+    let compute_before = compute.completed_value().expect("compute fence baseline");
+    let copy_before = copy.completed_value().expect("copy fence baseline");
+
+    let before = device
+        .query_video_memory()
+        .expect("before-registry-gpu memory query");
+    print_video_memory_stage("before_registry_gpu", &before);
+
+    let provider = D3dBackingProvider::new(&device.device);
+    let registry = UnifiedRegistry::new(8, provider);
+    let payload: Vec<u8> = (0..BYTES)
+        .map(|index| ((index.wrapping_mul(31).wrapping_add(17)) % 251) as u8)
+        .collect();
+
+    let probe = submit_registry_gpu_write(
+        &device.device,
+        &registry,
+        &copy,
+        RESOURCE_ID,
+        &payload,
+        FRAME,
+        WAIT_TIMEOUT,
+    )
+    .expect("a registry-connected real GPU write");
+    for line in probe.report_lines() {
+        println!("{line}");
+    }
+
+    let graphics_after = graphics
+        .completed_value()
+        .expect("graphics fence after copy signals");
+    let compute_after = compute
+        .completed_value()
+        .expect("compute fence after copy signals");
+    let copy_after = copy
+        .completed_value()
+        .expect("copy fence after copy signals");
+    println!(
+        "graphics_fence_before={graphics_before} after={graphics_after} class=measured source=queue-local-fence"
+    );
+    println!(
+        "compute_fence_before={compute_before} after={compute_after} class=measured source=queue-local-fence"
+    );
+    println!(
+        "copy_fence_before={copy_before} after={copy_after} class=measured source=queue-local-fence"
+    );
+    println!(
+        "other_queue_fences_unchanged={} class=measured source=queue-local-fence",
+        graphics_before == graphics_after && compute_before == compute_after
+    );
+
+    let provider_lines = registry
+        .with_backing(|provider| provider.report_lines())
+        .expect("provider report");
+    for line in provider_lines {
+        println!("backing_{line}");
+    }
+    let ledger = registry.ledger(0);
+    println!(
+        "ledger_tracked_committed_bytes={} class=measured source=registry-ledger",
+        ledger.committed
+    );
+    println!(
+        "ledger_occupied_bytes={} class=measured source=registry-ledger",
+        ledger.occupied
+    );
+    println!(
+        "ledger_authoritative_bytes={} class=measured source=registry-ledger",
+        ledger.authoritative
+    );
+    println!(
+        "ledger_safely_reclaimable_bytes={} class=derived source=registry-ledger",
+        ledger.safely_reclaimable
+    );
+
+    let after = device
+        .query_video_memory()
+        .expect("after-registry-gpu memory query");
+    print_video_memory_stage("after_registry_gpu_resources_live", &after);
+    println!(
+        "dedicated_current_usage_delta_registry_gpu_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_registry_gpu_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(before.shared.current_usage, after.shared.current_usage)
+    );
+    println!("release_to_baseline_claimed=false class=contract");
+
+    assert!(probe.equality);
+    assert_eq!(probe.resource_bytes, BYTES);
+    assert_eq!(probe.verified_bytes, BYTES);
+    assert_eq!(probe.first_fence_observed, probe.first_fence_value);
+    assert_eq!(probe.second_fence_observed, probe.second_fence_value);
+    assert_eq!(probe.fences_before, 0);
+    assert_eq!(probe.fences_after_submit, 2);
+    assert_eq!(probe.fences_after_complete, 0);
+    assert_eq!(probe.claim_count, 1);
+    assert_eq!(probe.reclaimed_bytes, BYTES);
+    assert!(probe.stale_reclaim_rejected);
+    assert_eq!(graphics_before, graphics_after);
+    assert_eq!(compute_before, compute_after);
+    assert_eq!(copy_after, 2);
 }
 
 /// Exercises the classified run-identity contract. The synthetic binary has no
