@@ -33,6 +33,7 @@ pub use present::{
 };
 pub use queue::{QueueKind, RealCommandQueue, WaitResult, create_command_queue};
 pub use swapchain::{
-    ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window, create_swap_chain,
+    FrameStatisticsSample, ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window,
+    create_swap_chain,
 };
 pub use upload::{UploadProbe, upload_and_verify};

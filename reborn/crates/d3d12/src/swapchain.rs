@@ -10,7 +10,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SWAP_CHAIN_DESC1,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FRAME_STATISTICS, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGISwapChain3,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -155,6 +155,45 @@ impl SwapChainReport {
     }
 }
 
+/// Classified DXGI frame statistics for one standalone swap chain. These are
+/// counters from `IDXGISwapChain::GetFrameStatistics`, not game frames,
+/// Streamline/FSR output, or proof that a hidden window was visible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameStatisticsSample {
+    pub present_count: u32,
+    pub present_refresh_count: u32,
+    pub sync_refresh_count: u32,
+    pub sync_qpc_time: i64,
+    pub sync_gpu_time: i64,
+}
+
+impl FrameStatisticsSample {
+    pub fn report_lines(&self) -> Vec<String> {
+        vec![
+            format!(
+                "dxgi_frame_stats_present_count={} class=measured source=dxgi_swap_chain_get_frame_statistics",
+                self.present_count
+            ),
+            format!(
+                "dxgi_frame_stats_present_refresh_count={} class=measured source=dxgi_swap_chain_get_frame_statistics",
+                self.present_refresh_count
+            ),
+            format!(
+                "dxgi_frame_stats_sync_refresh_count={} class=measured source=dxgi_swap_chain_get_frame_statistics",
+                self.sync_refresh_count
+            ),
+            format!(
+                "dxgi_frame_stats_sync_qpc_time={} class=measured source=dxgi_swap_chain_get_frame_statistics",
+                self.sync_qpc_time
+            ),
+            format!(
+                "dxgi_frame_stats_sync_gpu_time_reserved={} class=measured source=dxgi_swap_chain_get_frame_statistics-not-gpu-timing",
+                self.sync_gpu_time
+            ),
+        ]
+    }
+}
+
 /// A live swap chain and one held reference per back buffer. Dropping this
 /// struct drops the held references and then the swap chain; the probe window
 /// must outlive it.
@@ -175,6 +214,23 @@ impl SwapChainProbe {
 
     pub(crate) fn swap_chain(&self) -> &IDXGISwapChain3 {
         &self.swap_chain
+    }
+
+    /// Reads this swap chain's DXGI frame counters. A failure or all-zero
+    /// counters must leave derived display timing unavailable; this method only
+    /// exposes the raw measurement.
+    pub fn frame_statistics(&self) -> Result<FrameStatisticsSample, DeviceError> {
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: `stats` is a valid out-parameter and the swap chain is live.
+        unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }
+            .map_err(|error| DeviceError::new("IDXGISwapChain::GetFrameStatistics", error))?;
+        Ok(FrameStatisticsSample {
+            present_count: stats.PresentCount,
+            present_refresh_count: stats.PresentRefreshCount,
+            sync_refresh_count: stats.SyncRefreshCount,
+            sync_qpc_time: stats.SyncQPCTime,
+            sync_gpu_time: stats.SyncGPUTime,
+        })
     }
 
     pub fn report_lines(&self) -> Vec<String> {

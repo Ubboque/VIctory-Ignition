@@ -1960,3 +1960,49 @@ This checkpoint reduces the unavailable gate fields to GPU idle and displayed
 FPS. It still has no complete gate sample, game frame source, Streamline/FSR
 proxy, gameplay FPS, VRAM, stutter, displayed FPS, GPU idle timing, or long-term
 growth proof.
+
+## Checkpoint 29 — reviewed DXGI statistics boundary (local only)
+
+Resumed from CP28 `386c11539e8f00e8aec7ca32b809701c074d648d` on
+`rebuild-from-scratch` in `D:\VIctory-NVIDIA-main\VIctory-NVIDIA-main`.
+The three pre-existing modified Reborn files were reviewed before further
+changes. Original patch, inventory, baseline executable and raw probe logs are
+preserved under `D:\VIctory-Reborn-evidence\2026-11-30-cp28-review`.
+
+The existing changes passed 125 workspace tests, fmt and clippy before edits.
+Their release baseline ran `--hw-runtime` and `--hw-runtime-present`
+successfully. Review corrected the PresentCount commentary: DXGI reports the
+last presented image/present identity, not merely successful Present calls;
+skipped IDs prevent treating its delta as a distinct displayed-image count.
+PresentRefreshCount remains a vblank ordinal. Reserved SyncGPUTime is explicitly
+labelled as reserved, not GPU timing.
+
+DXGI failures are retained and printed instead of discarded through `.ok()`.
+A rate cannot bridge a missing/disjoint sample. Any reported ID rate is labelled
+as an observer-wall ID rate, never displayed FPS. Displayed/FG and gameplay gate
+fields remain unavailable under the existing proxy contract.
+
+After correction: 125 tests passed; fmt, clippy (`-D warnings`) and whitespace
+checks passed. A new isolated release build was created without overwriting any
+existing executable. SHA-256:
+`C101BCEFBBCBD820CBC97D0F5BF7895AC19B383A4BF3C6F20B75FFB0554BA13A`.
+Raw hardware evidence: `D:\VIctory-Reborn-evidence\2026-11-30-cp29\present-1.log`
+(SHA-256 `199B2394BD61E9A8C2C261DA2063C262D628F7279C0BE371C25429F03BDAFC9F`)
+and `present-2.log` (SHA-256
+`E23A221E52B3F2232B1E5BF1D1C091ADCF92F5876E445E33D5729F14654A491A`).
+Both runs had 31 successful statistics samples and 1 disjoint/error sample;
+0 gate evaluations, 33 unavailable results, 1 incomplete observation, 0 failures.
+Classification: measured API outcomes/counters; no sample or pass produced.
+
+Environment: Windows 11 Home 10.0.26200, i5-12400F (6 physical/12 logical),
+16,617,616 KiB visible RAM, RTX 3060, driver 32.0.16.2101. Release profile is
+optimized + debuginfo. Scenario: 32 registry-owned native probe iterations and
+32 hidden 1440x1440 clear/presents. Source at measurement: CP28 plus the three
+reviewed source files; documentation appended afterwards. Settings/cache/game
+assets are not read or modified; allocation stacks are unavailable, ownership
+is source-traced. No game, deploy, push, rollback replacement or legacy change.
+
+GPU idle and displayed FPS remain missing. Standalone queue timing and display
+observation may be collected next, but cannot silently redefine device-wide
+idle or the existing game/FG-proxy gate. Confidence: high for source semantics
+and recorded API outcomes; no confidence claim about gameplay performance.

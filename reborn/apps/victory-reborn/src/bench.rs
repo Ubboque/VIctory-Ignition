@@ -11,10 +11,10 @@ use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Bytes, ResourceClass};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
 use victory_reborn_d3d12::{
-    D3dBackingProvider, HeapKind, PresentFrameRequest, QueueKind, RegistryGpuFrameRequest,
-    StandalonePresentSession, VideoMemorySample, create_buffer_heap, create_command_queue,
-    create_probe_window, create_swap_chain, detect_device, present_clear_frames,
-    submit_registry_gpu_frame, submit_registry_gpu_write, upload_and_verify,
+    D3dBackingProvider, FrameStatisticsSample, HeapKind, PresentFrameRequest, QueueKind,
+    RegistryGpuFrameRequest, StandalonePresentSession, VideoMemorySample, create_buffer_heap,
+    create_command_queue, create_probe_window, create_swap_chain, detect_device,
+    present_clear_frames, submit_registry_gpu_frame, submit_registry_gpu_write, upload_and_verify,
 };
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
@@ -1702,6 +1702,7 @@ pub fn run_hw_runtime_present() {
     println!("present_timing_fields=unavailable class=unavailable");
     println!("fg_kind=policy-proxy-only class=contract");
     println!("streamline_fsr_attached=false class=fact");
+    println!("displayed_fps_source=unavailable-without-game-proxy class=contract");
     println!("actual_displayed_frames=unavailable class=unavailable");
     println!("displayed_fps_measured=unavailable class=unavailable");
     println!("gate_observation_rule=measured-or-derived-only; unavailable-fails-closed");
@@ -1819,6 +1820,10 @@ pub fn run_hw_runtime_present() {
         println!("runtime_{line}");
     }
     let mut display_boundary = DisplayBoundary::new();
+    let mut frame_stats_samples: Vec<(
+        Instant,
+        Result<FrameStatisticsSample, victory_reborn_d3d12::DeviceError>,
+    )> = Vec::with_capacity(FRAMES as usize);
 
     let mut real_frames = Vec::with_capacity(FRAMES as usize);
     let mut growth_samples = Vec::with_capacity(FRAMES as usize);
@@ -1938,6 +1943,8 @@ pub fn run_hw_runtime_present() {
         assert_eq!(copy_after, copy_before);
         assert_eq!(graphics_after, graphics_serial);
 
+        frame_stats_samples.push((Instant::now(), swap_chain.frame_statistics()));
+
         let wall_ms = ms(started.elapsed());
         frame_wall_ms.push(wall_ms);
         last_native_ms = wall_ms;
@@ -1952,6 +1959,88 @@ pub fn run_hw_runtime_present() {
     let present = frame_loop.present_stats();
     let frames = frame_loop.frame_stats().clone();
     let display_stats = display_boundary.stats();
+    let stats_sample_count = frame_stats_samples
+        .iter()
+        .filter(|(_, stats)| stats.is_ok())
+        .count();
+    let first_stats = frame_stats_samples
+        .iter()
+        .find_map(|(at, stats)| stats.as_ref().ok().map(|stats| (*at, *stats)));
+    let last_stats = frame_stats_samples
+        .iter()
+        .rev()
+        .find_map(|(at, stats)| stats.as_ref().ok().map(|stats| (*at, *stats)));
+    // PresentCount identifies the last presented image; skipped present IDs
+    // prevent its delta from proving a count of distinct displayed frames.
+    // PresentRefreshCount is a vblank ordinal, not an image count. In addition,
+    // this hidden standalone window is not the game/FG proxy required by the
+    // interface contract. Neither rate is promoted into the displayed-FPS gate.
+    let displayed_fps_source = "standalone-hidden-window-no-game-or-fg-proxy";
+    let derived_presented_fps = match (first_stats, last_stats) {
+        (Some((first_at, first)), Some((last_at, last)))
+            if stats_sample_count == FRAMES as usize
+                && last_at > first_at
+                && last.present_count > first.present_count =>
+        {
+            let present_delta = last.present_count.saturating_sub(first.present_count);
+            let elapsed = last_at.duration_since(first_at).as_secs_f64();
+            let fps = (f64::from(present_delta) / elapsed).round() as u32;
+            if fps > 0 {
+                Some((present_delta, fps))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    println!(
+        "runtime_dxgi_stats_samples={} class=measured source=dxgi-swap-chain-get-frame-statistics",
+        stats_sample_count
+    );
+    println!(
+        "runtime_dxgi_stats_errors={} class=measured source=dxgi-swap-chain-get-frame-statistics",
+        frame_stats_samples.len() - stats_sample_count
+    );
+    for (_, stats) in &frame_stats_samples {
+        if let Err(error) = stats {
+            println!(
+                "runtime_dxgi_stats_error={} class=measured source=dxgi-swap-chain-get-frame-statistics",
+                error
+            );
+        }
+    }
+    if let Some((_, first)) = first_stats {
+        for line in first.report_lines() {
+            println!("runtime_dxgi_first_{line}");
+        }
+    }
+    if let Some((_, last)) = last_stats {
+        for line in last.report_lines() {
+            println!("runtime_dxgi_last_{line}");
+        }
+    }
+    match derived_presented_fps {
+        Some((delta, _)) => println!(
+            "runtime_dxgi_present_id_delta={} class=derived source=dxgi-swap-chain-get-frame-statistics",
+            delta
+        ),
+        None => println!(
+            "runtime_dxgi_present_id_delta=unavailable class=unavailable source=dxgi-statistics-missing-or-not-advancing"
+        ),
+    }
+    match derived_presented_fps {
+        Some((_, fps)) => println!(
+            "runtime_observed_present_id_rate_hz={} class=derived source=dxgi-present-id-delta-over-observer-wall-not-displayed-fps",
+            fps
+        ),
+        None => println!(
+            "runtime_observed_present_id_rate_hz=unavailable class=unavailable source=dxgi-statistics-missing-or-not-advancing"
+        ),
+    }
+    println!(
+        "runtime_derived_displayed_fps=unavailable class=unavailable source={}",
+        displayed_fps_source
+    );
     let min_wall = frame_wall_ms.iter().copied().fold(f64::INFINITY, f64::min);
     let max_wall = frame_wall_ms.iter().copied().fold(0.0_f64, f64::max);
     let equality_count = real_frames.iter().filter(|frame| frame.equality).count();
@@ -2133,7 +2222,7 @@ pub fn run_hw_runtime_present() {
         ),
         gpu_idle_ms: GateField::unavailable("no-gpu-timestamp-query"),
         native_fps: GateField::derived(derived_native_fps, "previous-frame-wall-derived"),
-        displayed_fps: GateField::unavailable("no-streamline-or-fsr-proxy"),
+        displayed_fps: GateField::unavailable(displayed_fps_source),
         p99_ms: GateField::derived(frames.p99().ceil() as u64, "native-frame-stats-ceil"),
         p999_ms: GateField::derived(frames.p99_9().ceil() as u64, "native-frame-stats-ceil"),
         copy_back_ms: GateField::derived(
