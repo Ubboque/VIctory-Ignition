@@ -1857,3 +1857,106 @@ This checkpoint makes refresh overhead traceably usable in the present probe
 while keeping the observation short of a verdict. It does not provide a complete
 gate sample, game frame source, Streamline/FSR proxy, gameplay FPS, VRAM,
 stutter, displayed FPS, GPU idle, or game-asset growth conclusion.
+
+## Checkpoint 28 — derived growth observation from live ledger samples
+
+### Implemented
+
+- Both hardware probes sample the registry ledger after every reclaimed frame.
+  Each sample records live committed, occupied, and authoritative bytes; the
+  cumulative `reclaimed` column and process-scoped DXGI usage are deliberately
+  excluded from the growth decision.
+- `unbounded_growth` is derived as observed when any per-frame live ledger value
+  is non-zero or increases across adjacent samples. All corrected runs sampled
+  `32` frames with maxima of `0` live committed, `0` live occupied, and `0`
+  authoritative bytes, so the derived field was `false`.
+- This is a bounded in-probe observation of registry-owned live state. It is not
+  a proof about long-term game VRAM, driver-managed memory, allocation churn,
+  OS commit, or cumulative reclaimed volume.
+- The runtime-only probe is now `10/13` usable with `gpu_idle_ms`,
+  `displayed_fps`, and `refresh_ms` unavailable. The present probe is `11/13`
+  usable with only `gpu_idle_ms` and `displayed_fps` unavailable. No gate
+  sample, pass, gameplay FPS, VRAM, stutter, or displayed-FPS result is produced.
+
+### Validation performed
+
+- `cargo fmt --all --check` — exit code `0`.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean, exit code `0`.
+- `cargo test --workspace --all-targets` — 125 passed, 0 failed
+  (`core` 14, `d3d12` 18, `gpu` 16, `memory` 32, `runtime` 45, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo build --release -p victory-reborn` — exit code `0`, before all hardware
+  runs.
+- `victory-reborn.exe --hw-runtime` — 4 successes, 0 failures.
+- `victory-reborn.exe --hw-runtime-present` — 4 successes, 0 failures.
+
+### Measured growth-window and gate evidence
+
+Build log: `local-kbm/phase17-growth-release-build-v1.log`, SHA-256
+`E7A565C0FBCBD2613DF36FCA7570CC138DB10851FD76078C4C0452D07FFD9758`.
+Fmt log: `local-kbm/phase17-growth-fmt-v1.log`, SHA-256
+`DE978F24F8CE9B1CD0BB30168E9ED3064A492041FA8FF3326F288DB1DFBEBCFB`.
+Clippy log: `local-kbm/phase17-growth-clippy-v1.log`, SHA-256
+`2482BE61CB464179139EE2DB763FEEFBAC7627FCE56BB52300A765ADA063A1F3`.
+Validation log: `local-kbm/phase17-growth-validation-v1.log`, SHA-256
+`7090B27011CE281B87ED76DB232BB34FB559B970AA77E827111E9E10DC203FFE`.
+Stress log: `local-kbm/phase17-growth-concurrent-stress-v1.log`, SHA-256
+`7102CC39E795BFECE5A80DE5B473F429B92B925A6FA22A31B652792F41D336C8`.
+Runtime logs: `local-kbm/phase17-growth-runtime-v1.log` (SHA-256
+`05E3F7909E6560AF5FC5CCAF094ABCEC0CA80B2C2D93715D42B5E849696C0D85`),
+`phase17-growth-runtime-v2.log` (SHA-256
+`B841C7492AD7D2D4E651552D3FA053D38A69CE530E8BD947B79728404168686D`), and
+`phase17-growth-runtime-v1-repeat.log` (SHA-256
+`E9B4DE5E22CE0EDF487573EC36EF3C08D54E9AF18A9838ABE37EDEB7ADF81382`).
+Present logs: `local-kbm/phase17-growth-present-v1.log` (SHA-256
+`34A3FCF7FCBEAC0372721677BB54FB61FCEA141F76429F0B5220DCBA5EF1B737`),
+`phase17-growth-present-v2.log` (SHA-256
+`B45B438B5F6166254D923DA8CA7704EE244267C17F37411A51E5432C8A6228F7`), and
+`phase17-growth-present-v1-repeat.log` (SHA-256
+`3931D4FB0E68B0ED910D7A42CFC4605ADF4E65F5BE760ECC489F9320A70DB737`).
+Release executable SHA-256:
+`243CB5555B02E9433924F42EE690CE273F9AE6FC4546CDAEDECE5111CE14D352`.
+
+Validation was performed at parent commit `034c92b` with the checkpoint source
+and documentation files modified in the working tree; no push, deploy, settings
+change, readiness touch, or game launch occurred. Environment: Windows 11 Home
+`10.0.26200`; Intel i5-12400F with 12 logical processors; NVIDIA GeForce RTX
+3060 driver `32.0.16.2101` dated `2026-10-19`; Cargo release profile reported as
+`optimized + debuginfo`. Scenario: 32 native frame-loop iterations with one
+registry-owned real D3D12 copy frame each; the present probe adds one hidden
+1440 × 1440 two-buffer flip-discard swap chain with one clear/present per frame.
+Physical cores, system RAM, FG capability, actual displayed frames, GPU idle,
+monitor period, allocation stacks, and long-term growth are unavailable;
+ownership is source-traced to the registry, provider, probe, frame loop, swap
+chain, and COM handles.
+
+Across all 8 corrected successes:
+
+- The growth window had `32` samples in every run with maximum live committed,
+  occupied, and authoritative bytes all `0`. Derived `unbounded_growth` was
+  `false` in `8/8`. Classification: measured live ledger maxima and derived
+  in-probe observation; not OS, driver, gameplay VRAM, churn, or long-term proof.
+- Mapped-readback wall was `0.003–0.578 ms` and derived `copy_back_ms` was `1 ms`
+  in `8/8`. Classification: measured interval and derived ceiling.
+- Runtime-only observations had `10/13` usable fields and missing
+  `gpu_idle_ms`, `displayed_fps`, and `refresh_ms`. Present observations had
+  `11/13` usable fields and missing `gpu_idle_ms` and `displayed_fps`. Counters
+  in every run were `0` evaluations, `33` unavailable results, `1` incomplete
+  observation, and `0` failures; no sample or pass was produced.
+  Classification: measured fail-closed contract.
+- Present-probe derived `refresh_ms` remained `30–31 ms`, above the recorded
+  milestone and final thresholds. No verdict was produced because the
+  observation is still incomplete. Classification: derived threshold concern.
+- Runtime native previous-frame-wall p50 was `2.273–2.408 ms` in the four
+  runtime successes; present-probe p50 was `33.320–33.332 ms`. Process-scoped
+  deltas were dedicated `0` / shared `+2,129,920` bytes in runtime-only runs and
+  dedicated `+35,651,584` / shared `+4,202,496` bytes in present runs.
+  Classification: measured probe timing and derived deltas, not gameplay.
+- Resource sample after probing: C free `20.72 GB`, D free `684.01 GB`, free
+  physical RAM `6.84 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint reduces the unavailable gate fields to GPU idle and displayed
+FPS. It still has no complete gate sample, game frame source, Streamline/FSR
+proxy, gameplay FPS, VRAM, stutter, displayed FPS, GPU idle timing, or long-term
+growth proof.

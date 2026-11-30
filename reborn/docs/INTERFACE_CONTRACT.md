@@ -291,6 +291,12 @@ production behavior.
   derived only from a measured `Present` CPU wall taken after the graphics
   fence completes, and must be labeled as standalone present overhead. If no
   swap chain or measured present exists, it stays unavailable.
+- `unbounded_growth` may be derived only from measured live registry-ledger
+  samples across the observed frame window. Cumulative `reclaimed` bytes,
+  process-scoped DXGI usage, and driver-managed memory are excluded from that
+  decision. A false result is bounded to the sampled window and is not proof
+  about game VRAM, allocation churn, OS commit, or long-term retention. The
+  field stays unavailable if no live samples exist.
 - `FrameLoop::evaluate_gate_observation()` counts incomplete observations as
   unavailable and reports them separately from evaluated samples and failures.
 - A native/display boundary may expand one accepted `PresentPlan` into one

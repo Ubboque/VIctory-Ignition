@@ -1357,6 +1357,7 @@ pub fn run_hw_runtime() {
     let mut last_native_ms = warmup.total_wall_ms;
 
     let mut real_frames = Vec::with_capacity(FRAMES as usize);
+    let mut growth_samples = Vec::with_capacity(FRAMES as usize);
     let mut frame_wall_ms = Vec::with_capacity(FRAMES as usize);
     let mut cpu_prepare_ms = Vec::with_capacity(FRAMES as usize);
     for frame in 1..=FRAMES {
@@ -1427,6 +1428,8 @@ pub fn run_hw_runtime() {
         frame_wall_ms.push(wall_ms);
         last_native_ms = wall_ms;
         real_frames.push(real);
+        let live = registry.ledger(0);
+        growth_samples.push((live.committed, live.occupied, live.authoritative));
     }
 
     let loop_stats = frame_loop.stats();
@@ -1471,6 +1474,32 @@ pub fn run_hw_runtime() {
         .iter()
         .map(|frame| frame.copy_back_wall_ms)
         .fold(0.0_f64, f64::max);
+    let max_live_committed = growth_samples
+        .iter()
+        .map(|sample| sample.0)
+        .max()
+        .unwrap_or(0);
+    let max_live_occupied = growth_samples
+        .iter()
+        .map(|sample| sample.1)
+        .max()
+        .unwrap_or(0);
+    let max_live_authoritative = growth_samples
+        .iter()
+        .map(|sample| sample.2)
+        .max()
+        .unwrap_or(0);
+    let growth_observed = growth_samples.iter().enumerate().any(|(index, sample)| {
+        let (committed, occupied, authoritative) = *sample;
+        if committed > 0 || occupied > 0 || authoritative > 0 {
+            return true;
+        }
+        if index == 0 {
+            return false;
+        }
+        let previous = growth_samples[index - 1];
+        committed > previous.0 || occupied > previous.1 || authoritative > previous.2
+    });
     let max_cpu_prepare = cpu_prepare_ms.iter().copied().fold(0.0_f64, f64::max);
     let sum_wall_ms: f64 = frame_wall_ms.iter().sum();
     let derived_native_fps = if sum_wall_ms > 0.0 {
@@ -1541,6 +1570,17 @@ pub fn run_hw_runtime() {
         "runtime_copy_back_wall_range_ms={:.3}-{:.3} class=measured source=std-instant-after-queue-fence",
         min_copy_back, max_copy_back
     );
+    println!(
+        "runtime_growth_window_samples={} max_live_committed={} max_live_occupied={} max_live_authoritative={} class=measured source=registry-ledger-per-frame",
+        growth_samples.len(),
+        max_live_committed,
+        max_live_occupied,
+        max_live_authoritative
+    );
+    println!(
+        "runtime_growth_observed={} class=derived source=registry-live-window",
+        growth_observed
+    );
 
     let provider_lines = registry
         .with_backing(|provider| provider.report_lines())
@@ -1596,7 +1636,7 @@ pub fn run_hw_runtime() {
             equality_count != FRAMES as usize,
             "mapped-readback-equality",
         ),
-        unbounded_growth: GateField::unavailable("short-probe-no-growth-window"),
+        unbounded_growth: GateField::derived(growth_observed, "registry-live-ledger-window"),
     };
     for line in observation.report_lines() {
         println!("{line}");
@@ -1632,17 +1672,13 @@ pub fn run_hw_runtime() {
     assert!(gate_result.sample.is_none());
     assert_eq!(
         gate_result.missing_fields,
-        vec![
-            "gpu_idle_ms",
-            "displayed_fps",
-            "refresh_ms",
-            "unbounded_growth"
-        ]
+        vec!["gpu_idle_ms", "displayed_fps", "refresh_ms"]
     );
     assert_eq!(equality_count, FRAMES as usize);
     assert_eq!(observed_count, FRAMES as usize);
     assert_eq!(stale_rejected, FRAMES as usize);
     assert_eq!(reclaimed, FRAMES.saturating_mul(PAYLOAD_BYTES));
+    assert!(!growth_observed);
 }
 
 /// Standalone native/display boundary probe. It correlates one FrameLoop native
@@ -1785,6 +1821,7 @@ pub fn run_hw_runtime_present() {
     let mut display_boundary = DisplayBoundary::new();
 
     let mut real_frames = Vec::with_capacity(FRAMES as usize);
+    let mut growth_samples = Vec::with_capacity(FRAMES as usize);
     let mut receipts = Vec::with_capacity(FRAMES as usize);
     let mut frame_wall_ms = Vec::with_capacity(FRAMES as usize);
     let mut cpu_prepare_ms = Vec::with_capacity(FRAMES as usize);
@@ -1906,6 +1943,8 @@ pub fn run_hw_runtime_present() {
         last_native_ms = wall_ms;
         real_frames.push(real);
         receipts.push(receipt);
+        let live = registry.ledger(0);
+        growth_samples.push((live.committed, live.occupied, live.authoritative));
     }
 
     let loop_stats = frame_loop.stats();
@@ -1943,6 +1982,32 @@ pub fn run_hw_runtime_present() {
         .iter()
         .map(|frame| frame.copy_back_wall_ms)
         .fold(0.0_f64, f64::max);
+    let max_live_committed = growth_samples
+        .iter()
+        .map(|sample| sample.0)
+        .max()
+        .unwrap_or(0);
+    let max_live_occupied = growth_samples
+        .iter()
+        .map(|sample| sample.1)
+        .max()
+        .unwrap_or(0);
+    let max_live_authoritative = growth_samples
+        .iter()
+        .map(|sample| sample.2)
+        .max()
+        .unwrap_or(0);
+    let growth_observed = growth_samples.iter().enumerate().any(|(index, sample)| {
+        let (committed, occupied, authoritative) = *sample;
+        if committed > 0 || occupied > 0 || authoritative > 0 {
+            return true;
+        }
+        if index == 0 {
+            return false;
+        }
+        let previous = growth_samples[index - 1];
+        committed > previous.0 || occupied > previous.1 || authoritative > previous.2
+    });
     let max_cpu_prepare = cpu_prepare_ms.iter().copied().fold(0.0_f64, f64::max);
     let sum_wall_ms: f64 = frame_wall_ms.iter().sum();
     let derived_native_fps = if sum_wall_ms > 0.0 {
@@ -2021,6 +2086,17 @@ pub fn run_hw_runtime_present() {
         "runtime_copy_back_wall_range_ms={:.3}-{:.3} class=measured source=std-instant-after-queue-fence",
         min_copy_back, max_copy_back
     );
+    println!(
+        "runtime_growth_window_samples={} max_live_committed={} max_live_occupied={} max_live_authoritative={} class=measured source=registry-ledger-per-frame",
+        growth_samples.len(),
+        max_live_committed,
+        max_live_occupied,
+        max_live_authoritative
+    );
+    println!(
+        "runtime_growth_observed={} class=derived source=registry-live-window",
+        growth_observed
+    );
 
     let ledger = registry.ledger(0);
     println!(
@@ -2073,7 +2149,7 @@ pub fn run_hw_runtime_present() {
             equality_count != FRAMES as usize,
             "mapped-readback-equality",
         ),
-        unbounded_growth: GateField::unavailable("short-probe-no-growth-window"),
+        unbounded_growth: GateField::derived(growth_observed, "registry-live-ledger-window"),
     };
     for line in observation.report_lines() {
         println!("{line}");
@@ -2117,12 +2193,13 @@ pub fn run_hw_runtime_present() {
     assert!(gate_result.sample.is_none());
     assert_eq!(
         gate_result.missing_fields,
-        vec!["gpu_idle_ms", "displayed_fps", "unbounded_growth"]
+        vec!["gpu_idle_ms", "displayed_fps"]
     );
     assert_eq!(equality_count, FRAMES as usize);
     assert_eq!(observed_count, FRAMES as usize);
     assert_eq!(stale_rejected, FRAMES as usize);
     assert_eq!(reclaimed, FRAMES.saturating_mul(PAYLOAD_BYTES));
+    assert!(!growth_observed);
 }
 
 /// Exercises the classified run-identity contract. The synthetic binary has no

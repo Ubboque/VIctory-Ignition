@@ -161,13 +161,13 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 - **State:** standalone runtime, fail-closed labeled gate observation, a
   hidden-window native/display present boundary, a measured CPU readback wall
-  for `copy_back_ms`, and derived refresh overhead from a standalone `Present`
-  call are complete; real game rendering path and complete measured gate sample
-  remain absent.
+  for `copy_back_ms`, derived refresh overhead from a standalone `Present` call,
+  and a derived live-ledger growth observation are complete; real game rendering
+  path and complete measured gate sample remain absent.
 - `FrameLoop`, `SubmissionQueue`, present policy, hardware-informed AutoTune,
   registry-owned real D3D12 frames, measured standalone previous-frame wall
-  input, measured mapped-readback wall, and fail-closed gate sampling now run in
-  one opt-in probe.
+  input, measured mapped-readback wall, per-frame live ledger samples, and
+  fail-closed gate sampling now run in one opt-in probe.
 - A labeled observation carries all 13 final-gate fields with evidence classes.
   An incomplete observation produces no `GateSample` and no pass; only
   `Measured` or `Derived` fields with values can be evaluated.
@@ -177,6 +177,10 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 - `refresh_ms` means refresh overhead, not monitor period. In the present probe
   it is derived from the ceiling of the measured DXGI `Present` CPU wall after
   the graphics fence completes; it stays unavailable without a swap chain.
+- `unbounded_growth` is derived from measured live committed, occupied, and
+  authoritative registry-ledger samples after each reclaimed frame. Cumulative
+  reclaimed bytes and process-scoped DXGI usage are excluded; a false result is
+  only a bounded in-probe observation.
 - A policy-only FG proxy boundary converts each native present plan into one
   native intent and bounded proxy intents. Proxy intents reuse the native fence
   and never submit, signal, or enter native frame statistics.
@@ -189,10 +193,10 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 10 — real D3D12 boundary
 
-- **State:** Checkpoints 14–27 complete; standalone runtime, fail-closed gate
+- **State:** Checkpoints 14–28 complete; standalone runtime, fail-closed gate
   observation, real hidden-window present boundary, labeled readback-wall
-  derivation, and derived standalone refresh overhead exist, but the game
-  runtime remains unconnected.
+  derivation, derived standalone refresh overhead, and live-ledger growth
+  observation exist, but the game runtime remains unconnected.
 - A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
   reads DXGI adapter capacities, identity, LUID, node count, and creation wall
   time.
@@ -245,6 +249,10 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   `Present` wall after the graphics fence completes. Only the present probe
   becomes `10/13` usable; the derived value exceeds recorded thresholds but no
   verdict is produced because the observation remains incomplete.
+- A fifteenth opt-in checkpoint derives `unbounded_growth` from measured live
+  registry-ledger samples after each reclaimed frame. The runtime probe becomes
+  `10/13` usable and the present probe `11/13`; both still fail closed and no
+  long-term or gameplay VRAM conclusion is made.
 - Registry content equality without verified readback still fails closed; the
   standalone upload readback proves only its synthetic payload.
 - No game authorship, shader/pipeline path, Streamline/FSR proxy, or game path
@@ -1043,6 +1051,82 @@ Derived refresh overhead validation:
   `phase16-refresh-present-v1-repeat.log` (SHA-256
   `97511BFBDC67FF45E4EE522EFF92087F5B4EF133D651D4F8A396689525E6A955`).
 
+Live-ledger growth validation:
+
+- Source locations: `apps/victory-reborn/src/bench.rs` samples
+  `registry.ledger(0).committed/occupied/authoritative` after each reclaimed
+  frame and labels `runtime_growth_observed` plus the gate field as derived;
+  `crates/memory/src/ledger.rs` defines the separate live and cumulative
+  columns. No cumulative `reclaimed` value and no process-scoped DXGI delta is
+  used in the growth decision.
+- Validation was performed at parent commit `034c92b` with the checkpoint files
+  modified in the working tree; no push, deploy, settings change, readiness
+  touch, or game launch occurred. Classification: measured git state.
+- `cargo fmt --all --check` — exit code `0`.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean, exit code `0`.
+- `cargo test --workspace --all-targets` — `125 passed, 0 failed`
+  (`core` 14, `d3d12` 18, `gpu` 16, `memory` 32, `runtime` 45, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo build --release -p victory-reborn` — exit code `0` before all hardware
+  runs. `victory-reborn.exe --hw-runtime` and `--hw-runtime-present` each had
+  `4/4` successes and `0 failures`. Classification: measured.
+- Every run sampled `32` frames with maximum live committed, occupied, and
+  authoritative bytes all `0`; derived `unbounded_growth` was `false` in `8/8`.
+  Classification: measured live ledger maxima and derived bounded observation,
+  not OS, driver, gameplay VRAM, churn, or long-term proof.
+- The runtime-only probe reached `10/13` usable gate fields and missed
+  `gpu_idle_ms`, `displayed_fps`, and `refresh_ms`. The present probe reached
+  `11/13` and missed only `gpu_idle_ms` and `displayed_fps`. Both kept `0`
+  evaluations, `33` unavailable results, `1` incomplete observation, `0`
+  failures, no sample, and no pass. Classification: measured fail-closed
+  contract.
+- Mapped CPU-visible readback wall was `0.003–0.578 ms` and derived
+  `copy_back_ms` was `1 ms` in `8/8`. Classification: measured interval and
+  derived ceiling; not GPU copy duration.
+- Present derived `refresh_ms` remained `30–31 ms`, above the recorded milestone
+  and final thresholds; no verdict was produced because the observation is
+  incomplete. Classification: derived threshold concern.
+- Runtime native previous-frame-wall p50 was `2.273–2.408 ms` and present-probe
+  p50 was `33.320–33.332 ms`; present wall was `5.942–30.416 ms`. Classification:
+  measured standalone `std::Instant`, not gameplay pacing, stutter, or displayed
+  FPS.
+- Process-scoped deltas were dedicated `0` and shared `+2,129,920` bytes in the
+  runtime probe, and dedicated `+35,651,584` and shared `+4,202,496` bytes in
+  the present probe while resources stayed live. Classification: derived
+  deltas; no release-to-baseline or gameplay VRAM claim.
+- Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+  processors; RTX 3060 driver `32.0.16.2101` dated `2026-10-19`; Cargo release
+  profile reported as `optimized + debuginfo`. Physical cores, system RAM, FG
+  capability, actual displayed frames, GPU idle, monitor period, allocation
+  stacks, and long-term growth are unavailable; ownership is source-traced to
+  the registry, provider, probe, frame loop, swap chain, and COM handles.
+- Release executable SHA-256:
+  `243CB5555B02E9433924F42EE690CE273F9AE6FC4546CDAEDECE5111CE14D352`.
+- Raw evidence: `local-kbm/phase17-growth-release-build-v1.log` (SHA-256
+  `E7A565C0FBCBD2613DF36FCA7570CC138DB10851FD76078C4C0452D07FFD9758`),
+  `phase17-growth-fmt-v1.log` (SHA-256
+  `DE978F24F8CE9B1CD0BB30168E9ED3064A492041FA8FF3326F288DB1DFBEBCFB`),
+  `phase17-growth-clippy-v1.log` (SHA-256
+  `2482BE61CB464179139EE2DB763FEEFBAC7627FCE56BB52300A765ADA063A1F3`),
+  `phase17-growth-validation-v1.log` (SHA-256
+  `7090B27011CE281B87ED76DB232BB34FB559B970AA77E827111E9E10DC203FFE`),
+  `phase17-growth-concurrent-stress-v1.log` (SHA-256
+  `7102CC39E795BFECE5A80DE5B473F429B92B925A6FA22A31B652792F41D336C8`),
+  `phase17-growth-runtime-v1.log` (SHA-256
+  `05E3F7909E6560AF5FC5CCAF094ABCEC0CA80B2C2D93715D42B5E849696C0D85`),
+  `phase17-growth-runtime-v2.log` (SHA-256
+  `B841C7492AD7D2D4E651552D3FA053D38A69CE530E8BD947B79728404168686D`),
+  `phase17-growth-runtime-v1-repeat.log` (SHA-256
+  `E9B4DE5E22CE0EDF487573EC36EF3C08D54E9AF18A9838ABE37EDEB7ADF81382`),
+  `phase17-growth-present-v1.log` (SHA-256
+  `34A3FCF7FCBEAC0372721677BB54FB61FCEA141F76429F0B5220DCBA5EF1B737`),
+  `phase17-growth-present-v2.log` (SHA-256
+  `B45B438B5F6166254D923DA8CA7704EE244267C17F37411A51E5432C8A6228F7`), and
+  `phase17-growth-present-v1-repeat.log` (SHA-256
+  `3931D4FB0E68B0ED910D7A42CFC4605ADF4E65F5BE760ECC489F9320A70DB737`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -1124,6 +1208,10 @@ Derived refresh overhead validation:
   field in the present probe, while the derived `30–31 ms` overhead remained a
   documented threshold concern and no verdict was produced.
   Classification: measured call wall and derived ceiling.
+- Measured live registry-ledger samples made `unbounded_growth` usable in `8/8`
+  runs with all live maxima at `0`, leaving only GPU idle and displayed FPS
+  unavailable. Classification: measured bounded window and derived observation;
+  no long-term, OS, driver, gameplay VRAM, or churn proof.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -1131,26 +1219,26 @@ Derived refresh overhead validation:
 
 1. Real device, process-memory, heap, placed-buffer, registry-backed, queue,
    fence, standalone upload, swap-chain, clear/present, registry-connected GPU,
-   standalone runtime, hidden-window present-boundary, labeled readback-wall, and
-   standalone refresh-overhead probes now exist. Registry-owned work is connected
-   to `FrameLoop` and a standalone present path, but the game runtime, complete
-   gate sample, and game frame source remain absent, so Phase 1 is not validated
-   in gameplay. Confidence: high.
+   standalone runtime, hidden-window present-boundary, labeled readback-wall,
+   standalone refresh-overhead, and live-ledger growth probes now exist.
+   Registry-owned work is connected to `FrameLoop` and a standalone present path,
+   but the game runtime, complete gate sample, and game frame source remain
+   absent, so Phase 1 is not validated in gameplay. Confidence: high.
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
 3. Synthetic submission, present, AutoTune, frame-loop, and launcher policies
    exist, and one standalone runtime now connects the frame loop to
-   registry-owned GPU work, a hidden DXGI present path, a derived readback gate
-   field, and derived standalone refresh overhead, but no real path connects the
-   remaining gate fields, Streamline/FSR proxy, or registry-owned resources to a
-   presented game frame. Only GPU idle, displayed FPS, and unbounded growth
-   remain unavailable; the derived refresh overhead itself exceeds recorded
-   thresholds. Confidence: high.
+   registry-owned GPU work, a hidden DXGI present path, derived readback and
+   refresh gate fields, and a bounded live-ledger growth observation, but no real
+   path connects the remaining gate fields, Streamline/FSR proxy, or
+   registry-owned resources to a presented game frame. Only GPU idle and
+   displayed FPS remain unavailable; the derived refresh overhead itself exceeds
+   recorded thresholds. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample after the refresh-overhead present probe: C free
-   `20.72 GB`, D free `684.01 GB`, free physical RAM `6.88 GB`, visible RAM
+5. Latest resource sample after the live-ledger growth probe: C free
+   `20.72 GB`, D free `684.01 GB`, free physical RAM `6.84 GB`, visible RAM
    `15.85 GB`; continued work must remain bounded. Classification: measured.
    Confidence: high.
 
@@ -1159,15 +1247,16 @@ Derived refresh overhead validation:
 1. Standalone real D3D12 integration is now explicitly authorized. Device,
    process-memory, heap, placed-buffer, registry-backing, queue, fence, verified
    upload, swap-chain, clear/present, registry-connected GPU, standalone runtime,
-   hidden-window present-boundary, readback-wall gate derivation, and refresh
-   overhead derivation checkpoints are complete; the next checkpoint is the
-   three remaining labeled gate fields with real Streamline/FSR proxy evidence.
+   hidden-window present-boundary, readback-wall gate derivation, refresh
+   overhead derivation, and live-ledger growth derivation checkpoints are
+   complete; the next checkpoint is the two remaining labeled gate fields with
+   real Streamline/FSR proxy and GPU-timing evidence.
 2. Continue with real proxy-boundary measurements that preserve native-only
    submission and displayed-frame separation before any game path is considered;
-   displayed FPS and GPU idle remain unavailable until such evidence exists, and
-   unbounded growth needs a longer measured window before it can be derived.
+   displayed FPS and GPU idle remain unavailable until such evidence exists.
    The derived `30–31 ms` refresh overhead must be treated as a threshold
-   concern rather than a pass.
+   concern rather than a pass, and the bounded `false` growth observation must
+   not be generalized to long-term gameplay VRAM.
 3. Keep the pure gate contract fail-closed until all 13 fields are measured or
    traceably derived from labeled measurements; rebuild and hash the release
    executable before every hardware evidence run.
