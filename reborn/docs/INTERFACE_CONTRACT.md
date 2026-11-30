@@ -253,3 +253,20 @@ production behavior.
   game VRAM savings, or a leak claim.
 - Probe-local upload, readback, allocator, and command-list objects remain
   outside registry authority and must be labeled by source-traced ownership.
+- A standalone runtime integration may feed `FrameLoop` from a hardware-detected
+  `HardwareProfile`, but every unavailable profile field must remain explicitly
+  unavailable. AutoTune output stays derived policy; it is never a measured FPS
+  or memory result.
+- One native `FrameLoop` item fence must correspond to one real queue-local
+  fence when the probe connects both. Settlement remains head-of-flight and may
+  occur only after that real fence completes outside registry locks.
+- A measured native timing input may be the previous standalone probe frame's
+  wall time. It must be labeled as probe timing, never as gameplay frame pacing,
+  displayed FPS, or stutter evidence.
+- Present policy attached to such a runtime may count native and displayed
+  policy frames, but actual displayed frames remain unavailable until a real
+  swap chain and FG proxy are measured. `streamline_fsr_attached=false` is
+  required until that proxy checkpoint exists.
+- Gate sampling in an integrated runtime must call the pure evaluator with an
+  explicit `None` until a measured sample exists; `Unavailable` is reported and
+  counted, never converted into a pass.

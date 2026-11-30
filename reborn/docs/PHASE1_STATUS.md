@@ -1271,3 +1271,112 @@ This checkpoint does not connect registry-owned GPU work to `FrameLoop` or
 `SubmissionQueue`, does not present a registry-owned frame, does not feed
 AutoTune with measured native frames, does not evaluate a real gate sample, and
 does not claim gameplay FPS, VRAM improvement, or stutter improvement.
+
+## Checkpoint 23 — standalone runtime over registry-owned GPU frames
+
+### Implemented
+
+- `victory-reborn --hw-runtime` connects one hardware-detected profile to
+  `recommended_plan()`, `FrameLoop`, `SubmissionQueue`, `PresentPlanner`, and
+  registry-owned real D3D12 copy frames in one standalone process. No game,
+  swap chain, Streamline/FSR proxy, settings write, readiness touch, or deploy
+  is involved.
+- The profile uses measured available logical threads, measured adapter name,
+  and measured DXGI dedicated capacity. Physical cores, total system RAM, and
+  FG capability remain explicitly unavailable; no value is inferred for them.
+- `RegistryGpuFrameRequest` and `submit_registry_gpu_frame()` produce a
+  classified frame record for one `materialise()` → copy-upload → mapped
+  readback → queue-local fence wait → `complete_fence()` → claim/wait/finalize
+  sequence. `RegistryGpuFrame::report_lines()` labels each result and denies
+  gameplay FPS and OS release-to-baseline claims.
+- Each native `FrameLoop` item fence is the same `QueueId::COPY` serial used by
+  the real frame. Present consumes only the native frame with its producing
+  fence; displayed/FG frames remain policy counters only. Head-of-flight
+  settlement follows the real fence completion.
+- `native_ms` is the previous frame's measured standalone wall time after a
+  warm-up frame. This is a measured probe timing input, not a gameplay frame or
+  FPS measurement. Present timing fields are absent and stay unavailable.
+- Gate sampling calls `evaluate_gate(None)` on every native frame. The gate
+  reports `Unavailable`, never a pass, and no measured gate sample is invented.
+
+### Validation performed
+
+- `cargo fmt --all --check` — exit code `0`.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean, exit code `0`.
+- `cargo test --workspace --all-targets` — 116 passed, 0 failed
+  (`core` 14, `d3d12` 17, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-runtime` — 1 recorded success
+  plus 3 repeated successes, 4 successes, 0 failures.
+
+### Measured hardware evidence
+
+Fmt log: `local-kbm/phase12-hw-runtime-fmt-v1.log`, SHA-256
+`DE978F24F8CE9B1CD0BB30168E9ED3064A492041FA8FF3326F288DB1DFBEBCFB`.
+Clippy log: `local-kbm/phase12-hw-runtime-clippy-v1.log`, SHA-256
+`DA8D2C5D29EA280F0946F7EDDA212A2625126B812D51B8BE2C32F93A62BDC0A0`.
+Validation log: `local-kbm/phase12-hw-runtime-validation-v1.log`, SHA-256
+`CE2A4955C65534EA181F8CFCCA81B0B6E774BAC4A08B5D2F86E95550CE23C3DC`.
+Stress log: `local-kbm/phase12-hw-runtime-concurrent-stress-v1.log`, SHA-256
+`3ACDD32A2A55C22ABB10301C83B93A8D4BDC1A8A985EF6BD5747D12124943B9F`.
+Bench log: `local-kbm/phase12-hw-runtime-bench-v1.log`, SHA-256
+`B935842B58322349BDE5718554156E4D6C9E1ECB0C31A2D2F7249BD5FCA9AAEF`.
+Repeat log: `local-kbm/phase12-hw-runtime-bench-v1-repeat.log`, SHA-256
+`95BF63DFCC7190386B9FFEA3502A47B82E7207B7FD8CBAC9E499D19BECF0E07A`.
+Release executable SHA-256:
+`30D2A3DF126EBD3C21A3E7BC95B7563418BA2A3102172C80DF1B04BC8DD43B3B`.
+
+Validation was performed at parent commit `541164f` with the checkpoint source
+and documentation files modified in the working tree; no commit, push, deploy,
+settings change, readiness touch, or game launch occurred during validation.
+Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+processors; NVIDIA GeForce RTX 3060 driver `32.0.16.2101` dated `2026-10-19`.
+Build configuration: Cargo release profile reported as `optimized + debuginfo`.
+Scenario: one process per run, one real copy queue with one queue-local fence,
+one registry-owned 4,096-byte placed resource per native frame, one real
+registry frame and one model frame per loop iteration, and 32 native frames.
+Allocation stack capture is unavailable; ownership is source-traced to the
+registry, provider, probe, frame loop, and COM handles.
+
+Across 4 successes:
+
+- Hardware-informed AutoTune emitted `performance`, series-s, `1080 × 1440`,
+  performance upscale, FSR policy, native cap `30`, and displayed target `60`.
+  Classification: derived policy from measured logical-thread, adapter-name,
+  and dedicated-capacity inputs; not gameplay FPS.
+- Frame loop reported `32` native frames, `32` recorded native samples,
+  `32` submitted/completed batches, `0` in-flight, `0` rejected submissions,
+  `32` head-of-flight settlements, and `0` rejected settlements — measured.
+- Native sample percentiles from previous standalone frame wall time were p50
+  `2.150–2.379 ms`, p95 `2.593–2.733 ms`, p99 `2.655–7.303 ms`, max
+  `2.657–9.341 ms`; direct frame wall range was `1.119–2.822 ms`. Classification:
+  measured standalone `std::Instant`, not gameplay frame pacing.
+- Real GPU frames verified `32/32` mapped-readback byte equalities, `32/32`
+  observed queue-local fences, and `32/32` stale reclaim rejections. Registry
+  reclaim finalized `131,072` bytes across the 32 frames. Classification:
+  measured hardware equality and registry bookkeeping; not OS release or game
+  VRAM savings.
+- Present policy counted `32` native presents, `64` policy displayed frames,
+  and `32` FG inputs, with `0` pending; actual displayed frames stayed
+  unavailable and `streamline_fsr_attached=false`. Classification: derived
+  policy counters, not measured FG output.
+- Gate sampling reported `0` evaluated samples, `32` unavailable results, and
+  `0` failures in each run. Classification: measured fail-closed contract; no
+  pass was produced.
+- GPU wall range was `0.092–1.741 ms` and total per-frame wall range was
+  `0.710–2.439 ms`. Classification: measured standalone probe timing.
+- Process-scoped dedicated current usage stayed at `8,830,976` bytes, derived
+  delta `0`; shared current usage stayed at `15,036,416` bytes from a
+  `12,906,496` baseline, derived delta `+2,129,920` while queues, resources,
+  and device remained live. No release-to-baseline claim is made.
+- Final registry ledger was committed `0`, occupied `0`, authoritative `0`;
+  provider live committed resources `0` and reclaimed `135,168` bytes.
+  Classification: measured bookkeeping, not game memory.
+- Resource sample after probing: C free `20.72 GB`, D free `684.03 GB`, free
+  physical RAM `6.55 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint connects a standalone runtime path to registry-owned GPU work
+and records measured native probe timings, but it still has no game frame
+source, no swap chain in the frame loop, no Streamline/FSR proxy, no measured
+gate sample, and no gameplay FPS, VRAM, stutter, or displayed-FPS result.

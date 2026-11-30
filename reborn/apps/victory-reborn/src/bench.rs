@@ -5,15 +5,16 @@
 
 use std::time::{Duration, Instant};
 
-use victory_reborn_core::ResourceClass;
 use victory_reborn_core::config::Preset;
 use victory_reborn_core::hw::HardwareProfile;
 use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
+use victory_reborn_core::{Bytes, ResourceClass};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
 use victory_reborn_d3d12::{
-    D3dBackingProvider, HeapKind, QueueKind, VideoMemorySample, create_buffer_heap,
-    create_command_queue, create_probe_window, create_swap_chain, detect_device,
-    present_clear_frames, submit_registry_gpu_write, upload_and_verify,
+    D3dBackingProvider, HeapKind, QueueKind, RegistryGpuFrameRequest, VideoMemorySample,
+    create_buffer_heap, create_command_queue, create_probe_window, create_swap_chain,
+    detect_device, present_clear_frames, submit_registry_gpu_frame, submit_registry_gpu_write,
+    upload_and_verify,
 };
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
@@ -1237,6 +1238,335 @@ pub fn run_hw_registry_gpu() {
     assert_eq!(graphics_before, graphics_after);
     assert_eq!(compute_before, compute_after);
     assert_eq!(copy_after, 2);
+}
+
+/// Standalone runtime integration of hardware-informed AutoTune, the native
+/// frame loop, submission settlement, registry-owned GPU work, present policy,
+/// measured previous-frame timing, and fail-closed gate sampling. No swap chain,
+/// game process, FG proxy, settings write, readiness touch, or deploy is used.
+pub fn run_hw_runtime() {
+    const FRAMES: u64 = 32;
+    const PAYLOAD_BYTES: Bytes = 4096;
+    const HISTORY: usize = 64;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    println!("run_id=hw-runtime-probe-v1");
+    println!("classification=measured-hardware-runtime-and-derived-policy");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=frame-loop-over-registry-owned-gpu-work; no game/deploy");
+    println!("native_frames_requested={FRAMES} class=policy-input");
+    println!("payload_bytes_per_frame={PAYLOAD_BYTES} class=policy-input");
+    println!("native_ms_source=previous-measured-frame-wall-after-warmup class=contract");
+    println!("present_timing_fields=unavailable class=unavailable");
+    println!("fg_capability=false class=unavailable source=no-streamline-or-fsr-proxy");
+    println!("streamline_fsr_attached=false class=fact");
+    println!("displayed_fps_measured=unavailable class=unavailable");
+    println!("gameplay_fps_claim=false class=contract");
+
+    let device = detect_device().expect("a real hardware D3D12 device");
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+    let copy =
+        create_command_queue(&device.device, QueueKind::Copy).expect("a real copy command queue");
+    for line in copy.report_lines() {
+        println!("copy_{line}");
+    }
+
+    let logical = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let mut profile = HardwareProfile::conservative();
+    profile.physical_cores = 0;
+    profile.logical_threads = logical;
+    profile.system_ram = 0;
+    profile.gpu_name = device.info.adapter.description.clone();
+    profile.gpu_architecture.clear();
+    profile.dedicated_vram = device.info.adapter.dedicated_video_memory;
+    profile.rebar = false;
+    profile.shader_model.clear();
+    profile.wave_size = 0;
+    println!(
+        "profile_logical_threads={} class=measured source=available_parallelism",
+        profile.logical_threads
+    );
+    println!("profile_physical_cores=unavailable class=unavailable");
+    println!("profile_system_ram=unavailable class=unavailable");
+    println!(
+        "profile_gpu_name={} class=measured source=dxgi_adapter_desc1",
+        profile.gpu_name
+    );
+    println!(
+        "profile_dedicated_vram_bytes={} class=measured source=dxgi-adapter-capacity-not-usage",
+        profile.dedicated_vram
+    );
+    println!("profile_fg_capability=unavailable class=unavailable");
+
+    let plan = recommended_plan(&profile, false);
+    println!(
+        "autotune_preset={} class=derived source=hardware-informed-policy",
+        plan.preset.label()
+    );
+    println!(
+        "autotune_console={} render_width={} display_width={} upscale={} class=derived source=policy",
+        plan.console.label(),
+        plan.render_width,
+        plan.display_width,
+        plan.upscale.label()
+    );
+    println!(
+        "autotune_framegen={} native_cap_fps={} frame_multiplier={} displayed_target_fps={} class=derived source=policy-not-measurement",
+        plan.framegen.label(),
+        plan.native_cap_fps,
+        plan.frame_multiplier,
+        plan.displayed_fps()
+    );
+    println!(
+        "autotune_committed_budget_bytes={} shared_budget_bytes={} upload_ring_bytes={} class=derived source=policy",
+        plan.committed_budget, plan.shared_budget, plan.upload_ring_bytes
+    );
+
+    let mut frame_loop = FrameLoop::new(&profile, plan, HISTORY).expect("a bounded frame loop");
+    let registry = UnifiedRegistry::new(8, D3dBackingProvider::new(&device.device));
+    let payload: Vec<u8> = (0u64..PAYLOAD_BYTES)
+        .map(|index| ((index.wrapping_mul(37).wrapping_add(11)) % 251) as u8)
+        .collect();
+
+    let before = device
+        .query_video_memory()
+        .expect("before-runtime memory query");
+    print_video_memory_stage("before_runtime", &before);
+
+    let warmup = submit_registry_gpu_frame(
+        &device.device,
+        &registry,
+        &copy,
+        RegistryGpuFrameRequest {
+            resource_id: 9000,
+            payload: &payload,
+            serial: 1,
+            frame: 0,
+            timeout: WAIT_TIMEOUT,
+        },
+    )
+    .expect("a measured warm-up registry frame");
+    assert!(warmup.equality);
+    let mut last_native_ms = warmup.total_wall_ms;
+
+    let mut real_frames = Vec::with_capacity(FRAMES as usize);
+    let mut frame_wall_ms = Vec::with_capacity(FRAMES as usize);
+    for frame in 1..=FRAMES {
+        let started = Instant::now();
+        let serial = frame.saturating_add(1);
+        let outcome = frame_loop
+            .run_native_frame(FrameLoopInput {
+                frame: FrameId::new(frame),
+                fence_queue: QueueId::COPY,
+                fence_serial: FenceSerial::new(serial),
+                items: vec![SubmitItem {
+                    resource: ResourceId::new(8000 + frame),
+                    queue: QueueId::COPY,
+                    bytes: PAYLOAD_BYTES,
+                }],
+                native_ms: last_native_ms,
+                present_timing: PresentTiming {
+                    present_to_record_us: None,
+                    present_to_submit_us: None,
+                    tail_us: None,
+                    card_wait_us: None,
+                },
+            })
+            .expect("a native frame in the runtime model");
+        assert_eq!(outcome.batch.frame, FrameId::new(frame));
+        assert_eq!(
+            outcome.batch.fence,
+            Fence::new(QueueId::COPY, FenceSerial::new(serial))
+        );
+        assert_eq!(outcome.present.native_frame, FrameId::new(frame));
+        assert_eq!(outcome.present.present_fence, outcome.batch.fence);
+        assert!(outcome.present.timing.present_to_record_us.is_none());
+
+        let real = submit_registry_gpu_frame(
+            &device.device,
+            &registry,
+            &copy,
+            RegistryGpuFrameRequest {
+                resource_id: 8000 + frame,
+                payload: &payload,
+                serial,
+                frame,
+                timeout: WAIT_TIMEOUT,
+            },
+        )
+        .expect("a registry-owned real GPU frame");
+        assert!(real.equality);
+        assert_eq!(real.fence_value, serial);
+        assert_eq!(real.fence_observed, serial);
+        assert_eq!(real.fences_after_complete, 0);
+        assert_eq!(real.claim_count, 1);
+        assert_eq!(real.reclaimed_bytes, PAYLOAD_BYTES);
+        assert!(real.stale_reclaim_rejected);
+
+        let settled = frame_loop
+            .settle_head(outcome.batch.fence)
+            .expect("head-of-flight settlement");
+        assert_eq!(settled, outcome.batch);
+        assert!(matches!(
+            frame_loop.evaluate_gate(None),
+            GateStatus::Unavailable
+        ));
+
+        let wall_ms = ms(started.elapsed());
+        frame_wall_ms.push(wall_ms);
+        last_native_ms = wall_ms;
+        real_frames.push(real);
+    }
+
+    let loop_stats = frame_loop.stats();
+    let submission = frame_loop.submission_stats();
+    let present = frame_loop.present_stats();
+    let frames = frame_loop.frame_stats();
+    let min_wall = frame_wall_ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_wall = frame_wall_ms.iter().copied().fold(0.0_f64, f64::max);
+    let equality_count = real_frames.iter().filter(|frame| frame.equality).count();
+    let observed_count = real_frames
+        .iter()
+        .filter(|frame| frame.fence_observed == frame.fence_value)
+        .count();
+    let stale_rejected = real_frames
+        .iter()
+        .filter(|frame| frame.stale_reclaim_rejected)
+        .count();
+    let reclaimed: Bytes = real_frames
+        .iter()
+        .fold(0, |sum, frame| sum.saturating_add(frame.reclaimed_bytes));
+    let min_gpu = real_frames
+        .iter()
+        .map(|frame| frame.gpu_wall_ms)
+        .fold(f64::INFINITY, f64::min);
+    let max_gpu = real_frames
+        .iter()
+        .map(|frame| frame.gpu_wall_ms)
+        .fold(0.0_f64, f64::max);
+    let min_total = real_frames
+        .iter()
+        .map(|frame| frame.total_wall_ms)
+        .fold(f64::INFINITY, f64::min);
+    let max_total = real_frames
+        .iter()
+        .map(|frame| frame.total_wall_ms)
+        .fold(0.0_f64, f64::max);
+
+    println!(
+        "runtime_native_frames_run={} class=measured source=frame-loop-stats",
+        loop_stats.run_native_frames
+    );
+    println!(
+        "runtime_native_samples_recorded={} class=measured source=previous-frame-wall",
+        loop_stats.recorded_native_samples
+    );
+    println!(
+        "runtime_native_p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} class=measured source=previous-frame-wall",
+        frames.p50(),
+        frames.p95(),
+        frames.p99(),
+        frames.max()
+    );
+    println!(
+        "runtime_frame_wall_range_ms={:.3}-{:.3} class=measured source=std_instant",
+        min_wall, max_wall
+    );
+    println!(
+        "runtime_long_frames_50ms={} 100ms={} 250ms={} 500ms={} 1000ms={} class=measured source=previous-frame-wall",
+        frames.count_at_least(0),
+        frames.count_at_least(1),
+        frames.count_at_least(2),
+        frames.count_at_least(3),
+        frames.count_at_least(4)
+    );
+    println!(
+        "runtime_submission_submitted={} completed={} in_flight={} rejected={} class=measured source=submission-stats",
+        submission.submitted_batches,
+        submission.completed_batches,
+        submission.in_flight,
+        submission.rejected_submissions
+    );
+    println!(
+        "runtime_settled_batches={} rejected_settlements={} class=measured source=frame-loop-stats",
+        loop_stats.settled_batches, loop_stats.rejected_settlements
+    );
+    println!(
+        "runtime_present_native={} displayed_policy={} fg_inputs={} pending={} class=derived source=present-policy-not-measured-fg",
+        present.native_presents,
+        present.displayed_frames,
+        present.fg_presents,
+        present.pending_inputs
+    );
+    println!("runtime_actual_displayed_frames=unavailable class=unavailable");
+    println!(
+        "runtime_gate_evaluations={} unavailable={} failures={} class=measured source=frame-loop-gate",
+        loop_stats.gate_evaluations, loop_stats.gate_unavailable, loop_stats.gate_failures
+    );
+    println!("runtime_gate_result=unavailable class=contract");
+    println!(
+        "runtime_gpu_equality={}/{} observed_fences={}/{} stale_reclaims_rejected={}/{} class=measured source=mapped-readback-and-generation-revalidation",
+        equality_count, FRAMES, observed_count, FRAMES, stale_rejected, FRAMES
+    );
+    println!(
+        "runtime_reclaimed_bytes={} class=measured source=claim-finalize-not-os-release",
+        reclaimed
+    );
+    println!(
+        "runtime_gpu_wall_range_ms={:.3}-{:.3} total_wall_range_ms={:.3}-{:.3} class=measured source=std_instant",
+        min_gpu, max_gpu, min_total, max_total
+    );
+
+    let provider_lines = registry
+        .with_backing(|provider| provider.report_lines())
+        .expect("provider report");
+    for line in provider_lines {
+        println!("runtime_backing_{line}");
+    }
+    let ledger = registry.ledger(0);
+    println!(
+        "runtime_ledger_committed={} occupied={} authoritative={} class=measured source=registry-ledger",
+        ledger.committed, ledger.occupied, ledger.authoritative
+    );
+
+    let after = device
+        .query_video_memory()
+        .expect("after-runtime memory query");
+    print_video_memory_stage("after_runtime_resources_live", &after);
+    println!(
+        "dedicated_current_usage_delta_runtime_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_runtime_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(before.shared.current_usage, after.shared.current_usage)
+    );
+    println!("release_to_baseline_claimed=false class=contract");
+
+    assert_eq!(loop_stats.run_native_frames, FRAMES);
+    assert_eq!(loop_stats.recorded_native_samples, FRAMES);
+    assert_eq!(loop_stats.rejected_native_frames, 0);
+    assert_eq!(submission.submitted_batches, FRAMES);
+    assert_eq!(submission.completed_batches, FRAMES);
+    assert_eq!(submission.in_flight, 0);
+    assert_eq!(submission.rejected_submissions, 0);
+    assert_eq!(loop_stats.settled_batches, FRAMES);
+    assert_eq!(loop_stats.rejected_settlements, 0);
+    assert_eq!(present.native_presents, FRAMES);
+    assert_eq!(loop_stats.gate_evaluations, 0);
+    assert_eq!(loop_stats.gate_unavailable, FRAMES);
+    assert_eq!(loop_stats.gate_failures, 0);
+    assert_eq!(equality_count, FRAMES as usize);
+    assert_eq!(observed_count, FRAMES as usize);
+    assert_eq!(stale_rejected, FRAMES as usize);
+    assert_eq!(reclaimed, FRAMES.saturating_mul(PAYLOAD_BYTES));
 }
 
 /// Exercises the classified run-identity contract. The synthetic binary has no

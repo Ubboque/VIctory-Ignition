@@ -23,7 +23,10 @@ pub use device::{
     detect_device,
 };
 pub use heap::{HeapKind, HeapLayout, PlacedBuffer, RealHeap, create_buffer_heap};
-pub use integration::{RegistryGpuProbe, submit_registry_gpu_write};
+pub use integration::{
+    RegistryGpuFrame, RegistryGpuFrameRequest, RegistryGpuProbe, submit_registry_gpu_frame,
+    submit_registry_gpu_write,
+};
 pub use present::{PresentProbe, present_clear_frames};
 pub use queue::{QueueKind, RealCommandQueue, WaitResult, create_command_queue};
 pub use swapchain::{

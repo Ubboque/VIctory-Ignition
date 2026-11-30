@@ -1,10 +1,11 @@
-//! Bounded synthetic frame-loop dispatcher.
+//! Bounded frame-loop dispatcher.
 //!
 //! This connects AutoTune, native submission, present/FG policy, native-only
 //! frame statistics, and the pure final gate evaluator. It does not call DXGI,
-//! D3D12, Streamline, a swap chain, or a game loop. Every supplied sample is
-//! caller-owned; the dispatcher never substitutes a measurement or a policy
-//! value for an unavailable one.
+//! D3D12, Streamline, a swap chain, or a game loop. A standalone adapter may
+//! drive it from measured probe timings and real queue fences; the dispatcher
+//! itself never substitutes a measurement or a policy value for an unavailable
+//! one.
 
 use victory_reborn_core::config::RebuildConfig;
 use victory_reborn_core::hw::HardwareProfile;
@@ -64,8 +65,9 @@ pub struct FrameLoopInput {
     pub fence_queue: QueueId,
     pub fence_serial: FenceSerial,
     pub items: Vec<SubmitItem>,
-    /// Caller-supplied native frame time in milliseconds. This is a synthetic
-    /// sample in the benchmark; no timing is inferred by the dispatcher.
+    /// Caller-supplied native frame time in milliseconds. A caller may supply
+    /// a measured standalone probe timing; no timing is inferred by the
+    /// dispatcher.
     pub native_ms: f64,
     pub present_timing: PresentTiming,
 }

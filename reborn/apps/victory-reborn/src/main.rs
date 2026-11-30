@@ -85,6 +85,10 @@ fn main() {
         bench::run_hw_registry_gpu();
         return;
     }
+    if args.iter().any(|arg| arg == "--hw-runtime") {
+        bench::run_hw_runtime();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);
