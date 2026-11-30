@@ -30,7 +30,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 11;
+const LINES: u32 = 12;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -191,8 +191,14 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let fps = 1e3 / ms.max(0.001);
     let low_1pct = f64::from(super::METER_LOW_1PCT_TENTHS.load(Ordering::Relaxed)) / 10.0;
     let p99_ms = f64::from(super::METER_P99_MS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+    let build: String = env!("VICTORY_BUILD")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .take(COLUMNS as usize - 6)
+        .collect();
     vec![
         format!("FPS {fps:.1}  1% LOW {low_1pct:.1}"),
+        format!("BUILD {build}").to_uppercase(),
         format!("FRAME {ms:.1} MS  P99 {p99_ms:.1}  MAX {worst:.0}"),
         generated(fps, crate::streamline::shown_per_frame()),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
