@@ -453,6 +453,35 @@ pub fn run_hw_device() {
     println!("device_create_wall_ms={create_ms:.3} class=measured source=std_instant");
 }
 
+/// Standalone current video-memory accounting probe. It reports process-scoped
+/// DXGI values only. These are not adapter capacities, total GPU usage, free
+/// VRAM, FPS, or stutter measurements.
+pub fn run_hw_memory() {
+    println!("run_id=hw-memory-query-v1");
+    println!("classification=measured-hardware");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=standalone process-scoped memory query; no game/deploy");
+    println!("memory_fields=current-process-accounting-not-capacity-or-savings");
+
+    let started = Instant::now();
+    let device = detect_device().expect("a real hardware D3D12 device");
+    let create_ms = ms(started.elapsed());
+
+    let query_started = Instant::now();
+    let sample = device.query_video_memory().expect("video memory query");
+    let query_ms = ms(query_started.elapsed());
+
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+    for line in sample.report_lines() {
+        println!("{line}");
+    }
+    println!("device_create=ok class=measured");
+    println!("device_create_wall_ms={create_ms:.3} class=measured source=std_instant");
+    println!("video_memory_query_wall_ms={query_ms:.3} class=measured source=std_instant");
+}
+
 /// Exercises the classified run-identity contract. The synthetic binary has no
 /// external run context, so every field is explicitly `Unavailable`. No commit,
 /// hash, settings, hardware, driver, workload, or gate config is invented.

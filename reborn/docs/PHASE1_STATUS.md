@@ -716,4 +716,63 @@ Release executable SHA-256:
 
 No FPS, frame pacing, stutter, current VRAM usage, tessellation, Streamline, or
 gameplay result is claimed by this checkpoint. Checkpoint `4b298be` is preserved
-as the parent of this work on `rebuild-from-scratch`.
+as the parent of this work on `rebuild-from-scratch`; this checkpoint was
+committed as `0f10b94`.
+
+## Checkpoint 15 — process-scoped video-memory query
+
+### Implemented
+
+- `RealDevice` now holds an `IDXGIAdapter3` obtained by LUID from the same DXGI
+  factory used for device creation.
+- `RealDevice::query_video_memory()` calls `QueryVideoMemoryInfo` for the local
+  and non-local segment groups and returns budget, current usage,
+  available-for-reservation, and current reservation for both.
+- `victory-reborn --hw-memory` is a separate opt-in probe. It reports adapter
+  facts, process-scoped memory values, device creation wall time, and query wall
+  time. `--hw-device` behavior is unchanged.
+- Report strings explicitly state `class=measured scope=process
+  source=dxgi_query_video_memory_info`; no total-GPU, free-VRAM, saving, FPS, or
+  stutter claim is emitted.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 103 passed, 0 failed
+  (`core` 14, `d3d12` 5, `gpu` 16, `memory` 31, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-memory` — 1 recorded run plus
+  3 repeated runs, 4 successes, 0 failures.
+
+### Measured hardware results
+
+Raw log: `local-kbm/phase10-hw-memory-validation-v1.log`, SHA-256
+`31AEC6CFE3D9F8D6A56D46D40BFD763ECDE1C5AA7A7D2A1812A0A3AC33CD944A`.
+Stress log: `local-kbm/phase10-hw-memory-concurrent-stress-v1.log`, SHA-256
+`257D1E830607E590662D70FA1418E5CD89EDE9922254B4889BECC29C1501FA35`.
+Bench log: `local-kbm/phase10-hw-memory-bench-v1.log`, SHA-256
+`47B7E793A09C93360AD24972B911D545E129B36D870F6E587230003303715986`.
+Repeat log: `local-kbm/phase10-hw-memory-bench-v1-repeat.log`, SHA-256
+`E86732752E4EA931B38E03E6A9B2B8CF75F336FCD274666E14540BB7CD81F6EE`.
+Release executable SHA-256:
+`46604BBE5E781D3BC2F24F89B0F84C5BF62643E5D4096FDB1BD4562E38F5643D`.
+
+Across all 4 runs:
+
+- Dedicated process budget `11,896,094,720` bytes, current usage `7,778,304`
+  bytes, available for reservation `6,082,265,088` bytes, current reservation
+  `0` bytes — measured process-scoped DXGI accounting.
+- Shared process budget `7,814,372,967` bytes, current usage `7,938,048`
+  bytes, available for reservation `4,041,404,211` bytes, current reservation
+  `0` bytes — measured process-scoped DXGI accounting.
+- Device creation wall time `165.319–213.016 ms`; query wall time
+  `0.005–0.009 ms` — measured `std::Instant`, not frame timing.
+- Resource sample after probe: C free `20.95 GB`, D free `684.29 GB`, free
+  physical RAM `6.07 GB`, visible RAM `15.85 GB` — measured.
+
+These process-scoped values are not comparable to the `71,303,168`-byte
+synthetic allocator saving; that number came from in-memory CPU/backing
+counters, not DXGI. No gameplay FPS, VRAM increase/reduction, or stutter result
+is claimed.

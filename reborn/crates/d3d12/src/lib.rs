@@ -10,4 +10,7 @@
 
 pub mod device;
 
-pub use device::{AdapterInfo, DeviceError, DeviceProbe, RealDevice, detect_device};
+pub use device::{
+    AdapterInfo, DeviceError, DeviceProbe, RealDevice, VideoMemorySample, VideoMemorySegment,
+    detect_device,
+};

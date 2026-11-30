@@ -3,7 +3,9 @@
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4,
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
 };
 
 const MAX_ADAPTERS: u32 = 16;
@@ -100,11 +102,98 @@ impl DeviceProbe {
     }
 }
 
+/// One process-scoped DXGI video-memory segment. These are live OS accounting
+/// values for this process, not total GPU usage and not adapter capacities.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VideoMemorySegment {
+    pub budget: u64,
+    pub current_usage: u64,
+    pub available_for_reservation: u64,
+    pub current_reservation: u64,
+}
+
+/// Current dedicated/local and shared/non-local video-memory accounting for
+/// this process, obtained from `IDXGIAdapter3::QueryVideoMemoryInfo`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VideoMemorySample {
+    pub dedicated: VideoMemorySegment,
+    pub shared: VideoMemorySegment,
+}
+
+impl VideoMemorySample {
+    /// Emits labeled lines for raw evidence. All values are measured OS
+    /// accounting values for the probing process, not gameplay VRAM results.
+    pub fn report_lines(&self) -> Vec<String> {
+        vec![
+            format!(
+                "dedicated_video_budget_bytes={} class=measured scope=process source=dxgi_query_video_memory_info",
+                self.dedicated.budget
+            ),
+            format!(
+                "dedicated_video_current_usage_bytes={} class=measured scope=process source=dxgi_query_video_memory_info",
+                self.dedicated.current_usage
+            ),
+            format!(
+                "dedicated_video_available_for_reservation_bytes={} class=measured scope=process source=dxgi_query_video_memory_info",
+                self.dedicated.available_for_reservation
+            ),
+            format!(
+                "dedicated_video_current_reservation_bytes={} class=measured scope=process source=dxgi_query_video_memory_info",
+                self.dedicated.current_reservation
+            ),
+            format!(
+                "shared_video_budget_bytes={} class=measured scope=process source=dxgi_query_video_memory_info",
+                self.shared.budget
+            ),
+            format!(
+                "shared_video_current_usage_bytes={} class=measured scope=process source=dxgi_query_video_memory_info",
+                self.shared.current_usage
+            ),
+            format!(
+                "shared_video_available_for_reservation_bytes={} class=measured scope=process source=dxgi_query_video_memory_info",
+                self.shared.available_for_reservation
+            ),
+            format!(
+                "shared_video_current_reservation_bytes={} class=measured scope=process source=dxgi_query_video_memory_info",
+                self.shared.current_reservation
+            ),
+        ]
+    }
+}
+
 /// A real D3D12 device. Dropping this handle releases the device; the probe
 /// never keeps a background thread or a persistent process-wide device.
 pub struct RealDevice {
     pub device: ID3D12Device,
+    pub adapter3: IDXGIAdapter3,
     pub info: DeviceProbe,
+}
+
+impl RealDevice {
+    /// Queries current process-scoped video-memory accounting. No allocation,
+    /// wait, game launch, or settings change occurs here.
+    pub fn query_video_memory(&self) -> Result<VideoMemorySample, DeviceError> {
+        let mut dedicated = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            self.adapter3
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut dedicated)
+                .map_err(|error| DeviceError::new("QueryVideoMemoryInfo(local)", error))?;
+            self.adapter3
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+                .map_err(|error| DeviceError::new("QueryVideoMemoryInfo(shared)", error))?;
+        }
+        let segment = |info: &DXGI_QUERY_VIDEO_MEMORY_INFO| VideoMemorySegment {
+            budget: info.Budget,
+            current_usage: info.CurrentUsage,
+            available_for_reservation: info.AvailableForReservation,
+            current_reservation: info.CurrentReservation,
+        };
+        Ok(VideoMemorySample {
+            dedicated: segment(&dedicated),
+            shared: segment(&shared),
+        })
+    }
 }
 
 /// Creates a device on the first non-software DXGI adapter that accepts
@@ -134,6 +223,9 @@ pub fn detect_device() -> Result<RealDevice, DeviceError> {
                 DeviceError::new("D3D12CreateDevice", "device handle was not returned")
             })?;
             let luid = device.GetAdapterLuid();
+            let adapter3: IDXGIAdapter3 = factory
+                .EnumAdapterByLuid(luid)
+                .map_err(|error| DeviceError::new("IDXGIFactory4::EnumAdapterByLuid", error))?;
             let info = DeviceProbe {
                 adapter_index: index,
                 adapter: AdapterInfo {
@@ -152,7 +244,11 @@ pub fn detect_device() -> Result<RealDevice, DeviceError> {
                 node_count: device.GetNodeCount(),
                 requested_feature_level: 0x1200,
             };
-            return Ok(RealDevice { device, info });
+            return Ok(RealDevice {
+                device,
+                adapter3,
+                info,
+            });
         }
     }
     Err(last_failure.unwrap_or_else(|| {
@@ -217,6 +313,53 @@ mod tests {
             probe.adapter.dedicated_video_memory,
             12 * 1024 * 1024 * 1024
         );
+    }
+
+    fn memory_sample() -> VideoMemorySample {
+        let segment = VideoMemorySegment {
+            budget: 10 * 1024 * 1024 * 1024,
+            current_usage: 512 * 1024 * 1024,
+            available_for_reservation: 9 * 1024 * 1024 * 1024,
+            current_reservation: 0,
+        };
+        VideoMemorySample {
+            dedicated: segment,
+            shared: segment,
+        }
+    }
+
+    #[test]
+    fn video_memory_report_is_process_scoped_and_measured() {
+        let lines = memory_sample().report_lines();
+        assert_eq!(lines.len(), 8);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("class=measured scope=process"))
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("source=dxgi_query_video_memory_info"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("dedicated_video_current_usage_bytes=536870912"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("shared_video_current_usage_bytes=536870912"))
+        );
+    }
+
+    #[test]
+    fn video_memory_report_never_claims_savings_or_total_gpu_usage() {
+        let lines = memory_sample().report_lines();
+        assert!(lines.iter().all(|line| !line.contains("saving")));
+        assert!(lines.iter().all(|line| !line.contains("free=")));
+        assert!(lines.iter().all(|line| !line.contains("total_gpu")));
     }
 
     #[test]

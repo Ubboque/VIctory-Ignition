@@ -168,12 +168,13 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 10 — real D3D12 boundary
 
-- **State:** Checkpoint 14 complete; full integration not started.
+- **State:** Checkpoints 14–15 complete; full integration not started.
 - A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
   reads DXGI adapter capacities, identity, LUID, node count, and creation wall
   time. No heap, resource, queue, fence, swap chain, upload, or game is created.
-- DXGI memory fields are measured capacities only. Current dedicated/shared
-  usage remains unavailable until `QueryVideoMemoryInfo` is implemented.
+- A second opt-in probe queries process-scoped DXGI current usage, budget, and
+  reservation for dedicated and shared segments. These values are process
+  accounting, not total GPU usage, allocation attribution, or gameplay VRAM.
 - Real D3D12 work is confined to `victory-reborn-d3d12`; default tests and
   synthetic benchmarks still create no device.
 
@@ -382,6 +383,34 @@ Hardware device probe validation:
   `phase10-hw-device-bench-v1-repeat.log` (SHA-256
   `48C0291E5D1DF1477EA88E86E84C59139614B26A0F331E59C4804FFD61891DFB`).
 
+Current video-memory query validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `103 passed, 0 failed`
+  (`core` 14, `d3d12` 5, `gpu` 16, `memory` 31, `runtime` 37, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --hw-memory` — 1 recorded run and
+  3 repeated runs, `4` successes, `0` failures. Dedicated process usage
+  `7,778,304` bytes, budget `11,896,094,720`, available for reservation
+  `6,082,265,088`, current reservation `0`; shared process usage `7,938,048`,
+  budget `7,814,372,967`, available for reservation `4,041,404,211`, current
+  reservation `0`; query wall time `0.005–0.009 ms`. Classification: measured
+  process-scoped DXGI accounting, not total GPU usage, gameplay VRAM, FPS, or
+  stutter.
+- Release executable SHA-256:
+  `46604BBE5E781D3BC2F24F89B0F84C5BF62643E5D4096FDB1BD4562E38F5643D`.
+- Raw evidence: `local-kbm/phase10-hw-memory-validation-v1.log` (SHA-256
+  `31AEC6CFE3D9F8D6A56D46D40BFD763ECDE1C5AA7A7D2A1812A0A3AC33CD944A`),
+  `phase10-hw-memory-concurrent-stress-v1.log` (SHA-256
+  `257D1E830607E590662D70FA1418E5CD89EDE9922254B4889BECC29C1501FA35`),
+  `phase10-hw-memory-bench-v1.log` (SHA-256
+  `47B7E793A09C93360AD24972B911D545E129B36D870F6E587230003303715986`), and
+  `phase10-hw-memory-bench-v1-repeat.log` (SHA-256
+  `E86732752E4EA931B38E03E6A9B2B8CF75F336FCD274666E14540BB7CD81F6EE`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -414,6 +443,10 @@ Hardware device probe validation:
 - DXGI reported dedicated video capacity `12,701,401,088` bytes and shared
   system capacity `8,508,219,392` bytes. Classification: measured hardware
   adapter capacities, not current usage, free VRAM, or a memory saving.
+- Process-scoped DXGI current usage is `7,778,304` dedicated bytes and
+  `7,938,048` shared bytes in the standalone probe, with query wall time
+  `0.005–0.009 ms`. Classification: measured process accounting; it is not a
+  gameplay VRAM result and not comparable to synthetic allocator counters.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -430,16 +463,16 @@ Hardware device probe validation:
    Streamline, or a swap chain. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample after the device probe: C free `20.96 GB`, D free
-   `684.30 GB`, free physical RAM `5.52 GB`, visible RAM `15.85 GB`; continued
+5. Latest resource sample after the memory query: C free `20.95 GB`, D free
+   `684.29 GB`, free physical RAM `6.07 GB`, visible RAM `15.85 GB`; continued
    work must remain bounded. Classification: measured. Confidence: high.
 
 ## Next steps
 
-1. Standalone real D3D12 integration is now explicitly authorized. The next
-   checkpoint is `QueryVideoMemoryInfo` current dedicated/shared usage, keeping
-   it separate from the adapter capacities already recorded.
-2. Continue with real heap-backed resources and registry integration, then
+1. Standalone real D3D12 integration is now explicitly authorized. Device and
+   process-scoped memory checkpoints are complete; the next checkpoint is real
+   D3D12 heap-backed resource allocation and measured commitment.
+2. Continue with UnifiedRegistry integration for physical GPU resources, then
    graphics/compute/copy queues, queue-scoped fences, uploads, swap chain,
    measured frame timing, and hardware-aware AutoTune as separate checkpoints.
 3. Keep the pure gate contract fail-closed until real measured samples exist.

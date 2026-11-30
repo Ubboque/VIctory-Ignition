@@ -170,6 +170,11 @@ production behavior.
 - DXGI `AdapterDesc1` memory fields are adapter capacities reported by the
   driver. They are measured capacities, not current VRAM usage, free VRAM, or a
   Project 10GB result.
+- `IDXGIAdapter3::QueryVideoMemoryInfo` results are process-scoped OS accounting
+  values with budget, current usage, available-for-reservation, and current
+  reservation. They must be reported as process-scoped measurements, never as
+  total GPU memory, an allocation attribution, a synthetic saving, or a
+  gameplay VRAM result.
 - Software adapters do not satisfy the hardware probe. A successful probe must
   report adapter identity, LUID, node count, accepted feature level, and
   creation wall time with explicit evidence classes.
