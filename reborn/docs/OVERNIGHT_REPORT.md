@@ -159,15 +159,20 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 9 — rendering and final gate
 
-- **State:** standalone runtime, fail-closed labeled gate observation, and a
-  hidden-window native/display present boundary are complete; real game
-  rendering path and complete measured gate sample remain absent.
+- **State:** standalone runtime, fail-closed labeled gate observation, a
+  hidden-window native/display present boundary, and a measured CPU readback
+  wall for `copy_back_ms` are complete; real game rendering path and complete
+  measured gate sample remain absent.
 - `FrameLoop`, `SubmissionQueue`, present policy, hardware-informed AutoTune,
   registry-owned real D3D12 frames, measured standalone previous-frame wall
-  input, and fail-closed gate sampling now run in one opt-in probe.
+  input, measured mapped-readback wall, and fail-closed gate sampling now run in
+  one opt-in probe.
 - A labeled observation carries all 13 final-gate fields with evidence classes.
   An incomplete observation produces no `GateSample` and no pass; only
   `Measured` or `Derived` fields with values can be evaluated.
+- `copy_back_ms` is derived from the ceiling of a readback wall measured after
+  the producing queue's fence completes. It is CPU-visible map/compare/unmap
+  timing, not GPU copy duration, gameplay copy-back, or displayed timing.
 - A policy-only FG proxy boundary converts each native present plan into one
   native intent and bounded proxy intents. Proxy intents reuse the native fence
   and never submit, signal, or enter native frame statistics.
@@ -180,9 +185,9 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 10 — real D3D12 boundary
 
-- **State:** Checkpoints 14–25 complete; standalone runtime, fail-closed gate
-  observation, and real hidden-window present boundary exist, but the game
-  runtime remains unconnected.
+- **State:** Checkpoints 14–26 complete; standalone runtime, fail-closed gate
+  observation, real hidden-window present boundary, and labeled readback-wall
+  derivation exist, but the game runtime remains unconnected.
 - A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
   reads DXGI adapter capacities, identity, LUID, node count, and creation wall
   time.
@@ -228,6 +233,9 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   hidden-window clear/present on a graphics queue. A policy-only display boundary
   emits native and proxy intents without submitting proxy work, the graphics
   fence stays isolated from the copy fence, and the gate still fails closed.
+- A thirteenth opt-in checkpoint separates the CPU-visible mapped-readback wall
+  from GPU/fence wait timing and derives `copy_back_ms` from its worst ceiling.
+  The observation becomes `9/13` usable but still fails closed on four fields.
 - Registry content equality without verified readback still fails closed; the
   standalone upload readback proves only its synthetic payload.
 - No game authorship, shader/pipeline path, Streamline/FSR proxy, or game path
@@ -877,6 +885,83 @@ Standalone native/display present validation:
   `phase14-hw-runtime-present-bench-v1-repeat.log` (SHA-256
   `D1C9FDA7D4807D6BB0BEDA264D19583F6CBA5A5F327128F64F58D76106F4BD89`).
 
+Measured readback wall validation:
+
+- Validation was performed at parent commit `d23f3d9` with the checkpoint files
+  modified in the working tree; no push, deploy, settings change, readiness
+  touch, or game launch occurred. Classification: measured git state.
+- `cargo fmt --all --check` — exit code `0`.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean, exit code `0`.
+- `cargo test --workspace --all-targets` — `125 passed, 0 failed`
+  (`core` 14, `d3d12` 18, `gpu` 16, `memory` 32, `runtime` 45, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo build --release -p victory-reborn` — exit code `0`. The earlier probe
+  attempt used a stale CP25 release executable and reported the old
+  `copy_back_ms=unavailable` label. Those six raw logs are preserved as failed
+  evidence and their numbers are not used here.
+- `victory-reborn.exe --hw-runtime` and `--hw-runtime-present` — `4/4` successes
+  each, `0 failures`, after the release rebuild. Classification: measured.
+- CPU-visible mapped-readback wall was `0.003–0.066 ms` in the runtime probe and
+  `0.003–0.122 ms` in the present probe. The derived integer `copy_back_ms` was
+  `1 ms` in `8/8` corrected runs. Classification: measured interval and derived
+  ceiling; not GPU copy duration, gameplay copy-back, displayed timing, or OS
+  memory release.
+- Both probes now have `9/13` usable gate fields and four unavailable fields:
+  `gpu_idle_ms`, `displayed_fps`, `refresh_ms`, and `unbounded_growth`. Counters
+  remain `0` evaluations, `33` unavailable results, `1` incomplete observation,
+  and `0` failures per run. No sample or pass was produced. Classification:
+  measured fail-closed contract.
+- Runtime native previous-frame-wall p50 was `2.148–2.767 ms`, p95
+  `2.674–3.997 ms`, p99 `2.794–5.625 ms`, max `2.797–5.989 ms`; direct wall was
+  `1.153–5.989 ms`. Present probe p50 was `33.326–33.331 ms`, p95
+  `33.356–33.377 ms`, p99 `33.360–33.455 ms`, max `33.360–33.495 ms`; direct
+  wall was `8.319–33.591 ms`; present wall was `5.725–30.537 ms`.
+  Classification: measured standalone `std::Instant`, not gameplay pacing,
+  stutter, displayed FPS, or FG timing.
+- Runtime process-scoped deltas were dedicated `0` and shared `+2,129,920`
+  bytes; present-probe deltas were dedicated `+35,651,584` and shared
+  `+4,202,496` bytes while resources remained live. Classification: derived
+  deltas; no release-to-baseline, leak, gameplay VRAM, or game-asset claim.
+- Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+  processors; RTX 3060 driver `32.0.16.2101` dated `2026-10-19`; Cargo release
+  profile reported as `optimized + debuginfo`. Physical cores, system RAM, FG
+  capability, GPU idle, display refresh, and allocation stacks are unavailable;
+  ownership is source-traced to the registry, provider, probe, frame loop, swap
+  chain, and COM handles.
+- Release executable SHA-256:
+  `9DF818440E0A085C3D5C1D18B08243E9DDF483E4B9435CFEF5A2F2CF6CFC1CA4`.
+- Corrected raw evidence: `local-kbm/phase15-copyback-release-build-v1.log`
+  (SHA-256 `31A59847C1992F648B174F0CD53A097FFE473C73366842857DEAB9E0E22CFB23`),
+  `phase15-copyback-fmt-v1.log` (SHA-256
+  `DE978F24F8CE9B1CD0BB30168E9ED3064A492041FA8FF3326F288DB1DFBEBCFB`),
+  `phase15-copyback-clippy-v1.log` (SHA-256
+  `70F652DF296E350D363FD7FC8A8B3C94BC9BFFEAB814E2661EB137729392A78C`),
+  `phase15-copyback-validation-v1.log` (SHA-256
+  `50E71E9BDB8EF956329A37DAAB53F0C659CB4131780FA0AA9E7834501C57B189`),
+  `phase15-copyback-concurrent-stress-v1.log` (SHA-256
+  `7102CC39E795BFECE5A80DE5B473F429B92B925A6FA22A31B652792F41D336C8`),
+  `phase15-copyback-gated-runtime-release-v1.log` (SHA-256
+  `3C3A94CC9E73022C61616EBFEAAF91117EAAA30E9F872C69985F13873396D94C`),
+  `phase15-copyback-gated-runtime-release-v2.log` (SHA-256
+  `AF0E2B4CDF100F070652DCBFC859C1E0BF51E5C330F6C9CDA4609F02C8F03A96`),
+  `phase15-copyback-gated-runtime-release-v1-repeat.log` (SHA-256
+  `9EE9F649911672FAE91205B37651D6BD6E54EA6F0F377602F51D08C4E1E420E0`),
+  `phase15-copyback-present-release-v1.log` (SHA-256
+  `8689DC33DF30E54AAAEB330CB327031EB6F678926161685D16A0A24BBEE78D8A`),
+  `phase15-copyback-present-release-v2.log` (SHA-256
+  `55BD505111F7B03458AE84F59437C5D5560C48E7929919E20296E2BF925A3555`), and
+  `phase15-copyback-present-release-v1-repeat.log` (SHA-256
+  `2C83483FAD787572B87864C634A358889B74E7E863BA5B5522D5266459617120`).
+- Preserved stale-artifact failed logs: `phase15-copyback-gated-runtime-bench-v1.log`,
+  `phase15-copyback-gated-runtime-bench-v2.log`,
+  `phase15-copyback-gated-runtime-bench-v1-repeat.log`,
+  `phase15-copyback-present-bench-v1.log`,
+  `phase15-copyback-present-bench-v2.log`, and
+  `phase15-copyback-present-bench-v1-repeat.log`. Their SHA-256 values are
+  recorded in `docs/PHASE1_STATUS.md`.
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -950,6 +1035,10 @@ Standalone native/display present validation:
   with `32` native intents, `32` policy-only proxy intents, `0` proxy submissions,
   and isolated copy/graphics fences. Classification: measured standalone
   integration contract; not generated FG frames or displayed FPS.
+- A measured CPU-visible readback wall made `copy_back_ms` the ninth usable
+  labeled gate field in `8/8` corrected standalone runs, with the observation
+  still incomplete. Classification: measured interval and derived ceiling; no
+  gate pass, gameplay FPS, or GPU timing claim.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -957,22 +1046,25 @@ Standalone native/display present validation:
 
 1. Real device, process-memory, heap, placed-buffer, registry-backed, queue,
    fence, standalone upload, swap-chain, clear/present, registry-connected GPU,
-   standalone runtime, and hidden-window present-boundary probes now exist.
-   Registry-owned work is connected to `FrameLoop` and a standalone present path,
-   but the game runtime, real gate sample, and game frame source remain absent,
-   so Phase 1 is not validated in gameplay. Confidence: high.
+   standalone runtime, hidden-window present-boundary, and labeled readback-wall
+   probes now exist. Registry-owned work is connected to `FrameLoop` and a
+   standalone present path, but the game runtime, complete gate sample, and game
+   frame source remain absent, so Phase 1 is not validated in gameplay.
+   Confidence: high.
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
 3. Synthetic submission, present, AutoTune, frame-loop, and launcher policies
    exist, and one standalone runtime now connects the frame loop to
-   registry-owned GPU work and a hidden DXGI present path, but no real path
-   connects the gate, Streamline/FSR proxy, or registry-owned resources to a
-   presented game frame. Confidence: high.
+   registry-owned GPU work, a hidden DXGI present path, and a derived readback
+   gate field, but no real path connects the remaining gate fields, Streamline/FSR
+   proxy, or registry-owned resources to a presented game frame. Only GPU idle,
+   displayed FPS, refresh, and unbounded growth remain unavailable. Confidence:
+   high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample after the standalone present probe: C free
-   `20.72 GB`, D free `684.01 GB`, free physical RAM `6.54 GB`, visible RAM
+5. Latest resource sample after the readback-wall present probe: C free
+   `20.72 GB`, D free `684.01 GB`, free physical RAM `6.99 GB`, visible RAM
    `15.85 GB`; continued work must remain bounded. Classification: measured.
    Confidence: high.
 
@@ -981,14 +1073,16 @@ Standalone native/display present validation:
 1. Standalone real D3D12 integration is now explicitly authorized. Device,
    process-memory, heap, placed-buffer, registry-backing, queue, fence, verified
    upload, swap-chain, clear/present, registry-connected GPU, standalone runtime,
-   and hidden-window present-boundary checkpoints are complete; the next
-   checkpoint is a measured gate sample with real Streamline/FSR proxy evidence
-   built only from labeled measurements.
+   hidden-window present-boundary, and readback-wall gate derivation checkpoints
+   are complete; the next checkpoint is the four remaining labeled gate fields
+   with real Streamline/FSR proxy evidence.
 2. Continue with real proxy-boundary measurements that preserve native-only
    submission and displayed-frame separation before any game path is considered;
-   displayed FPS remains unavailable until such evidence exists.
+   displayed FPS, GPU idle, display refresh, and unbounded growth remain
+   unavailable until such evidence exists.
 3. Keep the pure gate contract fail-closed until all 13 fields are measured or
-   traceably derived from labeled measurements.
+   traceably derived from labeled measurements; rebuild and hash the release
+   executable before every hardware evidence run.
 4. Preserve the checkpoint pattern: fmt, strict Clippy, full tests, repeated
    concurrency stress, and raw hardware/synthetic logs outside the source tree.
 5. Do not push, deploy, replace the deployed exe, change settings or readiness,

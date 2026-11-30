@@ -1597,3 +1597,144 @@ This checkpoint connects registry-owned GPU work, native submission, a policy-on
 FG proxy boundary, and a real standalone DXGI present path. It still has no game
 frame source, no Streamline/FSR proxy, no complete gate sample, and no gameplay
 FPS, VRAM, stutter, or displayed-FPS result.
+
+## Checkpoint 26 — measured readback wall for the copy-back gate field
+
+### Implemented
+
+- `RegistryGpuFrame` now carries `copy_back_wall_ms`. The timer starts only after
+  the producing copy queue's own fence is observed complete and ends after the
+  mapped readback comparison and `Unmap`. It measures the CPU-visible
+  map/compare/unmap wall; it does not measure GPU copy execution, game-asset
+  copy-back, allocation churn, or OS memory release.
+- `RegistryGpuFrame::report_lines()` labels that interval as measured with source
+  `std-instant-after-queue-fence`. The registry, queue-fence, reclaim, and
+  present authority boundaries are unchanged.
+- Both hardware gate probes derive `copy_back_ms` from the ceiling of the worst
+  measured readback wall in that run. The field is labeled derived with source
+  `mapped-readback-cpu-wall-after-fence-ceil`; it is not promoted to measured.
+- `gpu_idle_ms`, `displayed_fps`, `refresh_ms`, and `unbounded_growth` remain
+  explicitly unavailable. No gate sample, pass, gameplay FPS, displayed FPS,
+  stutter result, or VRAM savings claim is produced.
+
+### Validation performed
+
+- `cargo fmt --all --check` — exit code `0`.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean, exit code `0`.
+- `cargo test --workspace --all-targets` — 125 passed, 0 failed
+  (`core` 14, `d3d12` 18, `gpu` 16, `memory` 32, `runtime` 45, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo build --release -p victory-reborn` — exit code `0`.
+- `victory-reborn.exe --hw-runtime` — 4 successes, 0 failures.
+- `victory-reborn.exe --hw-runtime-present` — 4 successes, 0 failures.
+
+A first probe attempt used the stale `target/release/victory-reborn.exe` from
+CP25 because only debug tests had been rebuilt. Its six raw logs still reported
+`copy_back_ms=unavailable` and are failed evidence for CP26; they are preserved
+without modification and no number from them is used below. The release binary
+was then rebuilt and all six corrected runs reported `copy_back_ms=1 class=derived`
+with four missing fields.
+
+### Measured readback and gate evidence
+
+Build log: `local-kbm/phase15-copyback-release-build-v1.log`, SHA-256
+`31A59847C1992F648B174F0CD53A097FFE473C73366842857DEAB9E0E22CFB23`.
+Fmt log: `local-kbm/phase15-copyback-fmt-v1.log`, SHA-256
+`DE978F24F8CE9B1CD0BB30168E9ED3064A492041FA8FF3326F288DB1DFBEBCFB`.
+Clippy log: `local-kbm/phase15-copyback-clippy-v1.log`, SHA-256
+`70F652DF296E350D363FD7FC8A8B3C94BC9BFFEAB814E2661EB137729392A78C`.
+Validation log: `local-kbm/phase15-copyback-validation-v1.log`, SHA-256
+`50E71E9BDB8EF956329A37DAAB53F0C659CB4131780FA0AA9E7834501C57B189`.
+Stress log: `local-kbm/phase15-copyback-concurrent-stress-v1.log`, SHA-256
+`7102CC39E795BFECE5A80DE5B473F429B92B925A6FA22A31B652792F41D336C8`.
+
+Corrected runtime logs: `local-kbm/phase15-copyback-gated-runtime-release-v1.log`
+(SHA-256 `3C3A94CC9E73022C61616EBFEAAF91117EAAA30E9F872C69985F13873396D94C`),
+`phase15-copyback-gated-runtime-release-v2.log` (SHA-256
+`AF0E2B4CDF100F070652DCBFC859C1E0BF51E5C330F6C9CDA4609F02C8F03A96`), and
+`phase15-copyback-gated-runtime-release-v1-repeat.log` (SHA-256
+`9EE9F649911672FAE91205B37651D6BD6E54EA6F0F377602F51D08C4E1E420E0`).
+Corrected present logs: `local-kbm/phase15-copyback-present-release-v1.log`
+(SHA-256 `8689DC33DF30E54AAAEB330CB327031EB6F678926161685D16A0A24BBEE78D8A`),
+`phase15-copyback-present-release-v2.log` (SHA-256
+`55BD505111F7B03458AE84F59437C5D5560C48E7929919E20296E2BF925A3555`), and
+`phase15-copyback-present-release-v1-repeat.log` (SHA-256
+`2C83483FAD787572B87864C634A358889B74E7E863BA5B5522D5266459617120`).
+Release executable SHA-256:
+`9DF818440E0A085C3D5C1D18B08243E9DDF483E4B9435CFEF5A2F2CF6CFC1CA4`.
+
+Preserved stale-artifact failed logs:
+`local-kbm/phase15-copyback-gated-runtime-bench-v1.log` (SHA-256
+`D05DE6ED4C9E6EDE8A676D3F3CEDEA688A7961F1CA60261FF670B96977551B3B`),
+`phase15-copyback-gated-runtime-bench-v2.log` (SHA-256
+`4265A6D9E2C40BDEACD990F532BCE7AD366ABD5B74E9BF8751B45DC3B317F092`),
+`phase15-copyback-gated-runtime-bench-v1-repeat.log` (SHA-256
+`5B72A7E60122981909BB9FD058BA7F7D58B8C90442780DFF11D3DDB7B04ED119`),
+`phase15-copyback-present-bench-v1.log` (SHA-256
+`6EEF16876C863C355B5BC5421AC08B786BAF2F25E947F690DD0228D292C27C98`),
+`phase15-copyback-present-bench-v2.log` (SHA-256
+`E3EEF997D6B3AE37EC0812993226019A9E65CAC12AA1F2171CC354ECC156D724`), and
+`phase15-copyback-present-bench-v1-repeat.log` (SHA-256
+`AA8708E6308EB3D58BA77F4FE336C5CFC65DD45B2156D8BA2BF3203B8B23E373`).
+
+Validation was performed at parent commit `d23f3d9` with the checkpoint source
+and documentation files modified in the working tree; no push, deploy, settings
+change, readiness touch, or game launch occurred. Environment: Windows 11 Home
+`10.0.26200`; Intel i5-12400F with 12 logical processors; NVIDIA GeForce RTX
+3060 driver `32.0.16.2101` dated `2026-10-19`. Build configuration: Cargo release
+profile reported as `optimized + debuginfo`. Scenario: 32 native frame-loop
+iterations, one registry-owned real D3D12 copy frame per iteration, and either
+no swap chain or one hidden 1440 × 1440 two-buffer flip-discard swap chain with
+one clear/present per native frame. Physical cores, system RAM, FG capability,
+actual displayed frames, GPU idle time, display refresh, and allocation stacks
+are unavailable; ownership is source-traced to the registry, provider, probe,
+frame loop, swap chain, and COM handles.
+
+Across the 4 corrected runtime successes:
+
+- Measured CPU-visible readback wall range was `0.003–0.066 ms`; the derived
+  `copy_back_ms` gate value was `1 ms` in `4/4` after ceiling conversion.
+  Classification: measured interval and derived integer gate field; not GPU
+  copy duration or gameplay copy-back.
+- Native previous-frame-wall p50 was `2.148–2.767 ms`, p95 `2.674–3.997 ms`,
+  p99 `2.794–5.625 ms`, and max `2.797–5.989 ms`; direct frame wall range was
+  `1.153–5.989 ms`. Classification: measured standalone probe timing.
+- Gate observation had `9/13` usable fields and `4` unavailable fields in every
+  run: `gpu_idle_ms`, `displayed_fps`, `refresh_ms`, and `unbounded_growth`.
+  Counters were `0` evaluated samples, `33` unavailable results, `1` incomplete
+  observation, and `0` failures. No gate sample or pass was produced.
+  Classification: measured fail-closed contract.
+- Process-scoped dedicated delta was `0` and shared delta `+2,129,920` bytes
+  while device, queues, and resources stayed live. Classification: derived
+  deltas; no release-to-baseline claim.
+
+Across the 4 corrected present successes:
+
+- Measured CPU-visible readback wall range was `0.003–0.122 ms`; the derived
+  `copy_back_ms` gate value was `1 ms` in `4/4`. Classification: measured
+  interval and derived gate field, not displayed or gameplay timing.
+- The display boundary produced `32` native intents, `32` policy-only proxy
+  intents, `0` rejected frames, `0` fence mismatches, and `0` proxy submissions;
+  `32` standalone `Present` calls succeeded. Classification: measured contract
+  and DXGI calls, not generated FG frames or displayed frames.
+- Native previous-frame-wall p50 was `33.326–33.331 ms`, p95 `33.356–33.377 ms`,
+  p99 `33.360–33.455 ms`, and max `33.360–33.495 ms`; direct frame wall range
+  was `8.319–33.591 ms`; single-present wall range was `5.725–30.537 ms`.
+  Classification: measured standalone `std::Instant`, not gameplay pacing,
+  stutter, displayed FPS, or FG timing.
+- Gate observation had `9/13` usable fields and the same four unavailable
+  fields, with `0` evaluations, `33` unavailable results, `1` incomplete
+  observation, and `0` failures in every run. No sample or pass was produced.
+  Classification: measured fail-closed contract.
+- Process-scoped dedicated delta was `+35,651,584` bytes and shared delta
+  `+4,202,496` bytes while queues, resources, swap chain, and command objects
+  remained live. Classification: derived deltas; no release-to-baseline, leak,
+  gameplay VRAM, or game-asset claim.
+- Resource sample after probing: C free `20.72 GB`, D free `684.01 GB`, free
+  physical RAM `6.99 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint makes one additional gate field traceably usable while keeping
+the observation incomplete. It does not provide a complete gate sample, game
+frame source, Streamline/FSR proxy, gameplay FPS, VRAM, stutter, displayed FPS,
+GPU idle, or refresh measurement.

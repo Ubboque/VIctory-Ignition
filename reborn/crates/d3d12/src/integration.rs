@@ -456,6 +456,7 @@ pub struct RegistryGpuFrame {
     pub reclaimed_bytes: Bytes,
     pub stale_reclaim_rejected: bool,
     pub gpu_wall_ms: f64,
+    pub copy_back_wall_ms: f64,
     pub total_wall_ms: f64,
 }
 
@@ -497,6 +498,10 @@ impl RegistryGpuFrame {
             format!(
                 "registry_frame_gpu_wall_ms={:.3} class=measured source=std_instant",
                 self.gpu_wall_ms
+            ),
+            format!(
+                "registry_frame_copy_back_wall_ms={:.3} class=measured source=std_instant-after-queue-fence",
+                self.copy_back_wall_ms
             ),
             format!(
                 "registry_frame_total_wall_ms={:.3} class=measured source=std_instant",
@@ -665,6 +670,10 @@ pub fn submit_registry_gpu_frame(
     }
     let gpu_wall_ms = ms(gpu_started.elapsed());
 
+    // Readback is observable only after this queue's own fence completed. This
+    // interval measures the CPU-visible map/compare/unmap wall, not GPU copy
+    // execution and not an OS memory release.
+    let copy_back_started = Instant::now();
     let (equality, verified_bytes) = unsafe {
         let mut mapped = ptr::null_mut();
         readback
@@ -676,6 +685,7 @@ pub fn submit_registry_gpu_frame(
         readback.Unmap(0, None);
         (equality, verified_bytes)
     };
+    let copy_back_wall_ms = ms(copy_back_started.elapsed());
 
     registry.complete_fence(queue_id, FenceSerial::new(serial));
     let fences_after_complete = registry
@@ -719,6 +729,7 @@ pub fn submit_registry_gpu_frame(
         reclaimed_bytes: reclaimed,
         stale_reclaim_rejected: stale_rejected,
         gpu_wall_ms,
+        copy_back_wall_ms,
         total_wall_ms: ms(started.elapsed()),
     })
 }
@@ -778,12 +789,14 @@ mod tests {
             reclaimed_bytes: 4096,
             stale_reclaim_rejected: true,
             gpu_wall_ms: 0.5,
+            copy_back_wall_ms: 0.25,
             total_wall_ms: 1.0,
         };
         let lines = frame.report_lines();
-        assert_eq!(lines.len(), 12);
+        assert_eq!(lines.len(), 13);
         assert!(lines[2].contains("registry_frame_equality=true class=measured"));
-        assert!(lines[10].contains("release_to_baseline_claimed=false"));
-        assert!(lines[11].contains("gameplay_fps_claim=false"));
+        assert!(lines[9].contains("registry_frame_copy_back_wall_ms=0.250 class=measured"));
+        assert!(lines[11].contains("release_to_baseline_claimed=false"));
+        assert!(lines[12].contains("gameplay_fps_claim=false"));
     }
 }

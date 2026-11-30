@@ -247,6 +247,14 @@ production behavior.
 - Byte equality for real GPU backing is proven only from mapped readback after
   the producing queue's fence completes. A deterministic synthetic payload is
   not a game asset and proves no gameplay content deduplication.
+- A readback wall used for `copy_back_ms` must start only after that queue-local
+  fence completes and must cover only mapped CPU comparison and unmap. It stays
+  measured probe timing; a derived integer gate field built from its ceiling
+  must remain labeled derived and must not be called GPU copy duration, gameplay
+  copy-back, or OS memory release.
+- Release-exe hardware evidence requires a rebuilt binary and a recorded
+  SHA-256. Logs produced by a stale executable are failed evidence and must be
+  preserved as such rather than mixed into the current checkpoint.
 - Reclamation must use `claim_reclaim()` → external fence wait →
   `finalize_reclaim()` with generation revalidation. Bytes returned by that
   path are registry/provider bookkeeping; they are not OS release-to-baseline,

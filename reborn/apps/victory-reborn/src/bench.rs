@@ -1463,6 +1463,14 @@ pub fn run_hw_runtime() {
         .iter()
         .map(|frame| frame.total_wall_ms)
         .fold(0.0_f64, f64::max);
+    let min_copy_back = real_frames
+        .iter()
+        .map(|frame| frame.copy_back_wall_ms)
+        .fold(f64::INFINITY, f64::min);
+    let max_copy_back = real_frames
+        .iter()
+        .map(|frame| frame.copy_back_wall_ms)
+        .fold(0.0_f64, f64::max);
     let max_cpu_prepare = cpu_prepare_ms.iter().copied().fold(0.0_f64, f64::max);
     let sum_wall_ms: f64 = frame_wall_ms.iter().sum();
     let derived_native_fps = if sum_wall_ms > 0.0 {
@@ -1529,6 +1537,10 @@ pub fn run_hw_runtime() {
         "runtime_gpu_wall_range_ms={:.3}-{:.3} total_wall_range_ms={:.3}-{:.3} class=measured source=std_instant",
         min_gpu, max_gpu, min_total, max_total
     );
+    println!(
+        "runtime_copy_back_wall_range_ms={:.3}-{:.3} class=measured source=std-instant-after-queue-fence",
+        min_copy_back, max_copy_back
+    );
 
     let provider_lines = registry
         .with_backing(|provider| provider.report_lines())
@@ -1574,7 +1586,10 @@ pub fn run_hw_runtime() {
         displayed_fps: GateField::unavailable("no-streamline-or-fsr-proxy"),
         p99_ms: GateField::derived(frames.p99().ceil() as u64, "native-frame-stats-ceil"),
         p999_ms: GateField::derived(frames.p99_9().ceil() as u64, "native-frame-stats-ceil"),
-        copy_back_ms: GateField::unavailable("readback-wall-not-separated"),
+        copy_back_ms: GateField::derived(
+            max_copy_back.ceil() as u64,
+            "mapped-readback-cpu-wall-after-fence-ceil",
+        ),
         refresh_ms: GateField::unavailable("no-swap-chain-in-runtime-loop"),
         freezes: GateField::derived(frames.count_at_least(4), "native-1000ms-frame-count"),
         corruption: GateField::measured(
@@ -1620,7 +1635,6 @@ pub fn run_hw_runtime() {
         vec![
             "gpu_idle_ms",
             "displayed_fps",
-            "copy_back_ms",
             "refresh_ms",
             "unbounded_growth"
         ]
@@ -1921,6 +1935,14 @@ pub fn run_hw_runtime_present() {
         .iter()
         .map(|receipt| receipt.present_wall_ms)
         .fold(0.0_f64, f64::max);
+    let min_copy_back = real_frames
+        .iter()
+        .map(|frame| frame.copy_back_wall_ms)
+        .fold(f64::INFINITY, f64::min);
+    let max_copy_back = real_frames
+        .iter()
+        .map(|frame| frame.copy_back_wall_ms)
+        .fold(0.0_f64, f64::max);
     let max_cpu_prepare = cpu_prepare_ms.iter().copied().fold(0.0_f64, f64::max);
     let sum_wall_ms: f64 = frame_wall_ms.iter().sum();
     let derived_native_fps = if sum_wall_ms > 0.0 {
@@ -1995,6 +2017,10 @@ pub fn run_hw_runtime_present() {
         "runtime_reclaimed_bytes={} class=measured source=claim-finalize-not-os-release",
         reclaimed
     );
+    println!(
+        "runtime_copy_back_wall_range_ms={:.3}-{:.3} class=measured source=std-instant-after-queue-fence",
+        min_copy_back, max_copy_back
+    );
 
     let ledger = registry.ledger(0);
     println!(
@@ -2034,7 +2060,10 @@ pub fn run_hw_runtime_present() {
         displayed_fps: GateField::unavailable("no-streamline-or-fsr-proxy"),
         p99_ms: GateField::derived(frames.p99().ceil() as u64, "native-frame-stats-ceil"),
         p999_ms: GateField::derived(frames.p99_9().ceil() as u64, "native-frame-stats-ceil"),
-        copy_back_ms: GateField::unavailable("readback-wall-not-separated"),
+        copy_back_ms: GateField::derived(
+            max_copy_back.ceil() as u64,
+            "mapped-readback-cpu-wall-after-fence-ceil",
+        ),
         refresh_ms: GateField::unavailable("no-vsync-or-display-refresh-measurement"),
         freezes: GateField::derived(frames.count_at_least(4), "native-1000ms-frame-count"),
         corruption: GateField::measured(
@@ -2088,7 +2117,6 @@ pub fn run_hw_runtime_present() {
         vec![
             "gpu_idle_ms",
             "displayed_fps",
-            "copy_back_ms",
             "refresh_ms",
             "unbounded_growth"
         ]
