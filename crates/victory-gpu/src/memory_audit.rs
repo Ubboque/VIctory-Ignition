@@ -402,6 +402,7 @@ pub(crate) fn log_due() {
     let sixes = [
         ("resource", crate::resource::audit_memory()),
         ("texture", crate::texture::audit_memory()),
+        ("alias scratch (table)", crate::texture::audit_scratch()),
         ("detile", crate::detile::audit_memory()),
         ("host", crate::host::audit_memory()),
     ];

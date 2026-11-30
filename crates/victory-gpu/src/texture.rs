@@ -147,6 +147,9 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    #[cfg(feature = "diagnostics")]
+    allocation_bytes: u64,
+    used: std::sync::atomic::AtomicU64,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -163,6 +166,69 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+fn scratch_idle(old: bool, owners: usize, refs: impl FnOnce() -> u32) -> bool {
+    old && owners == 1 && refs() == 1
+}
+
+impl Through {
+    fn idle(entry: &Arc<Self>) -> bool {
+        let used = entry.used.load(std::sync::atomic::Ordering::Relaxed);
+        scratch_idle(crate::host::long_ago(used, 30_000, 60), Arc::strong_count(entry), || {
+            crate::host::references(&entry.buffer)
+        })
+    }
+}
+
+fn release_idle_scratch() {
+    let removed: Vec<_> = {
+        let mut guard = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { return };
+        map.extract_if(|_, entry| Through::idle(entry)).map(|(_, entry)| entry).collect()
+    };
+    for entry in removed {
+        // No recorder can acquire this removed entry. Submitted lists keep the COM
+        // object, and retirement also covers queued and preparing submissions.
+        if let Ok(entry) = Arc::try_unwrap(entry) {
+            crate::host::retire_resource(entry.buffer);
+        }
+    }
+}
+
+/// Snapshot of committed DEFAULT allocations still in the alias scratch table.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn audit_scratch() -> [u64; 6] {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static HIGH: AtomicU64 = AtomicU64::new(0);
+    let guard = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bytes = 0;
+    let mut idle = 0;
+    let mut newest = None;
+    for entry in guard.iter().flat_map(|map| map.values()) {
+        bytes += entry.allocation_bytes;
+        if Through::idle(entry) {
+            idle += entry.allocation_bytes;
+        }
+        newest = newest.max(Some(entry.used.load(Relaxed) & 0xffff_ffff));
+    }
+    let high = HIGH.fetch_max(bytes, Relaxed).max(bytes);
+    let age = newest.map_or(0, |t| crate::host::coarse_ms().saturating_sub(t * 100));
+    [high, bytes, bytes, idle, idle, age]
+}
+
+#[cfg(test)]
+mod alias_scratch_tests {
+    #[test]
+    fn retirement_requires_idle_and_exclusive_ownership() {
+        for old in [false, true] {
+            for owners in [1, 2] {
+                for refs in [1, 2] {
+                    assert_eq!(super::scratch_idle(old, owners, || refs), old && owners == 1 && refs == 1);
+                }
+            }
+        }
+    }
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -264,8 +330,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
+                // SAFETY: query the allocation requirement of the actual committed buffer.
+                #[cfg(feature = "diagnostics")]
+                let allocation_bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[buffer.GetDesc()]).SizeInBytes };
                 let through = Arc::new(Through {
                     buffer,
+                    #[cfg(feature = "diagnostics")]
+                    allocation_bytes,
+                    used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -273,6 +345,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    through.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
     let first = list.first_use(placed as usize);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
@@ -540,7 +613,7 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// allocation. Field 1 counts only the CPU-fallback buffers that own a
 /// committed upload allocation: buffers cut from a pool block are excluded
 /// because `pool::audit_blocks()` already reports their backing. The alias
-/// copy buffers in `THROUGH` have no byte counter here and are undercounted.
+/// copy buffers in `THROUGH` have their own audit owner.
 /// `LET_GO` is a since-start total of buffers already released, not bytes
 /// held now, so it is not used for field 3 or 4.
 #[allow(dead_code)]
@@ -601,6 +674,7 @@ pub(crate) fn audit_memory() -> [u64; 6] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    release_idle_scratch();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
