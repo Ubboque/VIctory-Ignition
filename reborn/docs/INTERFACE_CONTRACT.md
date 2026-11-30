@@ -217,3 +217,14 @@ production behavior.
   be probe-local with source-traced ownership and lifetimes. No descriptor,
   pipeline, shader, texture, or swap-chain cache path may be implied by a buffer
   upload checkpoint.
+- A swap-chain probe may create a hidden window and a real flip-discard chain,
+  but must report zero presents, zero submitted command lists, and zero render
+  target views unless those operations are separately implemented. Back-buffer
+  resources remain swap-chain-owned; `GetBuffer` references are held only for
+  measurement and must be dropped before the final memory query.
+- DXGI swap-chain descriptors, back-buffer indices, resource dimensions, and
+  formats are measured hardware facts. A current back-buffer index is not a
+  frame count, and swap-chain creation is not rendering or frame timing.
+- Streamline and FSR proxies must not be implied by a bare DXGI swap chain. A
+  swap-chain checkpoint must state `streamline_fsr_attached=false` until an
+  explicit proxy integration checkpoint exists.

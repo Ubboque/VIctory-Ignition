@@ -73,6 +73,10 @@ fn main() {
         bench::run_hw_upload();
         return;
     }
+    if args.iter().any(|arg| arg == "--hw-swapchain") {
+        bench::run_hw_swapchain();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

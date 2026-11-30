@@ -12,6 +12,7 @@ pub mod backing;
 pub mod device;
 pub mod heap;
 pub mod queue;
+pub mod swapchain;
 pub mod upload;
 
 pub use backing::{D3dBackingProvider, report_stats_lines as report_backing_stats_lines};
@@ -21,4 +22,7 @@ pub use device::{
 };
 pub use heap::{HeapKind, HeapLayout, PlacedBuffer, RealHeap, create_buffer_heap};
 pub use queue::{QueueKind, RealCommandQueue, WaitResult, create_command_queue};
+pub use swapchain::{
+    ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window, create_swap_chain,
+};
 pub use upload::{UploadProbe, upload_and_verify};

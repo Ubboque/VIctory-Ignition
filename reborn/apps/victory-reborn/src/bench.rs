@@ -12,7 +12,7 @@ use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
 use victory_reborn_d3d12::{
     D3dBackingProvider, HeapKind, QueueKind, VideoMemorySample, create_buffer_heap,
-    create_command_queue, detect_device, upload_and_verify,
+    create_command_queue, create_probe_window, create_swap_chain, detect_device, upload_and_verify,
 };
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
@@ -909,6 +909,94 @@ pub fn run_hw_upload() {
         probe.equality,
         "readback bytes must match the uploaded payload"
     );
+}
+
+/// Standalone DXGI flip-discard swap-chain probe. It creates a hidden window,
+/// a real swap chain on a graphics queue, and one held reference per back
+/// buffer. It never presents, renders, records command lists, or calls into
+/// Streamline/FSR or a game process.
+pub fn run_hw_swapchain() {
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 64;
+    const BUFFER_COUNT: u32 = 2;
+
+    println!("run_id=hw-swapchain-probe-v1");
+    println!("classification=measured-hardware");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=dxgi-swap-chain-and-back-buffers; no game/deploy");
+    println!("swap_chain_width={WIDTH} class=policy-input");
+    println!("swap_chain_height={HEIGHT} class=policy-input");
+    println!("swap_chain_buffer_count={BUFFER_COUNT} class=policy-input");
+    println!("hidden_window_created=true class=fact");
+    println!("window_visible=false class=fact");
+    println!("streamline_fsr_attached=false class=fact");
+
+    let device = detect_device().expect("a real hardware D3D12 device");
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+    let queue = create_command_queue(&device.device, QueueKind::Graphics)
+        .expect("a real graphics command queue");
+    let window = create_probe_window(WIDTH, HEIGHT).expect("a hidden probe window");
+
+    let before = device
+        .query_video_memory()
+        .expect("before-swap-chain memory query");
+    print_video_memory_stage("before_swap_chain", &before);
+
+    let probe = create_swap_chain(&window, &queue, WIDTH, HEIGHT, BUFFER_COUNT)
+        .expect("a real DXGI flip-discard swap chain");
+    for line in probe.report_lines() {
+        println!("{line}");
+    }
+    let report = probe.report();
+    assert_eq!(report.width, WIDTH);
+    assert_eq!(report.height, HEIGHT);
+    assert_eq!(report.buffer_count, BUFFER_COUNT);
+    assert_eq!(
+        report.back_buffer_count,
+        usize::try_from(BUFFER_COUNT).unwrap()
+    );
+    assert!(report.current_back_buffer_index < report.buffer_count);
+
+    let after_create = device
+        .query_video_memory()
+        .expect("after-swap-chain memory query");
+    print_video_memory_stage("after_swap_chain_create", &after_create);
+    println!(
+        "dedicated_current_usage_delta_swap_chain_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after_create.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_swap_chain_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.shared.current_usage,
+            after_create.shared.current_usage
+        )
+    );
+
+    drop(probe);
+    println!("back_buffer_handles_dropped=true class=fact");
+    println!("queue_device_and_window_still_live_during_after_drop_query=true class=fact");
+    let after_drop = device
+        .query_video_memory()
+        .expect("after-swap-chain-drop memory query");
+    print_video_memory_stage("after_swap_chain_drop", &after_drop);
+    println!(
+        "dedicated_current_usage_delta_swap_chain_dropped_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after_drop.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_swap_chain_dropped_bytes={} class=derived source=after_minus_before",
+        delta_bytes(before.shared.current_usage, after_drop.shared.current_usage)
+    );
+    println!("release_to_baseline_claimed=false class=contract");
 }
 
 /// Exercises the classified run-identity contract. The synthetic binary has no

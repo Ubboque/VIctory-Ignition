@@ -168,7 +168,7 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 10 — real D3D12 boundary
 
-- **State:** Checkpoints 14–19 complete; full rendering integration not started.
+- **State:** Checkpoints 14–20 complete; full rendering integration not started.
 - A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
   reads DXGI adapter capacities, identity, LUID, node count, and creation wall
   time.
@@ -188,9 +188,13 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   deterministic 64 KiB pattern and verifies all bytes through readback after a
   queue-local fence. No game asset, shader, texture, swap chain, or frame timing
   is involved.
+- A seventh opt-in probe creates a hidden window and a real two-buffer
+  flip-discard DXGI swap chain on a graphics queue, then captures and measures
+  both back-buffer handles. It performs zero presents and submits zero command
+  lists.
 - Registry content equality without verified readback still fails closed; the
   standalone upload readback proves only its synthetic payload.
-- No game authorship, swap chain, or game path exists.
+- No game authorship, rendering, Streamline/FSR proxy, or game path exists.
 - Real D3D12 work is confined to `victory-reborn-d3d12`; default tests and
   synthetic benchmarks still create no device.
 
@@ -545,6 +549,43 @@ Real upload and verified readback validation:
   `phase10-hw-upload-bench-v1-repeat.log` (SHA-256
   `50A417C71ABA427B2DEC79DDF2ACD3112ECE7E56BF88A773640F417666209DC2`).
 
+Real swap-chain validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `112 passed, 0 failed`
+  (`core` 14, `d3d12` 13, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --hw-swapchain` — 1 recorded run and
+  3 repeated runs, `4` successes, `0` failures. A hidden two-buffer flip-discard
+  chain was created in `4/4`; DXGI reported `64 × 64`, format ordinal `28`,
+  buffer count `2`, swap-effect ordinal `4`; both back-buffer handles were
+  obtained in `4/4`; current index was `0`. Zero presents, zero command-list
+  submissions, and zero render target views were reported. Classification:
+  measured hardware state, not rendering or frame timing.
+- Process-scoped DXGI deltas while the swap chain was live were `+262,144`
+  dedicated and `+1,048,576` shared bytes in `4/4`. After dropping the chain
+  and probe-held references, the dedicated delta was `0` and the shared delta
+  remained `+1,048,576` in `4/4`. Classification: measured stage values with
+  derived deltas; no release-to-baseline claim because the queue, device, and
+  window remained live.
+- Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+  processors; RTX 3060 driver `32.0.16.2101` dated `2026-10-19`; Cargo release
+  profile reported as `optimized + debuginfo`. Allocation stack capture is
+  unavailable; ownership is source-traced to `SwapChainProbe` and `ProbeWindow`.
+- Release executable SHA-256:
+  `D9651CA318B1C937430487A139F3F456C71B4BCDEFE3C0EA9DDEF46B0A1DB445`.
+- Raw evidence: `local-kbm/phase10-hw-swapchain-validation-v1.log` (SHA-256
+  `E7155781DA13D5968F9506653198C9C7B789E58488C9106A393BA8B128CDEA1E`),
+  `phase10-hw-swapchain-concurrent-stress-v1.log` (SHA-256
+  `4848C2F20F9861CEA531209BA3A572364D9C44EB6A48322CA6273163D343F45D`),
+  `phase10-hw-swapchain-bench-v1.log` (SHA-256
+  `A96B347DE208C86CBB932F5452B50C8ECF183FCE1E548DE6F6A9CA63C36DFD63`), and
+  `phase10-hw-swapchain-bench-v1-repeat.log` (SHA-256
+  `F9EB6E4EC19D858A6EC492BB4B2F37D70EC2BD8C0C59E4740D060FA734019FF9`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -597,35 +638,38 @@ Real upload and verified readback validation:
 - One real copy command list uploaded and verified `65,536` synthetic bytes in
   `4/4` probes after a queue-local fence. Classification: measured hardware
   byte equality and probe wall time; no game asset, rendering, or frame timing.
+- A real two-buffer flip-discard DXGI swap chain was created in `4/4` probes with
+  two measured back-buffer handles and zero presents. Classification: measured
+  hardware state with derived memory deltas; no rendering or frame timing.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
 ## Remaining problems
 
 1. Real device, process-memory, heap, placed-buffer, registry-backed, queue,
-   fence, and standalone upload probes now exist, but queues/fences are not
-   connected to registry authority, and the swap chain, measured native frame
-   timing, and measured gate sample remain absent, so Phase 1 is not yet
-   hardware validated end to end. Confidence: high.
+   fence, standalone upload, and swap-chain probes now exist, but queues/fences
+   are not connected to registry authority, and render target views, present,
+   measured native frame timing, and measured gate sample remain absent, so
+   Phase 1 is not yet hardware validated end to end. Confidence: high.
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
 3. Synthetic submission, present, AutoTune, frame-loop, and launcher policies
-   exist, and one standalone copy command list has been submitted, but no real
-   rendering path connects the gate, registry authority, Streamline, or a swap
-   chain. Confidence: high.
+   exist, and one copy command list plus one standalone swap chain have been
+   created, but no real rendering path connects the gate, registry authority,
+   Streamline, render targets, or a presented frame. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample after the upload probe: C free `20.95 GB`, D free
-   `684.23 GB`, free physical RAM `6.74 GB`, visible RAM `15.85 GB`; continued
+5. Latest resource sample after the swap-chain probe: C free `20.94 GB`, D free
+   `684.11 GB`, free physical RAM `6.76 GB`, visible RAM `15.85 GB`; continued
    work must remain bounded. Classification: measured. Confidence: high.
 
 ## Next steps
 
 1. Standalone real D3D12 integration is now explicitly authorized. Device,
-   process-memory, heap, placed-buffer, registry-backing, queue, fence, and
-   verified upload checkpoints are complete; the next checkpoint is a DXGI swap
-   chain with owned back-buffer resources.
+   process-memory, heap, placed-buffer, registry-backing, queue, fence, verified
+   upload, and swap-chain checkpoints are complete; the next checkpoint is a
+   render-target clear and real present path without a game process.
 2. Continue with registry-connected command submission, measured native frame
    timing, and hardware-aware AutoTune as separate checkpoints.
 3. Keep the pure gate contract fail-closed until real measured samples exist.

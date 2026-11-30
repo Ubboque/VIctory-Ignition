@@ -1033,3 +1033,80 @@ Across all 4 runs:
 This checkpoint does not connect uploads to `UnifiedRegistry` authority, create
 a swap chain, measure native gameplay frames, run hardware-aware AutoTune, or
 claim FPS, stutter, deduplication, or gameplay VRAM improvement.
+
+## Checkpoint 20 — standalone DXGI swap chain and back buffers
+
+### Implemented
+
+- `victory-reborn-d3d12::swapchain` creates a hidden Win32 window from the
+  system `STATIC` class, a real `IDXGIFactory4`, and one flip-discard
+  `IDXGISwapChain3` on a real graphics command queue.
+- The probe requests a `64 × 64`, two-buffer, `DXGI_FORMAT_R8G8B8A8_UNORM`
+  render-target-output chain, then captures one held COM reference per back
+  buffer and reads the live DXGI/D3D12 descriptors.
+- Back-buffer resources are owned by the swap chain; the probe-held references
+  are dropped before the final memory query. No render target view is created.
+- No `Present`, command-list submission, rendering, Streamline/FSR hook, game
+  process, settings write, readiness touch, or deploy is involved.
+- `victory-reborn --hw-swapchain` is opt-in and reports explicit fact/contract
+  lines for hidden window state, zero presents, zero submissions, and no
+  release-to-baseline claim.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 112 passed, 0 failed
+  (`core` 14, `d3d12` 13, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-swapchain` — 1 recorded run
+  plus 3 repeated runs, 4 successes, 0 failures.
+
+### Measured hardware evidence
+
+Raw log: `local-kbm/phase10-hw-swapchain-validation-v1.log`, SHA-256
+`E7155781DA13D5968F9506653198C9C7B789E58488C9106A393BA8B128CDEA1E`.
+Stress log: `local-kbm/phase10-hw-swapchain-concurrent-stress-v1.log`, SHA-256
+`4848C2F20F9861CEA531209BA3A572364D9C44EB6A48322CA6273163D343F45D`.
+Bench log: `local-kbm/phase10-hw-swapchain-bench-v1.log`, SHA-256
+`A96B347DE208C86CBB932F5452B50C8ECF183FCE1E548DE6F6A9CA63C36DFD63`.
+Repeat log: `local-kbm/phase10-hw-swapchain-bench-v1-repeat.log`, SHA-256
+`F9EB6E4EC19D858A6EC492BB4B2F37D70EC2BD8C0C59E4740D060FA734019FF9`.
+Release executable SHA-256:
+`D9651CA318B1C937430487A139F3F456C71B4BCDEFE3C0EA9DDEF46B0A1DB445`.
+
+Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+processors; NVIDIA GeForce RTX 3060 driver `32.0.16.2101` dated `2026-10-19`.
+Build configuration: Cargo release profile reported as `optimized + debuginfo`.
+Scenario: one process per run, one hidden 64 × 64 window, one two-buffer swap
+chain, two `GetBuffer` references, zero presents. Allocation stack capture is
+unavailable; ownership and release are source-traced to `SwapChainProbe` and
+`ProbeWindow`, and no descriptor, pipeline, shader, texture, or Streamline path
+is involved.
+
+Across all 4 runs:
+
+- DXGI reported width `64`, height `64`, format ordinal `28`, sample count `1`,
+  quality `0`, buffer usage ordinal `32`, buffer count `2`, scaling ordinal `0`,
+  swap effect ordinal `4`, alpha mode ordinal `0`, and flags `0` — measured.
+- Two back-buffer handles were obtained in `4/4`; current index was `0`; each
+  back-buffer descriptor reported `64 × 64` with format ordinal `28` — measured.
+- Zero presents, zero submitted command lists, and zero render target views were
+  reported in `4/4` — facts from the standalone probe scope.
+- Process-scoped dedicated usage was `12,185,600` before swap-chain creation and
+  `12,447,744` while live; derived delta `+262,144` in `4/4` — measured stage
+  values plus derived delta.
+- Process-scoped shared usage was `23,949,312` before and `24,997,888` while
+  live; derived delta `+1,048,576` in `4/4` — measured process accounting.
+- After dropping probe-held back-buffer references and the swap chain, dedicated
+  usage returned to `12,185,600` (derived delta `0`) while shared usage stayed
+  at `24,997,888` (derived delta `+1,048,576`) in `4/4`. No release-to-baseline
+  claim is made because the queue, device, and window remained live and the
+  shared delta did not return to zero.
+- Resource sample after probe: C free `20.94 GB`, D free `684.11 GB`, free
+  physical RAM `6.76 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint does not connect the swap chain to registry authority, create
+render target views, clear or render a frame, call `Present`, measure frame
+timing, or claim FPS, stutter, or gameplay VRAM improvement.
