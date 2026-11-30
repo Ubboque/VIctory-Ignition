@@ -1,0 +1,71 @@
+use victory_reborn_core::{config::Preset, hw::HardwareProfile};
+use victory_reborn_gpu::{descriptor::DescriptorTable, sync::SyncPlan};
+use victory_reborn_memory::{PressureController, SyntheticBacking, UnifiedRegistry};
+use victory_reborn_runtime::scheduler::WorkerBudget;
+
+use victory_reborn_core::{FenceSerial, FrameId, ResourceId, id::Range64, state::ResourceClass};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--version") {
+        println!("victory-reborn phase0");
+        return;
+    }
+
+    let profile = HardwareProfile::primary_target();
+    let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);
+    let budget = WorkerBudget::from_config(&config);
+    let registry = UnifiedRegistry::new(8, SyntheticBacking::default());
+    let pressure = PressureController::default();
+
+    println!("VICTORY-IGNITION REBORN — Phase 0 foundation");
+    println!(
+        "preset={} budget=10GB native_cap={:?} displayed={:?}",
+        config.preset.label(),
+        config.native_cap_fps,
+        config.displayed_fps()
+    );
+    println!(
+        "workers: shader={} stream={} reclaim={} total={}",
+        budget.shader,
+        budget.stream,
+        budget.reclaim,
+        budget.total()
+    );
+    println!(
+        "registry shards=8 descriptors={} sync-plan-safe={}",
+        DescriptorTable::new(16).capacity(),
+        SyncPlan::for_wait(
+            FrameId::new(1),
+            ResourceId::new(1),
+            victory_reborn_core::id::Generation::FIRST,
+            FenceSerial::new(1),
+        )
+        .has_safe_lock_order()
+    );
+
+    let resource = registry
+        .declare_with_id(
+            ResourceId::new(1),
+            Range64::new(0, 4096),
+            ResourceClass::Buffer,
+        )
+        .expect("declare");
+    let _ = registry
+        .materialise(resource, FrameId::new(1))
+        .expect("materialise");
+    registry.observe_frame(FrameId::new(1), &pressure);
+    println!(
+        "ledger committed={} reserved={}",
+        registry.ledger(0).committed,
+        registry.ledger(0).reserved
+    );
+
+    if args.iter().any(|arg| arg == "--dog-shit") {
+        let dog = victory_reborn_core::config::RebuildConfig::for_preset(&profile, Preset::DogShit);
+        println!(
+            "dog-shit heap block={} upload ring={}",
+            dog.heap_block_bytes, dog.upload_ring_bytes
+        );
+    }
+}

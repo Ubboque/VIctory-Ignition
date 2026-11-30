@@ -1,0 +1,984 @@
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use victory_reborn_core::{
+    BackingId, Bytes, Fence, FenceSerial, FrameId, QueueId, Range64, ResourceClass,
+    id::{Generation, ResourceId},
+    state::{Authority, BackingState, Lifetime, Temperature},
+};
+
+use crate::{
+    backing::{BackingProvider, SyntheticBacking},
+    dirty::DirtyRanges,
+    error::MemoryError,
+    ledger::MemoryLedger,
+    pressure::PressureController,
+};
+
+type Shard = HashMap<ResourceId, ResourceRecord>;
+
+/// A generation-checked reference to a declared resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceHandle {
+    pub id: ResourceId,
+    pub generation: Generation,
+}
+
+impl ResourceHandle {
+    pub fn is_same_generation(self, other: Self) -> bool {
+        self.id == other.id && self.generation == other.generation
+    }
+}
+
+/// One authoritative registry record. Multiple logical views may point at the
+/// same `backing`; that fact is recorded explicitly with `backing_owner` and
+/// `view_refs`, never inferred from heap placement.
+#[derive(Clone, Debug)]
+pub struct ResourceRecord {
+    pub handle: ResourceHandle,
+    pub guest: Range64,
+    pub class: ResourceClass,
+    pub size: Bytes,
+    pub authority: Authority,
+    pub backing_state: BackingState,
+    pub backing: Option<(BackingId, Generation)>,
+    /// `None` for an owner. `Some(owner)` means this record is a coherent view
+    /// of the owner's single backing allocation.
+    pub backing_owner: Option<ResourceId>,
+    pub backing_offset: Bytes,
+    pub view_refs: u32,
+    pub temperature: Temperature,
+    pub lifetime: Lifetime,
+    pub dirty: DirtyRanges,
+    pub last_access: Option<FrameId>,
+    pub descriptor_refs: u32,
+    pub command_refs: u32,
+    pub fences: Vec<Fence>,
+    pub touched: Bytes,
+    pub authoritative: Bytes,
+    /// Bytes of a separate full copy. Shared heap placement is not counted.
+    pub duplicate: Bytes,
+    pub idle_retained: Bytes,
+}
+
+impl ResourceRecord {
+    fn new(handle: ResourceHandle, guest: Range64, class: ResourceClass) -> Self {
+        Self {
+            handle,
+            guest,
+            class,
+            size: guest.len(),
+            authority: Authority::Coherent,
+            backing_state: BackingState::Unbacked,
+            backing: None,
+            backing_owner: None,
+            backing_offset: 0,
+            view_refs: 0,
+            temperature: Temperature::Cold,
+            lifetime: Lifetime::NONE,
+            dirty: DirtyRanges::default(),
+            last_access: None,
+            descriptor_refs: 0,
+            command_refs: 0,
+            fences: Vec::new(),
+            touched: 0,
+            authoritative: 0,
+            duplicate: 0,
+            idle_retained: 0,
+        }
+    }
+
+    fn has_dependencies(&self) -> bool {
+        self.descriptor_refs > 0
+            || self.command_refs > 0
+            || self.view_refs > 0
+            || self.backing_owner.is_some()
+            || !self.fences.is_empty()
+    }
+
+    fn update_dependency_flags(&mut self) {
+        self.lifetime.referenced = self.descriptor_refs > 0
+            || self.command_refs > 0
+            || self.view_refs > 0
+            || self.backing_owner.is_some();
+        self.lifetime.in_flight = !self.fences.is_empty();
+        if self.lifetime.referenced || self.lifetime.in_flight {
+            self.lifetime.reclaimable = false;
+        }
+    }
+
+    fn maybe_reclaimable(&mut self) {
+        self.update_dependency_flags();
+        if !self.has_dependencies()
+            && self.backing_owner.is_none()
+            && self.temperature == Temperature::Cold
+            && self.backing_state == BackingState::Backed
+        {
+            self.lifetime.reclaimable = true;
+        }
+    }
+}
+
+/// Sharded unified registry. There is no global resource lock and no blocking
+/// GPU wait inside any method.
+pub struct UnifiedRegistry<B: BackingProvider = SyntheticBacking> {
+    shards: Vec<RwLock<Shard>>,
+    backing: RwLock<B>,
+    next_resource: AtomicU64,
+}
+
+impl<B: BackingProvider> UnifiedRegistry<B> {
+    pub fn new(shards: usize, backing: B) -> Self {
+        assert!(shards > 0, "a registry needs at least one shard");
+        Self {
+            shards: (0..shards).map(|_| RwLock::new(HashMap::new())).collect(),
+            backing: RwLock::new(backing),
+            next_resource: AtomicU64::new(1),
+        }
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    fn shard_index(&self, id: ResourceId) -> usize {
+        id.get() as usize % self.shards.len()
+    }
+
+    fn shard(&self, id: ResourceId) -> &RwLock<Shard> {
+        &self.shards[self.shard_index(id)]
+    }
+
+    fn validate(handle: ResourceHandle, record: &ResourceRecord) -> Result<(), MemoryError> {
+        if record.handle.generation != handle.generation {
+            return Err(MemoryError::StaleHandle {
+                expected: handle.generation,
+                found: record.handle.generation,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn declare(
+        &self,
+        guest: Range64,
+        class: ResourceClass,
+    ) -> Result<ResourceHandle, MemoryError> {
+        if guest.is_empty() {
+            return Err(MemoryError::ZeroSize);
+        }
+        let id = ResourceId::new(self.next_resource.fetch_add(1, Ordering::Relaxed));
+        self.declare_with_id(id, guest, class)
+    }
+
+    pub fn declare_with_id(
+        &self,
+        id: ResourceId,
+        guest: Range64,
+        class: ResourceClass,
+    ) -> Result<ResourceHandle, MemoryError> {
+        if guest.is_empty() {
+            return Err(MemoryError::ZeroSize);
+        }
+        let handle = ResourceHandle {
+            id,
+            generation: Generation::FIRST,
+        };
+        let mut shard = self
+            .shard(id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        if shard.contains_key(&id) {
+            return Err(MemoryError::BusyReferences);
+        }
+        shard.insert(id, ResourceRecord::new(handle, guest, class));
+        Ok(handle)
+    }
+
+    /// A meaningful access updates recency and authority but never commits
+    /// backing by itself. `materialise` is the explicit commit decision.
+    pub fn touch(
+        &self,
+        handle: ResourceHandle,
+        frame: FrameId,
+        authority: Authority,
+    ) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        record.authority = authority;
+        record.last_access = Some(frame);
+        record.temperature = Temperature::Hot;
+        record.lifetime = record.lifetime.with_referenced();
+        Ok(())
+    }
+
+    /// Commits backing only on demand. Concurrent first access to the same
+    /// resource is coalesced by the shard lock: only one commit is begun.
+    pub fn materialise(
+        &self,
+        handle: ResourceHandle,
+        frame: FrameId,
+    ) -> Result<BackingId, MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if record.backing_owner.is_some() {
+            return Err(MemoryError::NotBacked);
+        }
+        if let Some((id, _)) = record.backing {
+            if record.backing_state == BackingState::Backed {
+                return Ok(id);
+            }
+            return Err(MemoryError::CommitInProgress);
+        }
+        let size = record.size;
+        let (backing_id, backing_generation) = self
+            .backing
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?
+            .reserve_or_reuse(size)?;
+        record.backing = Some((backing_id, backing_generation));
+        record.backing_state = BackingState::Committing;
+        let commit = self
+            .backing
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?
+            .commit(backing_id, backing_generation);
+        if let Err(error) = commit {
+            record.backing = None;
+            record.backing_state = BackingState::Unbacked;
+            let _ = self
+                .backing
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?
+                .release(backing_id, backing_generation);
+            return Err(error);
+        }
+        record.backing_state = BackingState::Backed;
+        record.touched = record.touched.saturating_add(size);
+        record.authoritative = size;
+        record.last_access = Some(frame);
+        record.temperature = Temperature::Hot;
+        record.update_dependency_flags();
+        Ok(backing_id)
+    }
+
+    /// Publishes a second logical view over an existing authoritative backing.
+    /// The backing is not duplicated and is counted once by the ledger.
+    pub fn publish_view(
+        &self,
+        view: ResourceHandle,
+        owner: ResourceHandle,
+        backing_offset: Bytes,
+        frame: FrameId,
+    ) -> Result<BackingId, MemoryError> {
+        if view.id == owner.id {
+            return Err(MemoryError::BusyReferences);
+        }
+        let view_index = self.shard_index(view.id);
+        let owner_index = self.shard_index(owner.id);
+        if view_index == owner_index {
+            let mut shard = self.shards[view_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            Self::apply_publish_view_same_shard(&mut shard, view, owner, backing_offset, frame)
+        } else if view_index < owner_index {
+            let mut view_shard = self.shards[view_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let mut owner_shard = self.shards[owner_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            Self::apply_publish_view(
+                &mut view_shard,
+                &mut owner_shard,
+                view,
+                owner,
+                backing_offset,
+                frame,
+            )
+        } else {
+            let mut owner_shard = self.shards[owner_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let mut view_shard = self.shards[view_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            Self::apply_publish_view(
+                &mut view_shard,
+                &mut owner_shard,
+                view,
+                owner,
+                backing_offset,
+                frame,
+            )
+        }
+    }
+
+    fn owner_backing(
+        owner_record: &ResourceRecord,
+    ) -> Result<(BackingId, Generation), MemoryError> {
+        if owner_record.backing_state != BackingState::Backed {
+            return Err(MemoryError::NotBacked);
+        }
+        owner_record.backing.ok_or(MemoryError::NotBacked)
+    }
+
+    fn apply_publish_view(
+        view_shard: &mut Shard,
+        owner_shard: &mut Shard,
+        view: ResourceHandle,
+        owner: ResourceHandle,
+        backing_offset: Bytes,
+        frame: FrameId,
+    ) -> Result<BackingId, MemoryError> {
+        let (backing, owner_size) = {
+            let owner_record = owner_shard
+                .get(&owner.id)
+                .ok_or(MemoryError::UnknownResource(owner.id))?;
+            Self::validate(owner, owner_record)?;
+            (Self::owner_backing(owner_record)?, owner_record.size)
+        };
+        let end = backing_offset
+            .checked_add(view_shard.get(&view.id).map(|r| r.size).unwrap_or(0))
+            .ok_or(MemoryError::OutOfRange)?;
+        if end > owner_size {
+            return Err(MemoryError::OutOfRange);
+        }
+        {
+            let view_record = view_shard
+                .get_mut(&view.id)
+                .ok_or(MemoryError::UnknownResource(view.id))?;
+            Self::validate(view, view_record)?;
+            if view_record.backing.is_some() || view_record.backing_state != BackingState::Unbacked
+            {
+                return Err(MemoryError::BusyReferences);
+            }
+            view_record.backing = Some(backing);
+            view_record.backing_state = BackingState::Backed;
+            view_record.backing_owner = Some(owner.id);
+            view_record.backing_offset = backing_offset;
+            view_record.authority = Authority::Coherent;
+            view_record.touched = 0;
+            view_record.authoritative = 0;
+            view_record.duplicate = 0;
+            view_record.idle_retained = 0;
+            view_record.last_access = Some(frame);
+            view_record.temperature = Temperature::Hot;
+            view_record.lifetime = Lifetime::referenced();
+        }
+        let owner_record = owner_shard
+            .get_mut(&owner.id)
+            .ok_or(MemoryError::UnknownResource(owner.id))?;
+        owner_record.view_refs = owner_record.view_refs.saturating_add(1);
+        owner_record.update_dependency_flags();
+        Ok(backing.0)
+    }
+
+    fn apply_publish_view_same_shard(
+        shard: &mut Shard,
+        view: ResourceHandle,
+        owner: ResourceHandle,
+        backing_offset: Bytes,
+        frame: FrameId,
+    ) -> Result<BackingId, MemoryError> {
+        let (backing, owner_size) = {
+            let owner_record = shard
+                .get(&owner.id)
+                .ok_or(MemoryError::UnknownResource(owner.id))?;
+            Self::validate(owner, owner_record)?;
+            (Self::owner_backing(owner_record)?, owner_record.size)
+        };
+        let view_size = {
+            let view_record = shard
+                .get(&view.id)
+                .ok_or(MemoryError::UnknownResource(view.id))?;
+            Self::validate(view, view_record)?;
+            if view_record.backing.is_some() || view_record.backing_state != BackingState::Unbacked
+            {
+                return Err(MemoryError::BusyReferences);
+            }
+            view_record.size
+        };
+        let end = backing_offset
+            .checked_add(view_size)
+            .ok_or(MemoryError::OutOfRange)?;
+        if end > owner_size {
+            return Err(MemoryError::OutOfRange);
+        }
+        {
+            let view_record = shard
+                .get_mut(&view.id)
+                .ok_or(MemoryError::UnknownResource(view.id))?;
+            view_record.backing = Some(backing);
+            view_record.backing_state = BackingState::Backed;
+            view_record.backing_owner = Some(owner.id);
+            view_record.backing_offset = backing_offset;
+            view_record.authority = Authority::Coherent;
+            view_record.touched = 0;
+            view_record.authoritative = 0;
+            view_record.duplicate = 0;
+            view_record.idle_retained = 0;
+            view_record.last_access = Some(frame);
+            view_record.temperature = Temperature::Hot;
+            view_record.lifetime = Lifetime::referenced();
+        }
+        let owner_record = shard
+            .get_mut(&owner.id)
+            .ok_or(MemoryError::UnknownResource(owner.id))?;
+        owner_record.view_refs = owner_record.view_refs.saturating_add(1);
+        owner_record.update_dependency_flags();
+        Ok(backing.0)
+    }
+
+    /// Removes a coherent view without touching the owner's backing bytes.
+    pub fn withdraw_view(&self, view: ResourceHandle) -> Result<(), MemoryError> {
+        let owner_id = {
+            let shard = self
+                .shard(view.id)
+                .read()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let record = shard
+                .get(&view.id)
+                .ok_or(MemoryError::UnknownResource(view.id))?;
+            Self::validate(view, record)?;
+            record.backing_owner.ok_or(MemoryError::NotReclaimable)?
+        };
+        let view_index = self.shard_index(view.id);
+        let owner_index = self.shard_index(owner_id);
+        if view_index == owner_index {
+            let mut shard = self.shards[view_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            Self::clear_view_fields(&mut shard, view, owner_id)?;
+            let owner_record = shard
+                .get_mut(&owner_id)
+                .ok_or(MemoryError::UnknownResource(owner_id))?;
+            owner_record.view_refs = owner_record.view_refs.saturating_sub(1);
+            owner_record.maybe_reclaimable();
+            Ok(())
+        } else if view_index < owner_index {
+            let mut view_shard = self.shards[view_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let mut owner_shard = self.shards[owner_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            Self::withdraw_view_into(&mut view_shard, &mut owner_shard, view, owner_id)
+        } else {
+            let mut owner_shard = self.shards[owner_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let mut view_shard = self.shards[view_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            Self::withdraw_view_into(&mut view_shard, &mut owner_shard, view, owner_id)
+        }
+    }
+
+    fn clear_view_fields(
+        shard: &mut Shard,
+        view: ResourceHandle,
+        owner_id: ResourceId,
+    ) -> Result<(), MemoryError> {
+        let record = shard
+            .get_mut(&view.id)
+            .ok_or(MemoryError::UnknownResource(view.id))?;
+        Self::validate(view, record)?;
+        if record.backing_owner != Some(owner_id) {
+            return Err(MemoryError::NotReclaimable);
+        }
+        record.backing = None;
+        record.backing_state = BackingState::Unbacked;
+        record.backing_owner = None;
+        record.backing_offset = 0;
+        record.authority = Authority::Coherent;
+        record.touched = 0;
+        record.authoritative = 0;
+        record.duplicate = 0;
+        record.idle_retained = 0;
+        record.lifetime = Lifetime::NONE;
+        let _ = record.dirty.take();
+        Ok(())
+    }
+
+    fn withdraw_view_into(
+        view_shard: &mut Shard,
+        owner_shard: &mut Shard,
+        view: ResourceHandle,
+        owner_id: ResourceId,
+    ) -> Result<(), MemoryError> {
+        Self::clear_view_fields(view_shard, view, owner_id)?;
+        let owner_record = owner_shard
+            .get_mut(&owner_id)
+            .ok_or(MemoryError::UnknownResource(owner_id))?;
+        owner_record.view_refs = owner_record.view_refs.saturating_sub(1);
+        owner_record.maybe_reclaimable();
+        Ok(())
+    }
+
+    /// Marks a resource-relative range as CPU-dirty. Dirty-range merging is
+    /// bounded so a hot resource cannot accumulate an unbounded list.
+    pub fn mark_dirty(&self, handle: ResourceHandle, range: Range64) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if range.end > record.size {
+            return Err(MemoryError::OutOfRange);
+        }
+        record.authority = Authority::Cpu;
+        record.lifetime = record.lifetime.with_referenced();
+        record.dirty.mark(range);
+        Ok(())
+    }
+
+    pub fn take_dirty(&self, handle: ResourceHandle) -> Result<Vec<Range64>, MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        Ok(record.dirty.take())
+    }
+
+    pub fn mark_coherent(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        let _ = record.dirty.take();
+        record.authority = Authority::Coherent;
+        Ok(())
+    }
+
+    pub fn note_duplicate(&self, handle: ResourceHandle, bytes: Bytes) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        record.duplicate = bytes;
+        Ok(())
+    }
+
+    pub fn bind_descriptor(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        record.descriptor_refs = record.descriptor_refs.saturating_add(1);
+        record.update_dependency_flags();
+        Ok(())
+    }
+
+    pub fn unbind_descriptor(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        record.descriptor_refs = record.descriptor_refs.saturating_sub(1);
+        record.maybe_reclaimable();
+        Ok(())
+    }
+
+    pub fn bind_command(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        record.command_refs = record.command_refs.saturating_add(1);
+        record.update_dependency_flags();
+        Ok(())
+    }
+
+    pub fn unbind_command(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        record.command_refs = record.command_refs.saturating_sub(1);
+        record.maybe_reclaimable();
+        Ok(())
+    }
+
+    /// Records that GPU work on a specific queue owns the newest contents and
+    /// is still outstanding. The caller still has to wait outside registry
+    /// locks before reclaiming.
+    pub fn submit_gpu_write(
+        &self,
+        handle: ResourceHandle,
+        fence: Fence,
+    ) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        record.authority = Authority::Gpu;
+        record.fences.push(fence);
+        record.update_dependency_flags();
+        Ok(())
+    }
+
+    /// Called only after the queue fence wait has completed outside the
+    /// registry. Serials from other queues are never compared or cleared.
+    pub fn complete_fence(&self, queue: QueueId, observed: FenceSerial) -> usize {
+        let mut completed: usize = 0;
+        for shard in &self.shards {
+            let mut shard = shard.write().expect("registry shard poisoned");
+            for record in shard.values_mut() {
+                let before = record.fences.len();
+                record
+                    .fences
+                    .retain(|fence| fence.queue != queue || fence.serial > observed);
+                completed = completed.saturating_add(before.saturating_sub(record.fences.len()));
+                record.maybe_reclaimable();
+            }
+        }
+        completed
+    }
+
+    /// Temperature pass. Hot recency and authority remain independent axes.
+    pub fn observe_frame(&self, frame: FrameId, pressure: &PressureController) {
+        let idle = pressure.idle_frames();
+        for shard in &self.shards {
+            let mut shard = shard.write().expect("registry shard poisoned");
+            for record in shard.values_mut() {
+                let age = record
+                    .last_access
+                    .map(|last| frame.get().saturating_sub(last.get()))
+                    .unwrap_or(u64::MAX);
+                record.temperature = if age <= 2 {
+                    Temperature::Hot
+                } else if age < idle {
+                    Temperature::Warm
+                } else {
+                    Temperature::Cold
+                };
+                record.idle_retained =
+                    if record.temperature == Temperature::Cold && record.backing_owner.is_none() {
+                        record.backing.map(|_| record.size).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                record.maybe_reclaimable();
+            }
+        }
+    }
+
+    pub fn reclaim_candidates(
+        &self,
+        _pressure: &PressureController,
+        max: usize,
+    ) -> Vec<ResourceHandle> {
+        let mut candidates = Vec::new();
+        for shard in &self.shards {
+            let shard = shard.read().expect("registry shard poisoned");
+            for record in shard.values() {
+                if candidates.len() >= max {
+                    return candidates;
+                }
+                if record.lifetime.reclaimable
+                    && record.temperature == Temperature::Cold
+                    && record.backing_owner.is_none()
+                    && !record.has_dependencies()
+                    && record.backing_state == BackingState::Backed
+                {
+                    candidates.push(record.handle);
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Releases backing and bumps generation. A stale handle cannot reclaim a
+    /// reused allocation. No fence wait happens here.
+    pub fn reclaim(&self, handle: ResourceHandle) -> Result<Bytes, MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if !record.lifetime.reclaimable
+            || record.temperature != Temperature::Cold
+            || record.backing_owner.is_some()
+        {
+            return Err(MemoryError::NotReclaimable);
+        }
+        if record.has_dependencies() {
+            return Err(MemoryError::BusyReferences);
+        }
+        let (backing_id, backing_generation) = record.backing.ok_or(MemoryError::NotBacked)?;
+        let reclaimed = self
+            .backing
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?
+            .release(backing_id, backing_generation)?;
+        record.backing_state = BackingState::Retiring;
+        record.backing = None;
+        record.backing_state = BackingState::Unbacked;
+        record.backing_offset = 0;
+        record.view_refs = 0;
+        record.handle.generation = record.handle.generation.next();
+        record.lifetime = Lifetime::NONE;
+        record.authority = Authority::Coherent;
+        record.touched = 0;
+        record.authoritative = 0;
+        record.duplicate = 0;
+        record.idle_retained = 0;
+        let _ = record.dirty.take();
+        Ok(reclaimed)
+    }
+
+    /// Builds the non-overlapping ledger. `os_committed` must come from a real
+    /// process measurement; pass 0 when unavailable.
+    pub fn ledger(&self, os_committed: Bytes) -> MemoryLedger {
+        let mut ledger = MemoryLedger::default();
+        let mut seen_backings: HashSet<(BackingId, Generation)> = HashSet::new();
+        for shard in &self.shards {
+            let shard = shard.read().expect("registry shard poisoned");
+            for record in shard.values() {
+                ledger.duplicate = ledger.duplicate.saturating_add(record.duplicate);
+                if record.backing_owner.is_some() {
+                    // Coherent views are not additional bytes.
+                    continue;
+                }
+                let fresh_backing = record
+                    .backing
+                    .filter(|_| record.backing_state == BackingState::Backed)
+                    .is_some_and(|backing| seen_backings.insert(backing));
+                if fresh_backing {
+                    ledger.occupied = ledger.occupied.saturating_add(record.size);
+                }
+                ledger.touched = ledger.touched.saturating_add(record.touched);
+                ledger.authoritative = ledger.authoritative.saturating_add(record.authoritative);
+                ledger.idle_retained = ledger.idle_retained.saturating_add(record.idle_retained);
+                if record.lifetime.reclaimable && !record.has_dependencies() {
+                    ledger.safely_reclaimable =
+                        ledger.safely_reclaimable.saturating_add(record.size);
+                }
+            }
+        }
+        let stats = self.backing.read().expect("allocator poisoned").stats();
+        ledger.reserved = stats.reserved;
+        ledger.committed = stats.committed;
+        ledger.reclaimed = stats.reclaimed;
+        ledger.overlap_guard = ledger.duplicate;
+        ledger.reconcile(os_committed);
+        ledger
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, mpsc};
+
+    use super::*;
+
+    fn declare(registry: &UnifiedRegistry, id: u64, size: u64) -> ResourceHandle {
+        registry
+            .declare_with_id(
+                ResourceId::new(id),
+                Range64::new(0, size),
+                ResourceClass::Buffer,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn backing_is_committed_only_on_demand() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let h = declare(&registry, 1, 256);
+        assert_eq!(registry.ledger(0).committed, 0);
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        assert_eq!(registry.ledger(0).committed, 256);
+    }
+
+    #[test]
+    fn concurrent_first_access_coalesces_to_one_backing() {
+        let registry = Arc::new(UnifiedRegistry::new(4, SyntheticBacking::default()));
+        let h = declare(&registry, 9, 4096);
+        let (tx, rx) = mpsc::channel();
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let registry = Arc::clone(&registry);
+            let tx = tx.clone();
+            threads.push(std::thread::spawn(move || {
+                tx.send(registry.materialise(h, FrameId::new(1)).unwrap())
+                    .unwrap();
+            }));
+        }
+        drop(tx);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let ids: Vec<BackingId> = rx.into_iter().collect();
+        assert_eq!(ids.len(), 8);
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        assert_eq!(registry.ledger(0).committed, 4096);
+    }
+
+    #[test]
+    fn dirty_ranges_are_merged_and_relative() {
+        let registry = UnifiedRegistry::new(1, SyntheticBacking::default());
+        let h = declare(&registry, 3, 256);
+        registry.mark_dirty(h, Range64::new(0, 64)).unwrap();
+        registry.mark_dirty(h, Range64::new(64, 64)).unwrap();
+        assert_eq!(registry.take_dirty(h).unwrap(), vec![Range64::new(0, 128)]);
+        assert!(matches!(
+            registry.mark_dirty(h, Range64::new(200, 100)),
+            Err(MemoryError::OutOfRange)
+        ));
+    }
+
+    #[test]
+    fn queue_specific_fence_completion_then_reclaim_invalidates_old_handle() {
+        let registry = UnifiedRegistry::new(1, SyntheticBacking::default());
+        let h = declare(&registry, 4, 512);
+        let graphics = Fence::new(QueueId::GRAPHICS, FenceSerial::new(7));
+        let copy = Fence::new(QueueId::COPY, FenceSerial::new(3));
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        registry.submit_gpu_write(h, graphics).unwrap();
+        registry.submit_gpu_write(h, copy).unwrap();
+        registry.observe_frame(FrameId::new(200), &PressureController::default());
+        assert!(
+            registry
+                .reclaim_candidates(&PressureController::default(), 8)
+                .is_empty()
+        );
+        assert_eq!(
+            registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(7)),
+            1
+        );
+        assert!(
+            registry
+                .reclaim_candidates(&PressureController::default(), 8)
+                .is_empty()
+        );
+        assert_eq!(
+            registry.complete_fence(QueueId::COPY, FenceSerial::new(3)),
+            1
+        );
+        let candidates = registry.reclaim_candidates(&PressureController::default(), 8);
+        assert_eq!(candidates, vec![h]);
+        assert_eq!(registry.reclaim(h).unwrap(), 512);
+        assert!(matches!(
+            registry.reclaim(h),
+            Err(MemoryError::StaleHandle { .. })
+        ));
+    }
+
+    #[test]
+    fn referenced_and_in_flight_can_overlap_then_clear() {
+        let registry = UnifiedRegistry::new(1, SyntheticBacking::default());
+        let h = declare(&registry, 6, 64);
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        registry.bind_descriptor(h).unwrap();
+        registry
+            .submit_gpu_write(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(2)))
+            .unwrap();
+        let shard = registry.shard(h.id).read().unwrap();
+        let lifetime = shard.get(&h.id).unwrap().lifetime;
+        assert!(lifetime.referenced && lifetime.in_flight && !lifetime.reclaimable);
+        drop(shard);
+        registry.unbind_descriptor(h).unwrap();
+        let shard = registry.shard(h.id).read().unwrap();
+        let lifetime = shard.get(&h.id).unwrap().lifetime;
+        assert!(!lifetime.referenced && lifetime.in_flight);
+        drop(shard);
+        registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(2));
+    }
+
+    #[test]
+    fn coherent_view_does_not_duplicate_backing_bytes() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let owner = declare(&registry, 10, 1024);
+        let view = declare(&registry, 11, 256);
+        registry.materialise(owner, FrameId::new(1)).unwrap();
+        registry
+            .publish_view(view, owner, 512, FrameId::new(1))
+            .unwrap();
+        let ledger = registry.ledger(1024);
+        assert_eq!(ledger.committed, 1024);
+        assert_eq!(ledger.occupied, 1024);
+        assert_eq!(ledger.duplicate, 0);
+        assert!(
+            registry
+                .reclaim_candidates(&PressureController::default(), 8)
+                .is_empty()
+        );
+        registry.withdraw_view(view).unwrap();
+        registry.observe_frame(FrameId::new(200), &PressureController::default());
+        assert_eq!(
+            registry.reclaim_candidates(&PressureController::default(), 8),
+            vec![owner]
+        );
+    }
+
+    #[test]
+    fn ledger_keeps_duplicate_and_reclaimable_separate() {
+        let registry = UnifiedRegistry::new(1, SyntheticBacking::default());
+        let h = declare(&registry, 5, 1024);
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        registry.note_duplicate(h, 1024).unwrap();
+        let ledger = registry.ledger(2048);
+        assert_eq!(ledger.committed, 1024);
+        assert_eq!(ledger.duplicate, 1024);
+        assert_eq!(ledger.safely_reclaimable, 0);
+        assert_eq!(ledger.unattributed, 1024);
+        assert_eq!(ledger.largest_single_column(), 1024);
+    }
+}

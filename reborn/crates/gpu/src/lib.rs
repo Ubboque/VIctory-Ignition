@@ -1,0 +1,9 @@
+#![forbid(unsafe_code)]
+//! GPU-side contracts: synchronization, descriptors, and residency.
+//! Concrete D3D12 objects are added behind these interfaces, never as global
+//! mutable state.
+
+pub mod descriptor;
+pub mod device;
+pub mod residency;
+pub mod sync;

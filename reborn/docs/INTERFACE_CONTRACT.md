@@ -1,0 +1,104 @@
+# Shared interface contract
+
+This is the ownership contract for every development agent and subsystem. If a
+new requirement conflicts with it, stop and record the conflict; do not silently
+redefine ownership in one crate.
+
+## 1. Resource ownership
+
+- `victory-reborn-core` defines identities and state only.
+- `victory-reborn-memory::UnifiedRegistry` owns resource identity, authority,
+  lifetime, dirty ranges, descriptor/command reference counts, and outstanding
+  fence serials.
+- `victory-reborn-memory::BackingProvider` owns physical backing bytes. The
+  registry records a `BackingId`; it does not assume a shared heap deduplicated
+  data.
+- A resource has four independent axes: `Authority`, `BackingState`,
+  `Temperature`, `Lifetime`. `Hot` is recency, never authority. `Lifetime` is a
+  set of predicates: `referenced` and `in_flight` can overlap and are not
+  exclusive states.
+- Multiple logical views may share one authoritative backing. The owner records
+  the backing and view reference count; views record `backing_owner` and offset.
+  Shared heap placement is never treated as data deduplication, and view bytes
+  are never added to the ledger.
+- Separate full copies are recorded as `duplicate` bytes in their own column.
+  Diagnostic attribution (`memtel::ALIVE`, `by_site()`) is not additive with
+  backing audits or ledger owner bytes.
+- Every published handle carries a `Generation`. After reclaim or descriptor
+  reuse, a stale generation must fail closed.
+
+## 2. Demand-driven backing
+
+- `declare()` reserves identity only; it commits no bytes.
+- `materialise()` is the only registry entry point that commits backing.
+- Concurrent first access is coalesced by the owning shard; duplicate backing
+  for one resource generation is forbidden.
+- CPU writes are recorded as dirty ranges. Ranges are merged and bounded.
+- GPU authority means no full CPU copy is retained unless a real CPU access
+  materialises one.
+- Reclamation requires: cold temperature, no descriptor/command refs, no
+  outstanding fences, generation validation, then release/decommit.
+- There is one bounded reclamation path: pool release → decommit → reuse →
+  empty-heap reclaim. A separate `Evict` shortcut or default
+  `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` placement is forbidden.
+- `committed - touched` is not a reclaimability signal. Pressure policy,
+  generation, and outstanding work decide whether bytes can be released.
+
+## 3. Synchronization
+
+- The registry performs no blocking GPU waits.
+- A fence observation is valid only with its producing `QueueId`. Serials from
+  different queues are never compared or cleared. `complete_fence()` is called
+  only after the wait has completed outside registry locks.
+- Required wait sequence is exactly: claim under lock → release locks → wait →
+  reacquire → validate generation → retry instruction.
+- No registry, descriptor, or submission lock may be held across a fence wait.
+- There is no global GPU drain on the present fast path. Present waits only its
+  own frame fence. The full-drain `Host::settle` is not a present-path shortcut.
+- No additional fence/event wait, `settle_now()`, `LANE.drain()`, `LANE.wake()`,
+  second `tick_present()`, or diagnostic lock may be inserted between FG markers
+  and DXGI Present.
+
+## 4. Descriptors and residency
+
+- Descriptor slots are generation-checked. Stale publications are rejected.
+- Descriptor exhaustion must fail closed and be reported. A stale slot is never
+  substituted for a valid binding merely to keep a draw alive.
+- Residency budgets preserve mandatory FG, upscale, render-target, and
+  transient reserves before speculative streaming.
+- DXGI budgets are inputs, not assumptions about permanently available VRAM.
+- PCIe-visible memory is never treated as equivalent to local VRAM.
+- Predictive streaming is bounded and fence-gated. Deload requires no reference,
+  no in-flight work, and no prediction claim; it cannot be used to hide missing
+  geometry or invalid textures.
+
+## 5. Runtime and telemetry
+
+- Native frame IDs are distinct from displayed/FG frames. FG does not enter
+  native frame statistics.
+- Frame stats are bounded and record 50/100/250/500/1000ms thresholds.
+- Telemetry sinks are passed explicitly; no global mutable counters.
+- Gate evaluation consumes supplied measurements only. It never infers a
+  measurement or marks a run as passing from defaults. `Unavailable` is not a
+  pass; it is a missing measurement.
+- A run identity must state commit, working tree, executable hash, settings,
+  hardware, driver, workload, and gate configuration. Derived, estimated,
+  inferred, and measured numbers are labeled separately.
+
+## 6. Lock order
+
+The only currently permitted nested order is:
+
+```text
+registry shard -> backing provider
+```
+
+No other subsystem may acquire a registry shard while holding a descriptor,
+submission, presentation, or allocator lock. New lock orders require an update
+to this document plus a parallel contention test.
+
+## 7. Flag policy
+
+The rebuild does not add one switch per internal decision. Policy belongs in
+`RebuildConfig` and presets. Diagnostics are feature-gated and must not change
+production behavior.
