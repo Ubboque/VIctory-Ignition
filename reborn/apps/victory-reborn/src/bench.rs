@@ -6,11 +6,14 @@
 use std::time::Instant;
 
 use victory_reborn_core::ResourceClass;
+use victory_reborn_core::config::Preset;
+use victory_reborn_core::hw::HardwareProfile;
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
 };
 use victory_reborn_memory::{PooledBacking, PressureController, UnifiedRegistry};
+use victory_reborn_runtime::autotune::{plan_for_preset, recommend_preset, recommended_plan};
 use victory_reborn_runtime::present::{
     FramegenInput, PresentPlanner, PresentPolicy, PresentTiming,
 };
@@ -285,6 +288,71 @@ pub fn run_adapter() {
     assert_eq!(after.residency.resident_resources, 0);
     assert_eq!(after.occupied_descriptors, 0);
     assert_eq!(after.ledger.heap_capacity, 0);
+}
+
+/// Exercises the four-mode AutoTune policy model. This prints source-derived
+/// plan values only; no game setting or environment variable is applied.
+pub fn run_autotune() {
+    println!("run_id=autotune-synthetic-v1");
+    println!("classification=source-derived-policy");
+    println!("scope=launcher/menu policy model; no settings applied; no game launch");
+    println!("budgets=policy-bounds-not-measured-memory");
+    println!("fg_capable_input=true");
+
+    let profile = HardwareProfile::primary_target();
+    let fg_capable = true;
+    let presets = [
+        Preset::Quality,
+        Preset::Balanced,
+        Preset::Performance,
+        Preset::DogShit,
+    ];
+
+    let plan_at = Instant::now();
+    for preset in presets {
+        let plan = plan_for_preset(&profile, preset, fg_capable);
+        println!(
+            "autotune_mode label={} console={} render_width={} display_width={} upscale={} framegen={} native_cap={} displayed_cap={} committed_budget={} shared_budget={} upload_ring={}",
+            plan.preset.label(),
+            plan.console.label(),
+            plan.render_width,
+            plan.display_width,
+            plan.upscale.label(),
+            plan.framegen.label(),
+            plan.native_cap_fps,
+            plan.displayed_fps(),
+            plan.committed_budget,
+            plan.shared_budget,
+            plan.upload_ring_bytes
+        );
+        assert_eq!(plan.preset, preset);
+        assert_eq!(plan.native_cap_fps, 30);
+        assert_eq!(plan.frame_multiplier, 2);
+        assert_eq!(plan.displayed_fps(), 60);
+    }
+    let plan_ms = ms(plan_at.elapsed());
+
+    let recommended = recommend_preset(&profile, fg_capable);
+    let plan = recommended_plan(&profile, fg_capable);
+    println!(
+        "autotune_recommendation preset={} console={} upscale={} framegen={} native_cap={} displayed_cap={}",
+        recommended.label(),
+        plan.console.label(),
+        plan.upscale.label(),
+        plan.framegen.label(),
+        plan.native_cap_fps,
+        plan.displayed_fps()
+    );
+    println!(
+        "autotune_contract modes={} plan_ms={:.3} settings_applied=false",
+        presets.len(),
+        plan_ms
+    );
+
+    assert_eq!(recommended, Preset::Performance);
+    assert_eq!(plan.preset, recommended);
+    assert_eq!(plan.native_cap_fps, 30);
+    assert_eq!(plan.displayed_fps(), 60);
 }
 
 /// Exercises native present timing and FG-input separation. Displayed frames

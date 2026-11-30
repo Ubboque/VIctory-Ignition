@@ -113,7 +113,20 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 - Original `queue.rs`, `host.rs`, `streamline.rs`, and `frame.rs` behavior is
   source-derived inferred design input, not a runtime measurement.
 
-### Phases 6–9 — rendering, AutoTune, launcher and final gate
+### Phase 6 — four-mode AutoTune policy
+
+- **State:** synthetic policy checkpoint complete; no settings applied.
+- All four modes are emitted explicitly with source-derived console profile,
+  render/display width, upscale quality, native cap `30`, displayed cap `60`,
+  and frame multiplier `2`.
+- Framegen capability selects `auto` or `fsr` without changing the native cap.
+- Recommendation for the declared primary target is `performance`, driven by
+  source-derived small-host rules. Classification: inferred design input.
+- Synthetic benchmark emits `4` plans, `0` settings changes, planning wall time
+  `0.018–0.021 ms` across 4 runs. Classification: measured synthetic CPU loop;
+  plan values are source-derived policy, not FPS or memory measurements.
+
+### Phases 7–9 — rendering, launcher and final gate
 
 - **State:** not started in the independent rebuild.
 - The existing core config, frame statistics, gate contract, scheduler, and
@@ -209,6 +222,27 @@ Present checkpoint validation:
   `phase5-present-bench-v1-repeat.log` (SHA-256
   `AD971695E2C9CEB4ECB5BD988FBCC0ACE64AD08EABBEB84B1AF113FA9B93EA74`).
 
+AutoTune checkpoint validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `80 passed, 0 failed`
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 23, app 0). Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --bench-autotune` — 1 recorded run
+  and 3 repeated runs, `0 failures`. Four plans emitted, `0` settings changes,
+  planning wall time `0.018–0.021 ms`. Classification: measured synthetic CPU
+  loop; plan values are source-derived policy.
+- Raw evidence: `local-kbm/phase6-autotune-validation-v1.log` (SHA-256
+  `BD78811FF21F4B71BC674F8627E672B673BDBF19A92439786D92EEA7A491C247`),
+  `phase6-autotune-concurrent-stress-v1.log` (SHA-256
+  `36F37BEB625CDAE8D90B58DF18FA35CDAA4A5414EE72A96A1DFE482FF88A865C`),
+  `phase6-autotune-bench-v1.log` (SHA-256
+  `9D43CC82D30254EC5EADAF700612C352B071EFB668DF684AD0FDB225836E47C7`), and
+  `phase6-autotune-bench-v1-repeat.log` (SHA-256
+  `2DEF85F1BB48335CAF20685B39757F48BA60BC3CA000CA032D85961F12D8B984`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -222,6 +256,9 @@ Present checkpoint validation:
 - Synthetic present policy counts `33` displayed frames from `17` native frames
   without submitting any displayed frame. Classification: measured synthetic
   contract check.
+- AutoTune emits four explicit mode plans with `0` settings changes.
+  Classification: measured synthetic planner output; plan values are inferred
+  from source policy, not gameplay measurements.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -232,21 +269,21 @@ Present checkpoint validation:
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
-3. Synthetic submission and present policy exist, but no real frame loop
-   connects scheduler, AutoTune, gate, DXGI, Streamline, or a swap chain.
+3. Synthetic submission, present, and AutoTune policies exist, but no real
+   frame loop connects scheduler, gate, DXGI, Streamline, or a swap chain.
    Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample: C free `23.57 GB`, D free `684.52 GB`, free physical
-   RAM `7.69 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
+5. Latest resource sample: C free `23.52 GB`, D free `684.51 GB`, free physical
+   RAM `7.67 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
    Classification: measured. Confidence: high.
 
 ## Next steps
 
 1. Continue with the safest independent subsystem work: connect synthetic
-   submission and present policy to a bounded frame-loop dispatcher.
-2. Then model AutoTune policy without launching the game or changing deployed
-   settings.
+   submission, present, and AutoTune policy to a bounded frame-loop dispatcher.
+2. Then wire the existing pure gate evaluator to that synthetic frame loop
+   without inventing unavailable measurements.
 3. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
    tests, repeated concurrency stress, and a raw benchmark log outside the
    source tree.

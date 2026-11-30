@@ -112,6 +112,10 @@ redefine ownership in one crate.
   capabilities. Rejected submissions fail closed and are counted; they are never
   silently dropped.
 - Frame stats are bounded and record 50/100/250/500/1000ms thresholds.
+- The four graphics modes remain explicit. AutoTune is a pure planner: it returns
+  a mode plan and never writes settings or environment variables. Its native
+  cap, displayed cap, resolution, and budgets are source-derived policy values,
+  not measured results.
 - Telemetry sinks are passed explicitly; no global mutable counters.
 - Gate evaluation consumes supplied measurements only. It never infers a
   measurement or marks a run as passing from defaults. `Unavailable` is not a

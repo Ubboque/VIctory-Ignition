@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
 //! Runtime policy: bounded work and frame pacing measured by stable frame ID.
 
+pub mod autotune;
 pub mod frame;
 pub mod gate;
 pub mod present;
 pub mod scheduler;
 pub mod submission;
 
+pub use autotune::{
+    AutoTunePlan, ConsoleProfile, FramegenKind, UpscaleQuality, plan_for_preset, recommend_preset,
+    recommended_plan,
+};
 pub use present::{
     FramegenInput, PresentError, PresentPlan, PresentPlanner, PresentPolicy, PresentStats,
     PresentTiming,

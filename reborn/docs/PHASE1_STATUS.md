@@ -439,3 +439,51 @@ such. This checkpoint does not call DXGI, Streamline, or a swap chain, and it
 does not measure real present latency, FPS, stutter, VRAM, or gameplay. Original
 `queue.rs`, `host.rs`, `streamline.rs`, and `frame.rs` behavior is source-derived
 **inferred design input**, not a runtime measurement of the original build.
+
+## Checkpoint 10 — four-mode AutoTune policy
+
+### Implemented
+
+- `runtime::autotune::{AutoTunePlan, ConsoleProfile, UpscaleQuality,
+  FramegenKind}` models the four launcher modes without applying settings.
+- `plan_for_preset()` maps quality/balanced to Series X and performance/dog-shit
+  to Series S, with 1440 native for quality and 1080→1440 for the other modes.
+- All four modes retain a `30` native cap and `2x` frame multiplier in the menu
+  policy; FG capability selects `auto` DLSS or `fsr` without changing the cap.
+- `recommend_preset()` follows source-derived small-host rules; budgets come from
+  `RebuildConfig` and remain policy bounds.
+- `victory-reborn --bench-autotune` prints all four plans and the recommendation,
+  asserts their invariants, and applies no settings.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 80 passed, 0 failed
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 23, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-autotune` — 1 recorded run
+  plus 3 repeated runs, identical plan values, 0 failures.
+
+### Measured and source-derived results
+
+Run identity is `autotune-synthetic-v1`. Raw log:
+`local-kbm/phase6-autotune-bench-v1.log`, SHA-256
+`9D43CC82D30254EC5EADAF700612C352B071EFB668DF684AD0FDB225836E47C7`.
+Repeat log: `local-kbm/phase6-autotune-bench-v1-repeat.log`, SHA-256
+`2DEF85F1BB48335CAF20685B39757F48BA60BC3CA000CA032D85961F12D8B984`.
+
+- planning wall time: `0.018–0.021 ms` across 4 runs — measured synthetic CPU
+  loop time.
+- modes emitted: `4`; recommendation for the declared primary target:
+  `performance` — measured synthetic policy output.
+- native cap `30`, displayed cap `60`, frame multiplier `2` for all four modes —
+  source-derived policy, not FPS measurements.
+- committed budget `10,737,418,240`, shared budget `2,147,483,648` for all four
+  modes; upload ring `268,435,456 / 201,326,592 / 134,217,728 / 100,663,296`
+  by mode — source-derived policy bounds, not measured memory.
+
+No settings, environment variables, readiness markers, deployed files, or game
+processes were touched. Original launcher `play.rs` rules were source facts used
+as inferred design input; no original runtime behavior was measured here.
