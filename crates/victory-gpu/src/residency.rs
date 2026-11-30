@@ -18,6 +18,7 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -50,6 +51,7 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
@@ -88,6 +90,22 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
+}
+
+fn has_speculative_physical_reserve(physical: u64, tight: bool) -> bool {
+    !tight || physical >= 4 * GIB
+}
+
+/// Admission for a new speculative upload allocation, after pool reuse has
+/// been attempted. Existing slices and required uploads have their own paths.
+pub(crate) fn allow_speculative_staging_allocation() -> bool {
+    // On small hosts, physical memory can run out while a large page file
+    // leaves ample commit space. Keep space for required work at world entry.
+    allow_staging_growth(false)
+        && has_speculative_physical_reserve(
+            AVAILABLE_PHYSICAL.load(Ordering::Relaxed),
+            tight_host_ram(),
+        )
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -224,6 +242,13 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn tight_hosts_defer_speculative_growth_when_physical_memory_runs_low() {
+        assert!(!has_speculative_physical_reserve(4 * GIB - 1, true));
+        assert!(has_speculative_physical_reserve(4 * GIB, true));
+        assert!(has_speculative_physical_reserve(1 * GIB, false));
     }
 
     #[test]

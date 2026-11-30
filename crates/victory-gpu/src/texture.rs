@@ -2479,7 +2479,7 @@ pub(super) fn alloc_cpu_staging(
         Some((piece, buffer, base, data)) => Some((buffer, base, Some(piece), data as usize)),
         None => {
             if crate::residency::upload_refused()
-                || (speculative && !crate::residency::allow_staging_growth(false))
+                || (speculative && !crate::residency::allow_speculative_staging_allocation())
             {
                 crate::residency::note_staging_deferred();
                 return None;
