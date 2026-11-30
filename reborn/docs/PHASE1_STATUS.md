@@ -835,3 +835,68 @@ Across all 4 runs:
 This checkpoint does not connect these resources to `UnifiedRegistry`, queues,
 fences, uploads, a swap chain, or a game. It does not claim FPS, stutter,
 content deduplication, or a gameplay VRAM improvement.
+
+## Checkpoint 17 — registry authority over real D3D12 backing
+
+### Implemented
+
+- `victory-reborn-d3d12::backing` implements `BackingProvider` with one real
+  default heap and one placed `ID3D12Resource` per committed backing.
+- `UnifiedRegistry` retains sole authority over identity, authority state, dirty
+  ranges, views, fences, reclaim claims, and generation bumps. New read-only
+  `record()` and `with_backing()` diagnostics expose snapshots without mutable
+  provider access.
+- The provider returns `NotBacked` for CPU writes and fails content equality
+  closed with `false` because no verified readback exists.
+- `victory-reborn --hw-registry` is opt-in. Four registry-owned 1 MiB resources
+  are materialised onto real D3D12 backing, reclaimed through claim/finalize
+  with generation revalidation, and measured with process-scoped DXGI queries.
+- The probe explicitly reports that no GPU submission exists, so no external
+  fence wait is required. It does not invent a queue, fence, upload, or swap
+  chain.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 108 passed, 0 failed
+  (`core` 14, `d3d12` 9, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-registry` — 1 recorded run plus
+  3 repeated runs, 4 successes, 0 failures.
+
+### Measured, derived, and policy-result hardware evidence
+
+Raw log: `local-kbm/phase10-hw-registry-validation-v1.log`, SHA-256
+`9FB464AE8BFDFF8D8FC2D8E68C6A63071F079441C9FB644A1D77A8302994C231`.
+Stress log: `local-kbm/phase10-hw-registry-concurrent-stress-v1.log`, SHA-256
+`C0C620B9771197EEDAA030382F2D912E2540A73E75634EB8CB79F2B728222833`.
+Bench log: `local-kbm/phase10-hw-registry-bench-v1.log`, SHA-256
+`95E78840AF94B8970102A7EA25AA5CFA3DD3313C220F6A970196608EC1118955`.
+Repeat log: `local-kbm/phase10-hw-registry-bench-v1-repeat.log`, SHA-256
+`D1A73B9320507327EF83C4942414FB706680286505E886C7864132E78BB70C27`.
+Release executable SHA-256:
+`E01704FB9A92E4C75B2E6959258861B85CA9F45A8AE1B76BA2CA9A35561C82C2`.
+
+Across all 4 runs:
+
+- Four registry materialise calls produced four real D3D12 resource handles and
+  `4,194,304` tracked committed bytes — measured.
+- Dedicated process usage rose from `7,778,304` to `11,972,608` bytes, a derived
+  delta of `+4,194,304`; shared usage delta was `0` — measured stage values with
+  derived deltas.
+- Registry claim/finalize reclaimed `4,194,304` bytes in four claims; the stale
+  handle was rejected after generation bump — measured.
+- Dedicated process usage returned to `7,778,304` bytes after release, a derived
+  delta of `0`; tracked committed bytes returned to `0` — measured.
+- Content equality returned `false` without readback — policy result, not a
+  claim that the resources differ in content.
+- Registry commit wall time `1.337–1.735 ms` — measured `std::Instant`, not
+  gameplay frame timing.
+- Resource sample after probe: C free `20.95 GB`, D free `684.25 GB`, free
+  physical RAM `6.24 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint does not connect command queues, queue-scoped fences, uploads,
+a swap chain, Streamline/FSR, or a game. It does not claim FPS, stutter,
+deduplication, or a gameplay VRAM improvement.

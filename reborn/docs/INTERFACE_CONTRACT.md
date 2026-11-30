@@ -189,3 +189,13 @@ production behavior.
 - `GetResourceAllocationInfo` fields are measured device values. Aligned stride
   and heap size are derived. Actual commitment must be confirmed with
   process-scoped `QueryVideoMemoryInfo` before/after creation and after release.
+- A real `BackingProvider` may own physical D3D12 heaps and resources, but
+  `UnifiedRegistry` remains the only authority for identity, dirty ranges,
+  views, fences, reclaim claims, and generation bumps. Read-only registry
+  diagnostics must not expose mutable backing access.
+- A D3D12 default-heap provider has no CPU mirror. Content equality without a
+  verified readback is `false`; it is never treated as proven sharing.
+- Registry reclamation still follows claim → external fence wait when required →
+  `finalize_reclaim()` with generation revalidation. A probe with no GPU
+  submission must state that no fence wait is required rather than inventing
+  one.

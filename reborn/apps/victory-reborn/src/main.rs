@@ -61,6 +61,10 @@ fn main() {
         bench::run_hw_heap();
         return;
     }
+    if args.iter().any(|arg| arg == "--hw-registry") {
+        bench::run_hw_registry();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

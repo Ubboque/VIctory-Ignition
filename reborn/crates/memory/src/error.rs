@@ -30,6 +30,9 @@ pub enum MemoryError {
         need: Bytes,
         limit: Bytes,
     },
+    /// A physical backing backend failed in a way the registry cannot classify.
+    /// The static operation label keeps this error Copy and fail-closed.
+    Backend(&'static str),
 }
 
 impl fmt::Display for MemoryError {
@@ -67,6 +70,7 @@ impl fmt::Display for MemoryError {
             Self::OutOfBudget { need, limit } => {
                 write!(f, "need {need} bytes but budget is {limit}")
             }
+            Self::Backend(operation) => write!(f, "backing backend failed: {operation}"),
         }
     }
 }

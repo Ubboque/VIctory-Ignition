@@ -168,7 +168,7 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 10 — real D3D12 boundary
 
-- **State:** Checkpoints 14–16 complete; full integration not started.
+- **State:** Checkpoints 14–17 complete; full rendering integration not started.
 - A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
   reads DXGI adapter capacities, identity, LUID, node count, and creation wall
   time.
@@ -178,7 +178,11 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 - A third opt-in probe creates a real default heap and four placed buffers.
   Dedicated usage increases by the derived heap size and returns to baseline
   after release. Heap placement is backing sharing, not content deduplication.
-- Queues, fences, uploads, swap chain, and game paths remain uncreated.
+- A fourth opt-in probe puts real D3D12 backing under `UnifiedRegistry`
+  authority. Four committed heaps/resources are reclaimed through the
+  generation-checked claim/finalize path, with no queue, fence, or upload.
+- Content equality without verified readback fails closed; no GPU authorship,
+  swap chain, or game path exists.
 - Real D3D12 work is confined to `victory-reborn-d3d12`; default tests and
   synthetic benchmarks still create no device.
 
@@ -443,6 +447,34 @@ Real heap-backed buffer validation:
   `phase10-hw-heap-bench-v1-repeat.log` (SHA-256
   `3AE9CFCD7F31D2E1FBFC6294A4161EE2F777F155DF75D1D85325560751B98C69`).
 
+Registry-backed real heap validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `108 passed, 0 failed`
+  (`core` 14, `d3d12` 9, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --hw-registry` — 1 recorded run and
+  3 repeated runs, `4` successes, `0` failures. Four registry commits created
+  four real D3D12 resources and `4,194,304` tracked committed bytes. Dedicated
+  process usage changed by `+4,194,304` bytes after commit and `0` after
+  reclaim/release; shared delta was `0`. Four reclaim claims succeeded, the
+  stale handle was rejected, and tracked committed bytes returned to `0`.
+  Registry commit wall time `1.337–1.735 ms`. Classification: measured hardware
+  state and wall time; deltas derived; not gameplay performance.
+- Release executable SHA-256:
+  `E01704FB9A92E4C75B2E6959258861B85CA9F45A8AE1B76BA2CA9A35561C82C2`.
+- Raw evidence: `local-kbm/phase10-hw-registry-validation-v1.log` (SHA-256
+  `9FB464AE8BFDFF8D8FC2D8E68C6A63071F079441C9FB644A1D77A8302994C231`),
+  `phase10-hw-registry-concurrent-stress-v1.log` (SHA-256
+  `C0C620B9771197EEDAA030382F2D912E2540A73E75634EB8CB79F2B728222833`),
+  `phase10-hw-registry-bench-v1.log` (SHA-256
+  `95E78840AF94B8970102A7EA25AA5CFA3DD3313C220F6A970196608EC1118955`), and
+  `phase10-hw-registry-bench-v1-repeat.log` (SHA-256
+  `D1A73B9320507327EF83C4942414FB706680286505E886C7864132E78BB70C27`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -483,15 +515,20 @@ Real heap-backed buffer validation:
   process usage by `4,194,304` bytes and returned to baseline after release in
   `4/4` probes. Classification: measured stage values plus derived delta; heap
   placement is not content deduplication and not a gameplay saving.
+- `UnifiedRegistry` committed four real 1 MiB D3D12 resources in `4/4` probes,
+  reclaimed all four bytes through generation-checked claims, and returned
+  tracked committed bytes and DXGI usage to baseline. Classification: measured
+  hardware/registry results with derived deltas; no queues, fences, uploads, or
+  gameplay were involved.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
 ## Remaining problems
 
-1. Real device, process-memory, heap, and placed-buffer probes now exist, but
-   the registry, queues, fences, uploads, swap chain, and measured gate sample
-   are not connected, so Phase 1 is not yet hardware validated end to end.
-   Confidence: high.
+1. Real device, process-memory, heap, placed-buffer, and registry-backed
+   probes now exist, but queues, fences, uploads, swap chain, and measured gate
+   sample are not connected, so Phase 1 is not yet hardware validated end to
+   end. Confidence: high.
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
@@ -500,18 +537,18 @@ Real heap-backed buffer validation:
    Streamline, or a swap chain. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample after the heap probe: C free `20.95 GB`, D free
-   `684.29 GB`, free physical RAM `5.70 GB`, visible RAM `15.85 GB`; continued
+5. Latest resource sample after the registry probe: C free `20.95 GB`, D free
+   `684.25 GB`, free physical RAM `6.24 GB`, visible RAM `15.85 GB`; continued
    work must remain bounded. Classification: measured. Confidence: high.
 
 ## Next steps
 
 1. Standalone real D3D12 integration is now explicitly authorized. Device,
-   process-memory, heap, and placed-buffer checkpoints are complete; the next
-   checkpoint is UnifiedRegistry integration for physical GPU resources.
-2. Continue with graphics/compute/copy queues, queue-scoped fences, real
-   uploads, swap chain, measured frame timing, and hardware-aware AutoTune as
-   separate checkpoints.
+   process-memory, heap, placed-buffer, and registry-backing checkpoints are
+   complete; the next checkpoint is graphics/compute/copy queues and
+   queue-scoped fences.
+2. Continue with real CPU-to-GPU uploads, swap chain, measured native frame
+   timing, and hardware-aware AutoTune as separate checkpoints.
 3. Keep the pure gate contract fail-closed until real measured samples exist.
 4. Preserve the checkpoint pattern: fmt, strict Clippy, full tests, repeated
    concurrency stress, and raw hardware/synthetic logs outside the source tree.

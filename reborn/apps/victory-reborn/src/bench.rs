@@ -10,11 +10,13 @@ use victory_reborn_core::config::Preset;
 use victory_reborn_core::hw::HardwareProfile;
 use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
-use victory_reborn_d3d12::{HeapKind, VideoMemorySample, create_buffer_heap, detect_device};
+use victory_reborn_d3d12::{
+    D3dBackingProvider, HeapKind, VideoMemorySample, create_buffer_heap, detect_device,
+};
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
 };
-use victory_reborn_memory::{PooledBacking, PressureController, UnifiedRegistry};
+use victory_reborn_memory::{BackingProvider, PooledBacking, PressureController, UnifiedRegistry};
 use victory_reborn_runtime::autotune::{plan_for_preset, recommend_preset, recommended_plan};
 use victory_reborn_runtime::frame_loop::{FrameLoop, FrameLoopInput, GateStatus};
 use victory_reborn_runtime::launcher::{LaunchBlock, LaunchVerdict, LauncherModel};
@@ -24,6 +26,7 @@ use victory_reborn_runtime::present::{
 use victory_reborn_runtime::submission::{SubmissionLimits, SubmissionQueue, SubmitItem};
 
 type TestRegistry = UnifiedRegistry<PooledBacking>;
+type RealRegistry = UnifiedRegistry<D3dBackingProvider>;
 
 fn ms(elapsed: std::time::Duration) -> f64 {
     elapsed.as_secs_f64() * 1000.0
@@ -578,6 +581,186 @@ pub fn run_hw_heap() {
     println!(
         "shared_current_usage_delta_after_release_bytes={} class=derived source=after_release_minus_before",
         delta_bytes(before.shared.current_usage, after_drop.shared.current_usage)
+    );
+}
+
+/// Standalone registry-to-real-backing probe. `UnifiedRegistry` keeps sole
+/// authority; the D3D12 provider creates one real heap and placed resource per
+/// committed backing. No game, queue, fence wait, upload, or swap chain exists.
+pub fn run_hw_registry() {
+    const BUFFER_BYTES: u64 = 1024 * 1024;
+    const BUFFER_COUNT: u64 = 4;
+
+    println!("run_id=hw-registry-probe-v1");
+    println!("classification=measured-hardware-and-derived-ledger");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=registry-authority-over-real-heaps; no game/deploy");
+    println!("content_equality=fail-closed-without-verified-readback");
+    println!("os_committed=unavailable; registry ledger is tracked bytes only");
+
+    let device = detect_device().expect("a real hardware D3D12 device");
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+
+    let before = device.query_video_memory().expect("baseline memory query");
+    print_video_memory_stage("before", &before);
+
+    let provider = D3dBackingProvider::new(&device.device);
+    let registry = RealRegistry::new(4, provider);
+
+    let commit_started = Instant::now();
+    let mut handles = Vec::with_capacity(BUFFER_COUNT as usize);
+    for index in 0..BUFFER_COUNT {
+        let handle = registry
+            .declare_with_id(
+                ResourceId::new(6000 + index),
+                Range64::new(0, BUFFER_BYTES),
+                ResourceClass::Buffer,
+            )
+            .expect("declare real-backing owner");
+        registry
+            .materialise(handle, FrameId::new(1))
+            .expect("registry materialise onto D3D12 heap");
+        handles.push(handle);
+    }
+    let commit_ms = ms(commit_started.elapsed());
+
+    let mut real_resources = 0usize;
+    let mut equality_result: Option<bool> = None;
+    let mut first_backing = None;
+    for handle in &handles {
+        let record = registry.record(*handle).expect("registry record snapshot");
+        let backing = record.backing.expect("committed backing identity");
+        if first_backing.is_none() {
+            first_backing = Some(backing);
+        }
+        let found = registry
+            .with_backing(|provider| provider.resource(backing.0, backing.1).is_ok())
+            .expect("read-only provider access");
+        if found {
+            real_resources += 1;
+        }
+    }
+    if let Some(first) = first_backing
+        && let Some(second) = handles.get(1)
+    {
+        let second_backing = registry
+            .record(*second)
+            .expect("second record snapshot")
+            .backing
+            .expect("second committed backing");
+        equality_result = Some(
+            registry
+                .with_backing(|provider| {
+                    provider
+                        .committed_bytes_equal(first, second_backing)
+                        .expect("fail-closed equality query")
+                })
+                .expect("read-only provider access"),
+        );
+    }
+
+    let provider_lines = registry
+        .with_backing(|provider| provider.report_lines())
+        .expect("provider report");
+    for line in provider_lines {
+        println!("backing_{line}");
+    }
+    println!(
+        "registry_real_resources={real_resources} class=measured source=d3d12_resource_handles"
+    );
+    println!(
+        "registry_content_equality={} class=policy-result source=fail-closed-no-readback",
+        equality_result.expect("equality result")
+    );
+    println!("registry_commit_wall_ms={commit_ms:.3} class=measured source=std_instant");
+
+    let ledger = registry.ledger(0);
+    println!(
+        "ledger_tracked_committed_bytes={} class=measured source=registry-ledger",
+        ledger.committed
+    );
+    println!(
+        "ledger_occupied_bytes={} class=measured source=registry-ledger",
+        ledger.occupied
+    );
+    println!(
+        "ledger_authoritative_bytes={} class=measured source=registry-ledger",
+        ledger.authoritative
+    );
+    println!(
+        "ledger_duplicate_bytes={} class=measured source=registry-ledger",
+        ledger.duplicate
+    );
+    println!(
+        "ledger_safely_reclaimable_bytes={} class=derived source=registry-ledger",
+        ledger.safely_reclaimable
+    );
+
+    let after = device
+        .query_video_memory()
+        .expect("after-commit memory query");
+    print_video_memory_stage("after_commit", &after);
+    println!(
+        "dedicated_current_usage_delta_after_commit_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_after_commit_bytes={} class=derived source=after_minus_before",
+        delta_bytes(before.shared.current_usage, after.shared.current_usage)
+    );
+
+    registry.observe_frame(FrameId::new(300), &pressure());
+    let claims = registry.claim_reclaim(&pressure(), handles.len());
+    println!(
+        "reclaim_claims={} class=measured source=registry-claim-phase",
+        claims.len()
+    );
+    println!("external_fence_wait=not-required class=fact source=no-gpu-submission");
+    let mut reclaimed = 0u64;
+    for claim in claims {
+        reclaimed = reclaimed.saturating_add(
+            registry
+                .finalize_reclaim(claim)
+                .expect("fence-safe reclaim"),
+        );
+    }
+    println!("registry_reclaimed_bytes={reclaimed} class=measured source=registry-finalize");
+
+    let stale_rejected = handles
+        .iter()
+        .any(|handle| registry.reclaim(*handle).is_err());
+    println!(
+        "stale_handle_rejected={stale_rejected} class=measured source=generation-revalidation"
+    );
+
+    let after_release = device
+        .query_video_memory()
+        .expect("after-release memory query");
+    print_video_memory_stage("after_release", &after_release);
+    println!(
+        "dedicated_current_usage_delta_after_release_bytes={} class=derived source=after_release_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after_release.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_after_release_bytes={} class=derived source=after_release_minus_before",
+        delta_bytes(
+            before.shared.current_usage,
+            after_release.shared.current_usage
+        )
+    );
+
+    let released_ledger = registry.ledger(0);
+    println!(
+        "ledger_tracked_committed_after_release_bytes={} class=measured source=registry-ledger",
+        released_ledger.committed
     );
 }
 

@@ -8,9 +8,11 @@
 //! All values reported from DXGI or D3D12 are labeled `measured` by the caller;
 //! capacities are adapter-reported limits, not current VRAM usage.
 
+pub mod backing;
 pub mod device;
 pub mod heap;
 
+pub use backing::{D3dBackingProvider, report_stats_lines as report_backing_stats_lines};
 pub use device::{
     AdapterInfo, DeviceError, DeviceProbe, RealDevice, VideoMemorySample, VideoMemorySegment,
     detect_device,

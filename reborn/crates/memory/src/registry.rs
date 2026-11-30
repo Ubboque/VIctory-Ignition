@@ -169,6 +169,31 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         self.shards.len()
     }
 
+    /// Returns a generation-checked snapshot of one authoritative record. The
+    /// returned record is a copy; it cannot mutate registry state.
+    pub fn record(&self, handle: ResourceHandle) -> Result<ResourceRecord, MemoryError> {
+        let shard = self
+            .shard(handle.id)
+            .read()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        Ok(record.clone())
+    }
+
+    /// Reads backing-provider state without exposing mutable access. Real
+    /// backing implementations can report physical resources while the registry
+    /// keeps sole authority over resource lifetime and reclamation.
+    pub fn with_backing<T>(&self, reader: impl FnOnce(&B) -> T) -> Result<T, MemoryError> {
+        let backing = self
+            .backing
+            .read()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        Ok(reader(&backing))
+    }
+
     fn shard_index(&self, id: ResourceId) -> usize {
         id.get() as usize % self.shards.len()
     }
@@ -1312,6 +1337,21 @@ mod tests {
                 ResourceClass::Buffer,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn readonly_diagnostics_do_not_mutate_the_registry() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let h = declare(&registry, 11, 256);
+        let before = registry.ledger(0);
+        let record = registry.record(h).expect("record snapshot");
+        assert_eq!(record.backing, None);
+        let committed = registry
+            .with_backing(|backing| backing.stats().committed)
+            .expect("backing snapshot");
+        assert_eq!(committed, 0);
+        let after = registry.ledger(0);
+        assert_eq!(before, after);
     }
 
     #[test]
