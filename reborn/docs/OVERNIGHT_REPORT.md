@@ -81,8 +81,22 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   `texture/ahead.rs`, `feedback.rs`, `residency.rs`, `shadow.rs`) and used only
   as inferred design input. No original runtime behaviour was measured here.
 
-### Phases 4–9 — submission, rendering, presentation, FG, AutoTune, launcher
-and final gate
+### Phase 4 — bounded submission and fence-order settlement
+
+- **State:** synthetic contract checkpoint complete; no D3D12 queue or device.
+- `SubmissionQueue` allows one native frame at a time, bounds in-flight batches,
+  items, and bytes, and publishes queue-tagged fences.
+- Completion is head-of-flight only; later matching fences fail closed so
+  deferred writes and retirement keep submission order.
+- Displayed/FG frames are explicitly excluded from native submission frames.
+- Synthetic benchmark: `64` native submissions, `64` completions, `0` rejections,
+  peak in-flight `2`, wall time `0.027–0.041 ms` across 4 runs.
+  Classification: measured synthetic, not device or gameplay timing.
+- Original `host.rs`, `queue.rs`, `fence.rs`, `frame.rs`, `streamline.rs`, and
+  launcher AutoTune sources were read as source facts and used only as inferred
+  design input. No original runtime behaviour was measured here.
+
+### Phases 5–9 — rendering, presentation, FG, AutoTune, launcher and final gate
 
 - **State:** not started in the independent rebuild.
 - The existing core config, frame statistics, gate contract, scheduler, and
@@ -119,7 +133,7 @@ At `c50c67b`, after adapter checkpoint:
   `phase1-adapter-bench-v1-repeat.log` (SHA-256
   `EFE58F84A492C79D18D2A0A855BC1B9AE36331E5A018EE304278D41E6B8A3E66`).
 
-Current uncommitted streaming work:
+At `d2baf27`, after streaming checkpoint:
 
 - `cargo fmt --all` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean.
@@ -135,6 +149,27 @@ Current uncommitted streaming work:
   `phase1-stream-bench-v1-repeat.log` (SHA-256
   `9A8D4A8A902F7852E9FFA6CB659E8F92928910A56AA3D0B6A20F96EEA92B7ED3`).
 
+Current uncommitted submission work:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `69 passed, 0 failed`
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 12, app 0). Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --bench-submission` — 1 recorded run
+  and 3 repeated runs, `0 failures`. Native submissions and completions `64`,
+  rejections `0`, loop wall time `0.027–0.041 ms`. Classification: measured
+  synthetic, not device or gameplay timing.
+- Raw evidence: `local-kbm/phase4-submission-validation-v1.log` (SHA-256
+  `1A1C3D94D63D4F62E5BC8F4837B51F901C9A12DEF0202AA635142867B3429112`),
+  `phase4-submission-concurrent-stress-v1.log` (SHA-256
+  `EA41AE1626B1AE3747C04C295CC5C5DA402D244129F2FEF37FCF7FF431070F1E`),
+  `phase4-submission-bench-v1.log` (SHA-256
+  `A5A2D1ADD3E90D1C803B27DCB534493845279D8FDC2FAAD975E449DBDE72EDFE`), and
+  `phase4-submission-bench-v1-repeat.log` (SHA-256
+  `270E3C317B274F29269FB0DF275892DFC6873415455155D7239B0E10670B0C9C`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -143,6 +178,8 @@ Current uncommitted streaming work:
   residency claims, or committed bytes. Classification: measured synthetic.
 - Synthetic streaming deload reduces resident resources `12 → 8` and occupied
   bytes `786,432 → 524,288`. Classification: measured synthetic.
+- Synthetic submission completes `64` native frames with `0` rejections and
+  submission-order fences. Classification: measured synthetic contract check.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -153,20 +190,21 @@ Current uncommitted streaming work:
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
-3. No real frame loop connecting scheduler, FG/present policy, AutoTune, or gate.
-   Confidence: high.
+3. Synthetic submission exists, but no real frame loop connects scheduler,
+   FG/present policy, AutoTune, or gate. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. C: free RAM headroom is `21.78 GB` and physical free RAM is `8.22 GB` at the
-   measured sample; continued work must remain bounded. Confidence: high.
+5. Latest resource sample: C free `23.84 GB`, D free `684.52 GB`, free physical
+   RAM `7.37 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
+   Classification: measured. Confidence: high.
 
 ## Next steps
 
-1. Commit the validated streaming checkpoint locally.
-2. Continue with the safest independent subsystem work: a synthetic submission
-   and synchronization model with bounded queues and explicit frame identity.
-3. Then model presentation/FG/AutoTune policy without launching the game or
-   changing deployed settings.
+1. Commit the validated submission checkpoint locally.
+2. Continue with the safest independent subsystem work: synthetic present timing
+   and FG-input separation with explicit native/displayed frame identity.
+3. Then model AutoTune policy without launching the game or changing deployed
+   settings.
 4. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
    tests, repeated concurrency stress, and a raw benchmark log outside the
    source tree.

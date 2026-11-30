@@ -11,6 +11,7 @@ use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
 };
 use victory_reborn_memory::{PooledBacking, PressureController, UnifiedRegistry};
+use victory_reborn_runtime::submission::{SubmissionLimits, SubmissionQueue, SubmitItem};
 
 type TestRegistry = UnifiedRegistry<PooledBacking>;
 
@@ -281,6 +282,103 @@ pub fn run_adapter() {
     assert_eq!(after.residency.resident_resources, 0);
     assert_eq!(after.occupied_descriptors, 0);
     assert_eq!(after.ledger.heap_capacity, 0);
+}
+
+/// Exercises bounded native-frame submission and submission-order fence
+/// settlement. Displayed/FG frames are deliberately excluded: they are not
+/// submission frames and never open a queue frame here.
+pub fn run_submission() {
+    println!("run_id=submission-synthetic-v1");
+    println!("classification=measured-synthetic");
+    println!("scope=in-process native submission model; no D3D12 device/queue; no game workload");
+    println!("frame_scope=native_submissions_only; displayed_fg_frames_excluded");
+    println!("fence_source=synthetic; not a hardware fence or DXGI present");
+
+    let native_frames = 64u64;
+    let items_per_frame = 4u64;
+    let item_bytes = 4096u64;
+    let limits = SubmissionLimits::bounded_for_target(256 * 1024);
+    let mut queue = SubmissionQueue::new(limits).unwrap();
+    let mut batches = Vec::with_capacity(native_frames as usize);
+    let mut peak_in_flight = 0usize;
+
+    let submit_at = Instant::now();
+    for frame in 1..=native_frames {
+        queue.begin_frame(FrameId::new(frame)).unwrap();
+        for index in 0..items_per_frame {
+            queue
+                .push(SubmitItem {
+                    resource: ResourceId::new(frame * 100 + index),
+                    queue: QueueId::GRAPHICS,
+                    bytes: item_bytes,
+                })
+                .unwrap();
+        }
+        let batch = queue
+            .end_frame(QueueId::GRAPHICS, FenceSerial::new(frame))
+            .unwrap();
+        batches.push(batch);
+
+        let stats = queue.stats();
+        peak_in_flight = peak_in_flight.max(stats.in_flight);
+        if stats.in_flight >= limits.max_in_flight {
+            let head_frame = queue.in_flight_frames()[0];
+            let head_fence = batches
+                .iter()
+                .find(|batch| batch.frame == head_frame)
+                .expect("in-flight batch is recorded")
+                .fence;
+            queue.complete(head_fence).unwrap();
+        }
+    }
+
+    while queue.stats().in_flight > 0 {
+        let head_frame = queue.in_flight_frames()[0];
+        let head_fence = batches
+            .iter()
+            .find(|batch| batch.frame == head_frame)
+            .expect("in-flight batch is recorded")
+            .fence;
+        queue.complete(head_fence).unwrap();
+    }
+    let submit_ms = ms(submit_at.elapsed());
+
+    let fence_order_matched = batches.iter().enumerate().all(|(index, batch)| {
+        let expected = index as u64 + 1;
+        batch.id == expected
+            && batch.frame == FrameId::new(expected)
+            && batch.fence == Fence::new(QueueId::GRAPHICS, FenceSerial::new(expected))
+            && batch.bytes == items_per_frame * item_bytes
+    });
+    let stats = queue.stats();
+
+    println!(
+        "submission_limits max_in_flight={} max_items={} max_bytes={}",
+        limits.max_in_flight, limits.max_items_per_frame, limits.max_bytes_per_frame
+    );
+    println!(
+        "submission_run native_frames={} items_per_frame={} item_bytes={} submitted={} completed={} rejected={} peak_in_flight={} submit_ms={:.3}",
+        native_frames,
+        items_per_frame,
+        item_bytes,
+        stats.submitted_batches,
+        stats.completed_batches,
+        stats.rejected_submissions,
+        peak_in_flight,
+        submit_ms
+    );
+    println!(
+        "submission_contract fence_order_matched={} in_flight_after={} fg_display_frames_excluded=true",
+        fence_order_matched, stats.in_flight
+    );
+
+    assert_eq!(stats.submitted_batches, native_frames);
+    assert_eq!(stats.completed_batches, native_frames);
+    assert_eq!(stats.rejected_submissions, 0);
+    assert_eq!(stats.in_flight, 0);
+    assert_eq!(peak_in_flight, limits.max_in_flight);
+    assert_eq!(batches.len() as u64, native_frames);
+    assert!(fence_order_matched);
 }
 
 pub fn run_phase1() {

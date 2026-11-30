@@ -97,7 +97,13 @@ redefine ownership in one crate.
 ## 5. Runtime and telemetry
 
 - Native frame IDs are distinct from displayed/FG frames. FG does not enter
-  native frame statistics.
+  native frame statistics or open a submission frame.
+- `SubmissionQueue` publishes one queue-tagged fence per native frame. Settlement
+  is head-of-flight only so deferred writes and retirement keep submission order;
+  a later matching fence is rejected rather than applied early.
+- In-flight, item, and byte limits are policy bounds, not measured device
+  capabilities. Rejected submissions fail closed and are counted; they are never
+  silently dropped.
 - Frame stats are bounded and record 50/100/250/500/1000ms thresholds.
 - Telemetry sinks are passed explicitly; no global mutable counters.
 - Gate evaluation consumes supplied measurements only. It never infers a

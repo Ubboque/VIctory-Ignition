@@ -331,3 +331,53 @@ texture I/O, a real D3D12 device, camera/zone prediction, sampled feedback,
 or a gameplay improvement. Classification of the source-derived original
 heuristics is **inferred design input**, not a measurement of the rebuilt
 system.
+
+## Checkpoint 8 — bounded submission and fence-order settlement
+
+### Implemented
+
+- `runtime::submission::{SubmissionQueue, SubmissionBatch, SubmitItem}` models one
+  native submission frame at a time with explicit queue-tagged fences, bounded
+  in-flight batches, item/byte limits, and rejected-operation counters.
+- `complete()` accepts only the exact fence at the head of flight. A later
+  matching fence returns `CompletionOutOfOrder`; a wrong queue or serial returns
+  `UnknownFence`. This preserves submission-order settlement for deferred writes
+  and retirement without waiting on a real device.
+- Displayed/FG frames are excluded from submission frames by design. The
+  benchmark records this explicitly instead of inventing displayed-frame work.
+- `victory-reborn --bench-submission` submits `64` native frames, settles them in
+  order, and verifies batch identity, fence identity, bounded in-flight depth,
+  zero rejections, and empty final flight.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 69 passed, 0 failed
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 12, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-submission` — 1 recorded run
+  plus 3 repeated runs, identical counters, 0 failures.
+
+### Measured synthetic results
+
+Run identity is `submission-synthetic-v1`. Raw log:
+`local-kbm/phase4-submission-bench-v1.log`, SHA-256
+`A5A2D1ADD3E90D1C803B27DCB534493845279D8FDC2FAAD975E449DBDE72EDFE`.
+Repeat log: `local-kbm/phase4-submission-bench-v1-repeat.log`, SHA-256
+`270E3C317B274F29269FB0DF275892DFC6873415455155D7239B0E10670B0C9C`.
+
+- submission loop wall time: `0.027–0.041 ms` across 4 runs — measured synthetic.
+- native frames submitted and completed: `64` / `64`; rejected: `0` — measured
+  synthetic counters.
+- limits: `2` in-flight, `512` items, `262,144` bytes per frame; observed peak
+  in-flight: `2` — measured synthetic policy counters, not device capabilities.
+- fence order matched batch, frame, and serial identity: `true`; final in-flight:
+  `0` — measured synthetic contract check.
+
+This checkpoint is an ownership/contract model. It does not create a D3D12 queue,
+call `ExecuteCommandLists`, signal a hardware fence, measure present latency, or
+claim FPS/stutter improvement. The original host, queue, fence, Streamline, and
+AutoTune sources were read as source facts and used only as inferred design
+input; no original runtime behaviour was measured here.
