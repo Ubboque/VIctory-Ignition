@@ -14,6 +14,7 @@ use victory_reborn_memory::{
 use crate::{
     ResidencyBudget, ResidencyError, ResidencyStats, ResidencyTracker,
     descriptor::{DescriptorError, DescriptorTable},
+    stream::{StreamClass, StreamDecision, StreamError, StreamPlanner, StreamPolicy, StreamStats},
     sync::SyncPlan,
 };
 
@@ -22,6 +23,7 @@ pub enum AdapterError {
     Memory(MemoryError),
     Residency(ResidencyError),
     Descriptor(DescriptorError),
+    Stream(StreamError),
     LocalUsedUnavailable,
 }
 
@@ -43,12 +45,19 @@ impl From<DescriptorError> for AdapterError {
     }
 }
 
+impl From<StreamError> for AdapterError {
+    fn from(error: StreamError) -> Self {
+        Self::Stream(error)
+    }
+}
+
 impl core::fmt::Display for AdapterError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Memory(error) => write!(f, "memory adapter error: {error}"),
             Self::Residency(error) => write!(f, "residency adapter error: {error:?}"),
             Self::Descriptor(error) => write!(f, "descriptor adapter error: {error}"),
+            Self::Stream(error) => write!(f, "streaming adapter error: {error}"),
             Self::LocalUsedUnavailable => {
                 write!(f, "authoritative local_used measurement was not supplied")
             }
@@ -64,6 +73,7 @@ pub struct AdapterStats {
     pub residency: ResidencyStats,
     pub occupied_descriptors: usize,
     pub wait_plans: usize,
+    pub stream: StreamStats,
     pub local_used: Option<Bytes>,
 }
 
@@ -77,6 +87,8 @@ pub struct SyntheticGpuAdapter {
     pub budget: ResidencyBudget,
     local_used: Option<Bytes>,
     wait_plans: usize,
+    observed_frame: Option<FrameId>,
+    pub planner: StreamPlanner,
 }
 
 impl SyntheticGpuAdapter {
@@ -93,6 +105,9 @@ impl SyntheticGpuAdapter {
             budget,
             local_used: None,
             wait_plans: 0,
+            observed_frame: None,
+            planner: StreamPlanner::new(StreamPolicy::bounded_for_target())
+                .expect("bounded streaming policy is valid"),
         }
     }
 
@@ -204,12 +219,47 @@ impl SyntheticGpuAdapter {
         SyncPlan::for_wait(frame, handle.id, handle.generation, needed)
     }
 
-    pub fn observe_frame(&self, frame: FrameId, pressure: &PressureController) {
+    pub fn observe_frame(&mut self, frame: FrameId, pressure: &PressureController) {
+        self.observed_frame = Some(frame);
         self.registry.observe_frame(frame, pressure);
     }
 
     pub fn claim_reclaim(&self, pressure: &PressureController, max: usize) -> Vec<ReclaimClaim> {
         self.registry.claim_reclaim(pressure, max)
+    }
+
+    /// Records an observed texture/geometry use. This is policy input only;
+    /// backing is still committed exclusively by `materialise()`.
+    pub fn observe_stream(
+        &mut self,
+        handle: ResourceHandle,
+        bytes: Bytes,
+        class: StreamClass,
+        frame: FrameId,
+    ) {
+        self.observed_frame = Some(frame);
+        self.planner.observe(handle, bytes, class, frame);
+    }
+
+    pub fn claim_stream(
+        &mut self,
+        id: victory_reborn_core::ResourceId,
+    ) -> Result<(), AdapterError> {
+        Ok(self.planner.claim(id)?)
+    }
+
+    pub fn release_stream(
+        &mut self,
+        id: victory_reborn_core::ResourceId,
+    ) -> Result<(), AdapterError> {
+        Ok(self.planner.release(id)?)
+    }
+
+    /// Produces bounded streaming decisions. `local_used` must already have
+    /// been supplied from an authoritative source.
+    pub fn plan_stream(&self, frame: FrameId) -> Result<Vec<StreamDecision>, AdapterError> {
+        let local_used = self.local_used.ok_or(AdapterError::LocalUsedUnavailable)?;
+        Ok(self.planner.plan(frame, self.budget, local_used)?)
     }
 
     /// Finalises a previously claimed resource and releases a matching
@@ -234,6 +284,9 @@ impl SyntheticGpuAdapter {
             residency: self.residency.stats(),
             occupied_descriptors: self.descriptors.occupied_slots(),
             wait_plans: self.wait_plans,
+            stream: self
+                .planner
+                .stats(self.observed_frame.unwrap_or(FrameId::FIRST)),
             local_used: self.local_used,
         }
     }
@@ -242,6 +295,7 @@ impl SyntheticGpuAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StreamAction;
     use victory_reborn_core::FenceSerial;
 
     fn budget() -> ResidencyBudget {
@@ -326,5 +380,48 @@ mod tests {
         let stats = adapter.stats(0);
         assert_eq!(stats.residency.resident_resources, 0);
         assert_eq!(stats.ledger.committed, 0);
+    }
+
+    #[test]
+    fn stream_plan_requires_authoritative_local_used() {
+        let mut adapter = SyntheticGpuAdapter::new(2, Some(1024), 4, budget());
+        let handle = adapter
+            .declare(ResourceId::new(6), 64, ResourceClass::Buffer)
+            .unwrap();
+        adapter.materialise(handle, FrameId::new(1)).unwrap();
+        adapter.observe_stream(handle, 64, StreamClass::Texture, FrameId::new(10));
+        assert_eq!(
+            adapter.plan_stream(FrameId::new(11)),
+            Err(AdapterError::LocalUsedUnavailable)
+        );
+        adapter.set_local_used(0);
+        assert!(adapter.plan_stream(FrameId::new(11)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stream_deload_candidate_still_requires_registry_dependency_check() {
+        let mut adapter = SyntheticGpuAdapter::new(2, Some(1024), 4, budget());
+        let handle = adapter
+            .declare(ResourceId::new(7), 64, ResourceClass::Buffer)
+            .unwrap();
+        adapter.materialise(handle, FrameId::new(1)).unwrap();
+        adapter.set_local_used(0);
+        adapter.make_resident(handle, 64).unwrap();
+        adapter.observe_stream(handle, 64, StreamClass::Geometry, FrameId::new(1));
+
+        let decisions = adapter.plan_stream(FrameId::new(100)).unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].action, StreamAction::DeloadCandidate);
+
+        adapter.claim_stream(handle.id).unwrap();
+        assert!(adapter.plan_stream(FrameId::new(100)).unwrap().is_empty());
+        adapter.release_stream(handle.id).unwrap();
+        assert_eq!(adapter.plan_stream(FrameId::new(100)).unwrap().len(), 1);
+
+        let generation = adapter.bind_descriptor(handle, 0).unwrap();
+        adapter.observe_frame(FrameId::new(200), &pressure());
+        assert!(adapter.claim_reclaim(&pressure(), 4).is_empty());
+        adapter.unbind_descriptor(handle, 0, generation).unwrap();
+        assert_eq!(adapter.claim_reclaim(&pressure(), 4).len(), 1);
     }
 }

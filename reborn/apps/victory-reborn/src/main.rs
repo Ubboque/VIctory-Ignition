@@ -21,6 +21,10 @@ fn main() {
         bench::run_adapter();
         return;
     }
+    if args.iter().any(|arg| arg == "--bench-stream") {
+        bench::run_stream();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

@@ -65,8 +65,24 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 - No real D3D12 heap/resource/fence object has been created.
 - No hardware D3D12 or DXGI measurement is claimed.
 
-### Phases 3–9 — streaming, submission, rendering, presentation, FG, AutoTune,
-launcher and final gate
+### Phase 3 — predictive streaming
+
+- **State:** synthetic policy checkpoint complete; real texture I/O and device
+  integration not started.
+- `StreamPlanner` emits bounded prefetch and deload-candidate decisions with
+  history cap, lookahead cap, speculative byte cap, and prediction claims.
+- `SyntheticGpuAdapter` requires authoritative `local_used` before planning and
+  routes deload candidates through registry claim/finalise with generation
+  revalidation.
+- Synthetic benchmark: 8 prefetch decisions and 4 fence-safe deloads;
+  `262,144` logical bytes reclaimed, resident resources `12 → 8`.
+  Classification: measured synthetic.
+- Original-project heuristics were read as source facts (`zones.rs`,
+  `texture/ahead.rs`, `feedback.rs`, `residency.rs`, `shadow.rs`) and used only
+  as inferred design input. No original runtime behaviour was measured here.
+
+### Phases 4–9 — submission, rendering, presentation, FG, AutoTune, launcher
+and final gate
 
 - **State:** not started in the independent rebuild.
 - The existing core config, frame statistics, gate contract, scheduler, and
@@ -87,7 +103,7 @@ At `6ea6056`, before adapter work:
   repeated successfully. Raw evidence: `local-kbm/phase1-synthetic-bench-v2.log`
   and `phase1-synthetic-bench-v2-repeat.log`.
 
-Current uncommitted adapter work:
+At `c50c67b`, after adapter checkpoint:
 
 - `cargo fmt --all` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean.
@@ -103,12 +119,30 @@ Current uncommitted adapter work:
   `phase1-adapter-bench-v1-repeat.log` (SHA-256
   `EFE58F84A492C79D18D2A0A855BC1B9AE36331E5A018EE304278D41E6B8A3E66`).
 
+Current uncommitted streaming work:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `63 passed, 0 failed`
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 6, app 0). Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --bench-stream` — 1 recorded run
+  and 3 repeated runs, `0 failures`. Prefetch plan `0.005–0.012 ms`, deload plan
+  `0.002 ms`. Classification: measured synthetic, not gameplay.
+- Raw evidence: `local-kbm/phase1-stream-bench-v1.log` (SHA-256
+  `E278C5590E58C4830ACFE0FDC2BCB544FB6B41F5F491ADD00B8BED588B09D85F`) and
+  `phase1-stream-bench-v1-repeat.log` (SHA-256
+  `9A8D4A8A902F7852E9FFA6CB659E8F92928910A56AA3D0B6A20F96EEA92B7ED3`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
   duplicate pairs. Classification: measured synthetic allocator counters.
 - Synthetic adapter setup and reclaim complete without leaked descriptors,
   residency claims, or committed bytes. Classification: measured synthetic.
+- Synthetic streaming deload reduces resident resources `12 → 8` and occupied
+  bytes `786,432 → 524,288`. Classification: measured synthetic.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -116,7 +150,8 @@ Current uncommitted adapter work:
 
 1. No real D3D12 device adapter, so Phase 1 cannot yet be considered hardware
    validated. Confidence: high.
-2. No predictive texture/geometry streaming policy backed by measured evidence.
+2. Predictive streaming is a synthetic decision policy only; no real texture
+   I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
 3. No real frame loop connecting scheduler, FG/present policy, AutoTune, or gate.
    Confidence: high.
@@ -127,12 +162,14 @@ Current uncommitted adapter work:
 
 ## Next steps
 
-1. Commit the validated adapter checkpoint locally.
-2. Continue with the safest independent subsystem work: a measured synthetic
-   streaming policy with bounded prediction and fence-gated deload.
-3. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
+1. Commit the validated streaming checkpoint locally.
+2. Continue with the safest independent subsystem work: a synthetic submission
+   and synchronization model with bounded queues and explicit frame identity.
+3. Then model presentation/FG/AutoTune policy without launching the game or
+   changing deployed settings.
+4. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
    tests, repeated concurrency stress, and a raw benchmark log outside the
    source tree.
-4. Only approach real D3D12 integration through explicit contracts and
+5. Only approach real D3D12 integration through explicit contracts and
    synthetic adapters unless the user gives separate authorization for broader
    system interaction.

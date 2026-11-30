@@ -85,6 +85,14 @@ redefine ownership in one crate.
 - Predictive streaming is bounded and fence-gated. Deload requires no reference,
   no in-flight work, and no prediction claim; it cannot be used to hide missing
   geometry or invalid textures.
+- Streaming decisions are emitted by `StreamPlanner`; committing, residency,
+  descriptor binding, and release remain with `SyntheticGpuAdapter` and the
+  registry. Bounds are independent: history capacity, lookahead, speculative
+  byte cap, host pressure, and per-frame candidate count. A failed prediction
+  claim or registry dependency check fails closed.
+- A stream deload candidate is not a deletion. It must pass the same
+  `claim_reclaim()` → external wait → `finalize_reclaim()` sequence as any other
+  resource, with generation revalidation.
 
 ## 5. Runtime and telemetry
 

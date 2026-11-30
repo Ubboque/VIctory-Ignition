@@ -278,3 +278,56 @@ For 16 synthetic 64 KiB resources:
 This is still a synthetic source-level checkpoint. No real D3D12 device, DXGI
 query, game workload, FPS, stutter, deployed executable, readiness marker, or
 settings change is part of it.
+
+## Checkpoint 7 — bounded predictive streaming
+
+### Implemented
+
+- `gpu::stream::{StreamPlanner, StreamPolicy, StreamDecision}` records bounded
+  texture/geometry use history and emits deterministic, capped prefetch and
+  deload-candidate decisions. History eviction is oldest-observation first;
+  speculative bytes are capped independently of mandatory reserves.
+- Prediction claims suppress deload candidates. Over-budget local-used input
+  suppresses prefetch while retaining deload candidates.
+- `SyntheticGpuAdapter` now owns the planner, requires authoritative
+  `local_used` before planning, and separates planner claims from registry
+  dependencies. A candidate still has to pass registry `claim_reclaim()`,
+  generation, reference, and fence checks before finalisation.
+- `victory-reborn --bench-stream` exercises 8 periodic textures, 4 idle
+  geometries, 8 prefetch decisions, and fence-safe deload of the idle set.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 63 passed, 0 failed
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 6, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-stream` — 1 recorded run
+  plus 3 repeated runs, identical allocator counters, 0 failures.
+
+### Measured synthetic results
+
+Run identity is `stream-synthetic-v1`. Raw log:
+`local-kbm/phase1-stream-bench-v1.log`, SHA-256
+`E278C5590E58C4830ACFE0FDC2BCB544FB6B41F5F491ADD00B8BED588B09D85F`.
+Repeat log: `local-kbm/phase1-stream-bench-v1-repeat.log`, SHA-256
+`9A8D4A8A902F7852E9FFA6CB659E8F92928910A56AA3D0B6A20F96EEA92B7ED3`.
+
+- prefetch plan wall time: `0.005–0.012 ms` across 4 runs — measured synthetic.
+- prefetch decisions: `8` of 8 periodic resources; speculative cap
+  `134,217,728` bytes — measured synthetic policy counters.
+- deload plan wall time: `0.002 ms` across all 4 runs — measured synthetic.
+- deload candidates, claims, and reclaimed logical bytes: `4` and `262,144`
+  bytes — measured synthetic.
+- resident resources before/after deload: `12` → `8`; committed occupied bytes
+  `786,432` → `524,288` — measured synthetic.
+- pooled committed bytes stayed `4,194,304` because remaining resources are
+  still resident; it is not a freed-byte claim — measured synthetic.
+
+This checkpoint validates policy and ownership only. It does not implement
+texture I/O, a real D3D12 device, camera/zone prediction, sampled feedback,
+or a gameplay improvement. Classification of the source-derived original
+heuristics is **inferred design input**, not a measurement of the rebuilt
+system.

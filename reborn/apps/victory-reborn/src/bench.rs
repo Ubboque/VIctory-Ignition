@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use victory_reborn_core::ResourceClass;
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
-use victory_reborn_gpu::{ResidencyBudget, ResidencyTracker, SyntheticGpuAdapter};
+use victory_reborn_gpu::{
+    ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
+};
 use victory_reborn_memory::{PooledBacking, PressureController, UnifiedRegistry};
 
 type TestRegistry = UnifiedRegistry<PooledBacking>;
@@ -44,6 +46,138 @@ fn budget() -> ResidencyBudget {
         render_target_reserve: 1024 * 1024 * 1024,
         transient_reserve: 512 * 1024 * 1024,
     }
+}
+
+/// Exercises bounded predictive streaming decisions and fence-safe deload.
+pub fn run_stream() {
+    println!("run_id=stream-synthetic-v1");
+    println!("classification=measured-synthetic");
+    println!("scope=in-process streaming policy; no DXGI/D3D12 query; no game workload");
+    println!("local_used_source=bench-proxy; not a hardware DXGI measurement");
+    println!("os_committed=unavailable; ledger.unattributed is not attributed");
+
+    let periodic = 8u64;
+    let idle = 4u64;
+    let size = 64 * 1024u64;
+    let local_used_proxy = 512 * 1024 * 1024u64;
+    let mut adapter = SyntheticGpuAdapter::new(
+        8,
+        Some(64 * 1024 * 1024),
+        (periodic + idle) as usize,
+        budget(),
+    );
+    adapter.set_local_used(local_used_proxy);
+
+    let mut periodic_handles = Vec::new();
+    for index in 0..periodic {
+        let handle = declare_owner(&adapter.registry, 4000 + index, size);
+        adapter
+            .materialise(handle, FrameId::new(1))
+            .expect("stream periodic materialise");
+        adapter
+            .make_resident(handle, size)
+            .expect("stream periodic residency");
+        adapter.observe_stream(handle, size, StreamClass::Texture, FrameId::new(10));
+        adapter.observe_stream(handle, size, StreamClass::Texture, FrameId::new(13));
+        adapter
+            .submit_gpu_write(
+                handle,
+                Fence::new(QueueId::GRAPHICS, FenceSerial::new(300 + index)),
+            )
+            .expect("stream periodic in-flight fence");
+        periodic_handles.push(handle);
+    }
+
+    let mut idle_handles = Vec::new();
+    for index in 0..idle {
+        let handle = declare_owner(&adapter.registry, 5000 + index, size);
+        adapter
+            .materialise(handle, FrameId::new(1))
+            .expect("stream idle materialise");
+        adapter
+            .make_resident(handle, size)
+            .expect("stream idle residency");
+        adapter.observe_stream(handle, size, StreamClass::Geometry, FrameId::new(10));
+        idle_handles.push(handle);
+    }
+
+    let prefetch_at = Instant::now();
+    let decisions = adapter.plan_stream(FrameId::new(14)).unwrap();
+    let prefetch_ms = ms(prefetch_at.elapsed());
+    let prefetches = decisions
+        .iter()
+        .filter(|decision| matches!(decision.action, StreamAction::Prefetch { .. }))
+        .count();
+    assert_eq!(prefetches, periodic as usize);
+
+    let deload_at = Instant::now();
+    let decisions = adapter.plan_stream(FrameId::new(100)).unwrap();
+    let deload_ms = ms(deload_at.elapsed());
+    let deload_ids: Vec<_> = decisions
+        .iter()
+        .filter(|decision| decision.action == StreamAction::DeloadCandidate)
+        .map(|decision| decision.handle.id)
+        .collect();
+    assert_eq!(deload_ids.len(), idle as usize);
+
+    let before = adapter.stats(0);
+    adapter.observe_frame(FrameId::new(200), &pressure());
+    let claims = adapter.claim_reclaim(&pressure(), deload_ids.len());
+    assert_eq!(claims.len(), deload_ids.len());
+    for claim in &claims {
+        assert!(deload_ids.contains(&claim.handle.id));
+    }
+
+    let mut reclaimed = 0u64;
+    for claim in claims {
+        reclaimed = reclaimed.saturating_add(
+            adapter
+                .finalize_reclaim(claim)
+                .expect("stream finalize deload"),
+        );
+    }
+    let after = adapter.stats(0);
+    println!(
+        "stream_resources periodic={} idle={} size={} local_used_proxy={}",
+        periodic, idle, size, local_used_proxy
+    );
+    println!(
+        "prefetch_plan_ms={:.3} prefetch_decisions={} speculative_cap={}",
+        prefetch_ms,
+        prefetches,
+        adapter.planner.policy().max_predicted_bytes
+    );
+    println!(
+        "deload_plan_ms={:.3} deload_candidates={} deload_claims={} reclaimed={}",
+        deload_ms,
+        deload_ids.len(),
+        deload_ids.len(),
+        reclaimed
+    );
+    println!(
+        "stream_before history={} claims={} resident={} committed={} occupied={}",
+        before.stream.history_entries,
+        before.stream.active_claims,
+        before.residency.resident_resources,
+        before.ledger.committed,
+        before.ledger.committed_occupied
+    );
+    println!(
+        "stream_after history={} claims={} resident={} committed={} occupied={}",
+        after.stream.history_entries,
+        after.stream.active_claims,
+        after.residency.resident_resources,
+        after.ledger.committed,
+        after.ledger.committed_occupied
+    );
+    assert_eq!(reclaimed, idle * size);
+    assert_eq!(after.residency.resident_resources, periodic as usize);
+    assert_eq!(after.ledger.committed_occupied, periodic * size);
+    assert_eq!(after.stream.active_claims, 0);
+    assert_eq!(
+        periodic_handles.len() + idle_handles.len(),
+        (periodic + idle) as usize
+    );
 }
 
 /// Exercises the complete synthetic adapter boundary: declared resources,
