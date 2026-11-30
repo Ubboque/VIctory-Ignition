@@ -160,6 +160,9 @@ pub struct TitleRuntime {
     pub scheduler: GuestScheduler,
     pub lifecycle: LifecycleState,
     pub tls_callbacks_run: usize,
+    /// Optional pure metadata parsed from a MicrosoftGame.config-style
+    /// manifest. It never authorises a title or changes memory ownership.
+    pub manifest: Option<crate::legacy_compat::manifest::TitleManifest>,
     dispatcher: HleDispatcher,
 }
 
@@ -172,6 +175,7 @@ impl TitleRuntime {
             scheduler,
             lifecycle: LifecycleState::Loaded,
             tls_callbacks_run: 0,
+            manifest: None,
             dispatcher: HleDispatcher::new(),
         })
     }

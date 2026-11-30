@@ -17,8 +17,9 @@ use std::collections::BTreeMap;
 use iced_x86::{
     Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
 };
-use crate::error::{ExecutionError, ThreadError};
+use crate::error::{ExecutionError, LoadError, ThreadError};
 use crate::hle::{HleFunction, HleId};
+use crate::legacy_compat::manifest::TitleManifest;
 use crate::legacy_compat::console_insn::{
     ConsoleOnly, decode as decode_console, extrq as legacy_extrq, insertq as legacy_insertq,
 };
@@ -69,6 +70,7 @@ pub struct ExecutionReport {
     pub thread_stack_markers: Vec<(u32, u64)>,
     pub main_stack_marker: Option<u64>,
     pub console_instructions: u64,
+    pub manifest: Option<TitleManifest>,
     pub lifecycle: LifecycleState,
     pub halt: HaltReason,
 }
@@ -120,6 +122,9 @@ impl Registers {
     }
 
     fn get(&self, register: Register) -> Result<u64, ExecutionError> {
+        if Self::is_high_byte(register) {
+            return Err(ExecutionError::UnsupportedRegister(register as u32));
+        }
         let index = Self::slot(register)
             .ok_or(ExecutionError::UnsupportedRegister(register as u32))?;
         let value = match index {
@@ -157,6 +162,13 @@ impl Registers {
         self.set(register, value)
     }
 
+    fn is_high_byte(register: Register) -> bool {
+        matches!(
+            register,
+            Register::AH | Register::BH | Register::CH | Register::DH
+        )
+    }
+
     fn indexed_register(index: u8) -> Option<Register> {
         Some(match index {
             0 => Register::RAX,
@@ -180,6 +192,9 @@ impl Registers {
     }
 
     fn set(&mut self, register: Register, value: u64) -> Result<(), ExecutionError> {
+        if Self::is_high_byte(register) {
+            return Err(ExecutionError::UnsupportedRegister(register as u32));
+        }
         let index = Self::slot(register)
             .ok_or(ExecutionError::UnsupportedRegister(register as u32))?;
         let size = register.size();
@@ -283,6 +298,20 @@ impl GuestMachine {
         &self.runtime
     }
 
+    /// Attaches title metadata parsed by the adapted legacy manifest parser.
+    /// This records metadata only; it never opens a package or authorises a
+    /// title binary.
+    pub fn attach_manifest(&mut self, text: &str) -> Result<(), ExecutionError> {
+        let manifest = TitleManifest::parse(text);
+        if manifest.title_id == 0 {
+            return Err(ExecutionError::Load(LoadError::Unsupported(
+                "manifest title id is missing",
+            )));
+        }
+        self.runtime.manifest = Some(manifest);
+        Ok(())
+    }
+
     pub fn run(mut self) -> Result<ExecutionReport, ExecutionError> {
         self.runtime
             .begin_frame()
@@ -334,6 +363,7 @@ impl GuestMachine {
             thread_stack_markers: self.thread_stack_markers,
             main_stack_marker,
             console_instructions: self.console_instructions,
+            manifest: self.runtime.manifest.clone(),
             lifecycle: self.runtime.lifecycle,
             halt: halt_reason,
         })
@@ -417,11 +447,14 @@ impl GuestMachine {
                     })?;
                 let left = self.read_operand(context, &instruction, 0, size)?;
                 let right = self.read_operand(context, &instruction, 1, size)?;
-                let value = if mnemonic == Mnemonic::Sub {
-                    left.wrapping_sub(right)
-                } else {
-                    left.wrapping_add(right)
-                };
+                let value = mask(
+                    if mnemonic == Mnemonic::Sub {
+                        left.wrapping_sub(right)
+                    } else {
+                        left.wrapping_add(right)
+                    },
+                    size,
+                );
                 context.registers.zero_flag = value == 0;
                 self.write_operand(context, &instruction, 0, size, value)?;
             }
@@ -434,7 +467,7 @@ impl GuestMachine {
                     })?;
                 let left = self.read_operand(context, &instruction, 0, size)?;
                 let right = self.read_operand(context, &instruction, 1, size)?;
-                let value = left ^ right;
+                let value = mask(left ^ right, size);
                 context.registers.zero_flag = value == 0;
                 self.write_operand(context, &instruction, 0, size, value)?;
             }
@@ -446,11 +479,14 @@ impl GuestMachine {
                         mnemonic: format!("{mnemonic:?}"),
                     })?;
                 let value = self.read_operand(context, &instruction, 0, size)?;
-                let value = if mnemonic == Mnemonic::Dec {
-                    value.wrapping_sub(1)
-                } else {
-                    value.wrapping_add(1)
-                };
+                let value = mask(
+                    if mnemonic == Mnemonic::Dec {
+                        value.wrapping_sub(1)
+                    } else {
+                        value.wrapping_add(1)
+                    },
+                    size,
+                );
                 context.registers.zero_flag = value == 0;
                 self.write_operand(context, &instruction, 0, size, value)?;
             }
@@ -470,16 +506,16 @@ impl GuestMachine {
                 };
             }
             Mnemonic::Jmp => {
-                context.registers.rip = instruction.near_branch64();
+                context.registers.rip = self.direct_branch(&instruction, current, mnemonic)?;
             }
             Mnemonic::Jne => {
                 if !context.registers.zero_flag {
-                    context.registers.rip = instruction.near_branch64();
+                    context.registers.rip = self.direct_branch(&instruction, current, mnemonic)?;
                 }
             }
             Mnemonic::Je => {
                 if context.registers.zero_flag {
-                    context.registers.rip = instruction.near_branch64();
+                    context.registers.rip = self.direct_branch(&instruction, current, mnemonic)?;
                 }
             }
             Mnemonic::Push => {
@@ -536,6 +572,23 @@ impl GuestMachine {
             }
         }
         Ok(None)
+    }
+
+    fn direct_branch(
+        &self,
+        instruction: &Instruction,
+        address: u64,
+        mnemonic: Mnemonic,
+    ) -> Result<u64, ExecutionError> {
+        match instruction.op0_kind() {
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                Ok(instruction.near_branch64())
+            }
+            _ => Err(ExecutionError::UnsupportedInstruction {
+                address,
+                mnemonic: format!("{mnemonic:?} indirect"),
+            }),
+        }
     }
 
     fn execute_console(
@@ -1022,9 +1075,25 @@ mod tests {
             report.main_stack_marker,
             Some(0x1122_3344_5566_7788)
         );
-        assert_eq!(report.thread_stack_markers, vec![(2, 0x1234)]);
+        assert_eq!(report.thread_stack_markers, vec![(2, 0xCAFE)]);
         assert_eq!(report.active_threads, 0);
         assert_eq!(report.lifecycle, LifecycleState::Stopped);
+    }
+
+    #[test]
+    fn adapted_manifest_metadata_is_recorded_by_the_machine() {
+        let mut machine = load_fixture(&fixture_bytes(), 10_000).unwrap();
+        machine
+            .attach_manifest(
+                "<Game><TitleId>00000001</TitleId><StoreId>fixture</StoreId>\
+                 <PersistentLocalStorage><SizeMB>1</SizeMB></PersistentLocalStorage></Game>",
+            )
+            .unwrap();
+        let report = machine.run().unwrap();
+        let manifest = report.manifest.unwrap();
+        assert_eq!(manifest.title_id, 1);
+        assert_eq!(manifest.store_id, "fixture");
+        assert_eq!(manifest.storage_bytes, 1 << 20);
     }
 
     #[test]
@@ -1034,9 +1103,59 @@ mod tests {
             .run()
             .unwrap();
         assert_eq!(report.console_instructions, 3);
+        assert_eq!(report.exit_code, 0, "clzero/rdpid/rdpru semantics failed");
         assert_eq!(report.halt, HaltReason::Returned);
-        assert!(report.instructions >= 5);
+        assert_eq!(report.instructions, 16);
         assert_eq!(report.lifecycle, LifecycleState::Stopped);
+    }
+
+    #[test]
+    fn reused_console_decoder_executes_sse4a_and_rdpid() {
+        let mut machine = load_fixture(&fixture_bytes(), 100).unwrap();
+        let mut context = CpuContext {
+            id: 1,
+            stack_top: 0,
+            registers: Registers {
+                xmm: [0; 16],
+                ..Default::default()
+            },
+        };
+        context.registers.xmm[0] = 0xDEAD_BEEF;
+        context.registers.xmm[1] = 16 | (8 << 8);
+        machine
+            .execute_console(
+                &mut context,
+                ConsoleOnly::Extrq {
+                    dst: 0,
+                    src: Some(1),
+                    len: 0,
+                    idx: 0,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(context.registers.xmm[0] as u64, 0xADBE);
+
+        machine
+            .execute_console(
+                &mut context,
+                ConsoleOnly::Insertq {
+                    dst: 0,
+                    src: 1,
+                    reg: false,
+                    len: 16,
+                    idx: 8,
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(context.registers.xmm[0] as u64, 0x810BE);
+
+        context.registers.rax = 0xFFFF;
+        machine
+            .execute_console(&mut context, ConsoleOnly::Rdpid(0), 0)
+            .unwrap();
+        assert_eq!(context.registers.rax, 0);
     }
 
     #[test]
@@ -1046,6 +1165,7 @@ mod tests {
             .run()
             .unwrap();
         assert!(report.instructions >= 2_000_000);
+        assert_eq!(report.exit_code, 0, "loop counter did not reach zero");
         assert_eq!(report.halt, HaltReason::Returned);
         assert_eq!(report.hle_calls.len(), 0);
     }
@@ -1064,5 +1184,88 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn indirect_jump_fails_closed() {
+        let mut bytes = fixture_bytes();
+        // jmp rax
+        bytes[0x400] = 0xFF;
+        bytes[0x401] = 0xE0;
+        let error = load_fixture(&bytes, 10).unwrap().run().unwrap_err();
+        match error {
+            ExecutionError::UnsupportedInstruction { address, mnemonic } => {
+                assert_eq!(address, 0x1_4000_1000);
+                assert!(mnemonic.contains("indirect"), "{mnemonic}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_flag_is_computed_after_32_bit_masking() {
+        let mut bytes = fixture_bytes();
+        let code = [
+            // mov eax, 0xFFFF_FFFF
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF,
+            // inc eax -> 0
+            0xFF, 0xC0,
+            // jne fail
+            0x75, 0x03,
+            // xor eax, eax; ret
+            0x31, 0xC0, 0xC3,
+            // fail: mov eax, 1; ret
+            0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
+        ];
+        bytes[0x400..0x400 + code.len()].copy_from_slice(&code);
+        let report = load_fixture(&bytes, 100).unwrap().run().unwrap();
+        assert_eq!(report.exit_code, 0);
+    }
+
+    #[test]
+    fn high_byte_registers_fail_closed_instead_of_aliasing_low_bytes() {
+        let mut bytes = fixture_bytes();
+        // add al, ah
+        bytes[0x400] = 0x00;
+        bytes[0x401] = 0xE0;
+        let error = load_fixture(&bytes, 10).unwrap().run().unwrap_err();
+        assert!(matches!(error, ExecutionError::UnsupportedRegister(_)));
+    }
+
+    #[test]
+    fn ret_immediate_pops_and_discards_stack_bytes() {
+        let mut bytes = fixture_bytes();
+        // ret 0x10
+        bytes[0x400] = 0xC2;
+        bytes[0x401] = 0x10;
+        bytes[0x402] = 0x00;
+        let report = load_fixture(&bytes, 10).unwrap().run().unwrap();
+        assert_eq!(report.halt, HaltReason::Returned);
+    }
+
+    #[test]
+    fn console_clzero_loop_zeroes_each_cache_line() {
+        let mut machine = load_fixture(&fixture_bytes(), 100).unwrap();
+        let (base, size) = machine.runtime.image.allocate_stack(256).unwrap();
+        assert!(size >= 128);
+        machine.runtime.image.write(base, &[0xFF; 128]).unwrap();
+        let mut context = CpuContext {
+            id: 1,
+            stack_top: 0,
+            registers: Registers {
+                rax: base,
+                rcx: base + 128,
+                ..Default::default()
+            },
+        };
+        machine
+            .execute_console(
+                &mut context,
+                ConsoleOnly::ClzeroLoop { end_reg: 1 },
+                0,
+            )
+            .unwrap();
+        assert_eq!(machine.runtime.image.read(base, 128).unwrap(), &[0; 128]);
+        assert_eq!(context.registers.rax, base + 128);
     }
 }

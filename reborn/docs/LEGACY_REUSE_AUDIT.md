@@ -10,14 +10,16 @@ was bypassed.
 The legacy tree has useful **pure decoding and metadata** code, but it has no
 portable CPU interpreter. Its loader maps x86-64 images into the Windows host
 and executes them directly, and its HLE is a raw-pointer registry coupled to the
-legacy GPU backend. Reborn therefore reused the console-only instruction
-decoder and the manifest metadata parser, retained the already-reused pure PE
-reader, and reimplemented loading, symbolic import binding, guest threads, HLE
-dispatch and renderer ownership behind the existing Reborn boundaries. Two
-generated fixtures validate the adapted pieces: the execution image now runs 62
-instructions through seven symbolic HLE traps and two guest threads, while the
-console image executes `clzero`, `rdpid` and `rdpru` through the adapted legacy
-decoder.
+legacy GPU backend. Reborn therefore **copied and adapted exactly two legacy
+components**: the console-only instruction decoder and the manifest metadata
+parser. It retained the already-reused pure PE reader. Loading, symbolic import
+binding, guest threads, HLE dispatch and renderer ownership are **Reborn-native
+implementations**, not copies of legacy modules; the legacy import and thread
+interfaces supplied design evidence only. Two generated fixtures validate the
+adapted pieces: the execution image runs 62 instructions through seven symbolic
+HLE traps and two guest threads, while the console image executes `clzero`,
+`rdpid` and `rdpru` and checks the resulting memory/register values through the
+adapted legacy decoder.
 
 ## Inventory
 
@@ -63,9 +65,12 @@ Reborn instead handles the result in its checked interpreter:
 - `ud2` is a hard error, not a silent step-over.
 
 Validation: `execution::tests::reused_console_decoder_executes_console_only_instructions`
-loads a generated PE32+ image whose entry starts with `lea`, `clzero`,
-`rdpid`, `rdpru` and `ret`. It reports five guest instructions and three
-console decodes. The module's own decoder tests were copied with it and pass.
+loads a generated PE32+ image whose entry writes a nonzero 64-byte pattern,
+executes `clzero`, reads the line back, and checks `rdpid` is zero and `rdpru`
+is nonzero before returning. It reports 16 guest instructions, three console
+decodes and exit status zero; a decoder-only implementation exits nonzero. A
+direct test also executes SSE4a `extrq`/`insertq` and the bounded `clzero`-loop
+form. The module's own decoder tests were copied with it and pass.
 
 ### Manifest metadata parser
 
@@ -75,9 +80,12 @@ Adapted copy: `crates/loader/src/legacy_compat/manifest.rs`
 
 The adapted parser returns only `TitleManifest { title_id, store_id,
 storage_bytes }`. It does not resolve a package path, open a file or authorise a
-title. Entity decoding and nested paths are preserved. Validation:
-`legacy_compat::manifest::tests::parses_metadata_without_following_paths` and the
-`execution_manifest` line emitted by `--execution-smoke`.
+title. Entity decoding and nested paths are preserved. `GuestMachine::attach_manifest`
+records the metadata on `TitleRuntime` and `ExecutionReport`, with a missing
+title id rejected; it never grants content access. Validation:
+`legacy_compat::manifest::tests::parses_metadata_without_following_paths`, the
+machine metadata test, and the `execution_manifest` line emitted by
+`--execution-smoke`.
 
 ### Import resolution
 
@@ -154,22 +162,23 @@ cargo run --release -p victory-reborn -- --execution-bench
 
 Results:
 
-- Workspace: **216 passed, 1 ignored** (6 app, 17 core, 20 d3d12 with 1
-  ignored, 18 gpu, 18 loader, 46 memory, 2 platform, 61 runtime, 28
+- Workspace: **223 passed, 1 ignored** (6 app, 17 core, 20 d3d12 with 1
+  ignored, 18 gpu, 25 loader, 46 memory, 2 platform, 61 runtime, 28
   title-adapter).
-- Loader: 18 tests, including the copied decoder/manifest tests, console
-  fixture, two-million-instruction loop and the existing PE/import/thread
-  checks.
+- Loader: 25 tests, including the copied decoder/manifest tests, semantic
+  console fixture (including SSE4a execution and cache-line zeroing), the
+  two-million-instruction loop and the existing PE/import/thread checks.
 - Strict Clippy: clean with `-D warnings` across all targets and features.
 - Execution smoke: 62 instructions, seven HLE calls, two threads, two
   guest-selected texture slots, exit code 42; native readback fingerprints
   differ (73 versus 185 unique colours) with identical tint.
-- Console fixture: five instructions, three console decodes, clean return.
-- Throughput: 2,000,002 instructions in 123.825 ms release = **16,151,869
-  instructions/s**, 61.91 ns/instruction. Debug: 3,204,668 instructions/s.
+- Console fixture: 16 instructions, three console decodes, semantic exit
+  status zero, clean return.
+- Throughput: 2,000,003 instructions in 127.716 ms release = **15,659,818
+  instructions/s**, 63.86 ns/instruction. Debug: 2,889,782 instructions/s.
 
 The throughput number is a self-authored loop, not title or gameplay
-performance. At 30 Hz it leaves room for roughly 538,000 instructions per
+performance. At 30 Hz it leaves room for roughly 522,000 instructions per
 frame, far below a sustained console workload. The conclusion is that the
 current interpreter is appropriate for correctness, not for sustained
 execution, and that no legacy CPU component improves that safely.

@@ -99,16 +99,28 @@ pub fn fixture_bytes() -> Vec<u8> {
 pub fn console_fixture_bytes() -> Vec<u8> {
     let mut bytes = execution_fixture_bytes();
     let code = [
-        // lea rax, [rsp-0x80]
-        0x48, 0x8D, 0x44, 0x24, 0x80,
+        // lea rdi, [rsp-0x80]
+        0x48, 0x8D, 0x7C, 0x24, 0x80,
+        // mov rbx, 0x1122334455667788
+        0x48, 0xBB, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        // mov [rdi], rbx
+        0x48, 0x89, 0x1F,
+        // mov rax, rdi
+        0x48, 0x89, 0xF8,
         // clzero
         0x0F, 0x01, 0xFC,
-        // rdpid eax
-        0xF3, 0x0F, 0xC7, 0xF8,
-        // rdpru
-        0x0F, 0x01, 0xFD,
-        // ret to the loader sentinel
-        0xC3,
+        // mov rbx, [rdi]
+        0x48, 0x8B, 0x1F,
+        // test rbx, rbx; jne fail
+        0x48, 0x85, 0xDB, 0x75, 0x14,
+        // rdpid eax; test rax, rax; jne fail
+        0xF3, 0x0F, 0xC7, 0xF8, 0x48, 0x85, 0xC0, 0x75, 0x0B,
+        // rdpru; test rax, rax; je fail
+        0x0F, 0x01, 0xFD, 0x48, 0x85, 0xC0, 0x74, 0x03,
+        // xor eax, eax; ret
+        0x31, 0xC0, 0xC3,
+        // fail: mov eax, 1; ret
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
     ];
     bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
     bytes
@@ -124,8 +136,8 @@ pub fn loop_fixture_bytes() -> Vec<u8> {
         0xFF, 0xC9,
         // jnz -4 (back to dec)
         0x75, 0xFC,
-        // ret to the loader sentinel
-        0xC3,
+        // mov eax, ecx (must be zero after the loop); ret
+        0x89, 0xC8, 0xC3,
     ];
     bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
     bytes
@@ -274,6 +286,10 @@ impl Assembler {
         self.raw(&[0x48, 0x89, 0x44, 0x24, disp]);
     }
 
+    fn mov_rsp_rcx(&mut self, disp: u8) {
+        self.raw(&[0x48, 0x89, 0x4C, 0x24, disp]);
+    }
+
     fn mov_rsp_rbx(&mut self, disp: u8) {
         self.raw(&[0x48, 0x89, 0x5C, 0x24, disp]);
     }
@@ -369,10 +385,12 @@ fn execution_code() -> Vec<u8> {
 
     code.label("thread_entry");
     code.sub_rsp(0x28);
+    // Record the R9 parameter passed to CreateThread; if the ABI order is
+    // wrong this marker changes and the execution test fails.
+    code.mov_rsp_rcx(0x20);
     code.mov_rcx_imm(0xBEEF);
     code.mov_rax_iat(EXEC_IAT);
     code.call_rax();
-    code.mov_rsp_rax(0x20);
     code.lea_rdi(EXEC_COMMAND_2);
     code.write_command(0, [1.0, 0.5, 0.25, 1.0]);
     code.mov_rcx_rdi();

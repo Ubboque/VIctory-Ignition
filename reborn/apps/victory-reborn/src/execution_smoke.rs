@@ -10,8 +10,8 @@ use std::error::Error;
 use std::time::Instant;
 
 use victory_reborn_loader::{
-    ExecutionReport, HaltReason, HleFunction, TitleManifest, console_fixture_bytes,
-    execution_fixture_bytes, load_fixture, loop_fixture_bytes,
+    ExecutionReport, HaltReason, HleFunction, console_fixture_bytes, execution_fixture_bytes,
+    load_fixture, loop_fixture_bytes,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -68,20 +68,24 @@ pub fn run(args: &[String]) -> Result<()> {
     println!(
         "execution_backend=iced-x86 v1.22 instruction_loop=true safe_rust=true class=contract source=decoder"
     );
-    let manifest = TitleManifest::parse(
-        "<Game><TitleId>00000001</TitleId><StoreId>fixture</StoreId>\
-         <PersistentLocalStorage><SizeMB>1</SizeMB></PersistentLocalStorage></Game>",
-    );
-    println!(
-        "execution_manifest title_id={:#010x} store_id={} storage_bytes={} class=contract source=legacy-pure-parser",
-        manifest.title_id, manifest.store_id, manifest.storage_bytes
-    );
+    let manifest_text = "<Game><TitleId>00000001</TitleId><StoreId>fixture</StoreId>\
+         <PersistentLocalStorage><SizeMB>1</SizeMB></PersistentLocalStorage></Game>";
     let executable = execution_fixture_bytes();
     println!(
         "execution_program bytes={} source=generated-pe32 class=measured",
         executable.len()
     );
-    let report = load_fixture(&executable, MAX_STEPS)?.run()?;
+    let mut machine = load_fixture(&executable, MAX_STEPS)?;
+    machine.attach_manifest(manifest_text)?;
+    let report = machine.run()?;
+    let manifest = report
+        .manifest
+        .as_ref()
+        .ok_or("adapted manifest parser did not record metadata")?;
+    println!(
+        "execution_manifest title_id={:#010x} store_id={} storage_bytes={} class=measured source=legacy-pure-parser",
+        manifest.title_id, manifest.store_id, manifest.storage_bytes
+    );
     if report.exit_code != 42 {
         return Err(format!("fixture exit code was {}, expected 42", report.exit_code).into());
     }
@@ -114,12 +118,16 @@ pub fn run(args: &[String]) -> Result<()> {
         report.lifecycle
     );
     let console = load_fixture(&console_fixture_bytes(), 100)?.run()?;
-    if console.console_instructions != 3 || console.halt != HaltReason::Returned {
+    if console.console_instructions != 3
+        || console.instructions != 16
+        || console.exit_code != 0
+        || console.halt != HaltReason::Returned
+    {
         return Err("reused legacy console decoder did not execute the fixture".into());
     }
     println!(
-        "execution_console instructions={} console_instructions={} halt={:?} class=measured source=legacy-console-decoder",
-        console.instructions, console.console_instructions, console.halt
+        "execution_console instructions={} console_instructions={} exit_code={} halt={:?} class=measured source=legacy-console-decoder",
+        console.instructions, console.console_instructions, console.exit_code, console.halt
     );
     println!(
         "execution_hle calls={} sequence={} class=measured source=iat-traps",
@@ -142,7 +150,7 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
     println!(
-        "execution_supported=mov,lea,add,sub,xor,inc,dec,cmp,test,push,pop,call,ret,nop,jmp,jcc console_only=clzero,rdpid,rdpru,clwb,monitorx,mwaitx,sse4a execution_unsupported=all-other-x86-64-encodings class=contract"
+        "execution_supported=mov,lea,add,sub,xor,inc,dec,cmp,test,push,pop,call,ret,nop,jmp,je,jne console_only=clzero,rdpid,rdpru,clwb,monitorx,mwaitx,sse4a execution_unsupported=all-other-x86-64-encodings class=contract"
     );
 
     // The executable's records, not the harness, select the SRV slot, tint,

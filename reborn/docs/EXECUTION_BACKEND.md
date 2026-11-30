@@ -51,8 +51,9 @@ fallbacks.
 The reused console decoder runs before iced and implements `clzero`,
 `clzero`-loop, `clwb`, `rdpid`, `rdpru`, `monitorx`, `mwaitx` and SSE4a
 `extrq`/`insertq`. `clzero` zeroes one 64-byte guest cache line, the loop form is
-bounded to 1 MiB, and `rdpru` returns the interpreter's instruction count as a
-monotonic synthetic counter. `ud2` is a hard invalid-instruction error.
+bounded to 1 MiB, and   `rdpru` returns the interpreter's instruction count as a
+monotonic synthetic counter. A direct test also executes SSE4a `extrq`/`insertq`
+and the bounded `clzero`-loop form. `ud2` is a hard invalid-instruction error.
 
 Not implemented: SIMD/MMX/floating-point execution outside the SSE4a bit-field
 forms, privileged instructions, exceptions/SEH, APCs, recoverable page faults,
@@ -92,8 +93,13 @@ and the loader sentinel at the initial stack top. `WaitForSingleObject`
 activates and executes that context. Thread return is explicit, the scheduler
 records `Exited`, and the report records its stack-written result.
 
-The main thread has the same sentinel discipline: returning from the entry point
-is a valid executable exit, while `ExitProcess` is a distinct HLE exit.
+The thread fixture records the R9 parameter (`0xCAFE`) in its exit slot, so the
+report verifies the real Win32 x64 argument order rather than merely counting a
+thread. The main thread has the same sentinel discipline: returning from the
+entry point is a valid executable exit, while `ExitProcess` is a distinct HLE
+exit. The `main_stack_marker` and `thread_stack_markers` fields are fixture
+diagnostics read at the fixture's stack offsets; they are not a general guest
+ABI.
 
 ## Graphics records
 
@@ -136,11 +142,11 @@ execution_manifest title_id=0x00000001 store_id=fixture storage_bytes=1048576
 execution_program bytes=6656
 execution_report instructions=62 console_instructions=0 exit_code=42
   halt=ExitProcess threads_started=2 threads_finished=1 active_threads=0
-execution_console instructions=5 console_instructions=3 halt=Returned
+execution_console instructions=16 console_instructions=3 exit_code=0 halt=Returned
 execution_hle calls=7
   sequence=GetCurrentProcessId,CreateThread,SubmitGraphics,
            WaitForSingleObject,GetCurrentProcessId,SubmitGraphics,ExitProcess
-execution_memory main_marker=0x1122334455667788 thread_markers=[(2,0x1234)]
+execution_memory main_marker=0x1122334455667788 thread_markers=[(2,0xCAFE)]
 execution_graphics record 0: slot=1 tint=[1.0,0.5,0.25,1.0] thread=1
 execution_graphics record 1: slot=0 tint=[1.0,0.5,0.25,1.0] thread=2
 execution_render record 0: unique_colors=73 non_black=16320 center=[255,0,255,255]
@@ -149,8 +155,10 @@ execution_render record 1: unique_colors=185 non_black=16320 center=[255,0,255,2
 
 The 62 instructions, seven HLE calls and two draws are produced by the
 generated executable, not by the harness. The readback is native GPU output.
-The separate console fixture executes five guest instructions, three of them
-through the reused legacy decoder. This is a runtime integration smoke, not a
+The separate console fixture executes 16 guest instructions, three of them
+through the reused legacy decoder. Its exit status is zero only if `clzero`
+actually zeroed the written cache line and both `rdpid` and `rdpru` returned
+the expected zero/nonzero values; a decoder-only implementation exits nonzero. This is a runtime integration smoke, not a
 title-screen or gameplay result.
 
 ## Interpreter throughput
@@ -165,14 +173,14 @@ The self-authored loop executes two million instructions (`mov`, `dec`, `jne`
 and `ret`) with the same safe memory path:
 
 ```
-interpreter_bench instructions=2000002 elapsed_ms=123.825
-  ns_per_instruction=61.91 instructions_per_second=16151869
+interpreter_bench instructions=2000003 elapsed_ms=127.716
+  ns_per_instruction=63.86 instructions_per_second=15659818
 interpreter_bench_scope=self-authored-loop not-title-not-gameplay
 ```
 
-The debug build measured 3,204,668 instructions/s (312.04 ns/instruction). A
-30 Hz frame budget of 33.3 ms allows roughly 538,000 instructions at the
-release rate; a 60 Hz frame allows roughly 269,000. That is a synthetic upper
+The debug build measured 2,889,782 instructions/s (346.05 ns/instruction). A
+30 Hz frame budget of 33.3 ms allows roughly 522,000 instructions at the
+release rate; a 60 Hz frame allows roughly 261,000. That is a synthetic upper
 bound with no meaningful guest memory traffic beyond instruction fetch, and it
 is far below what a sustained console workload requires. The current
 interpreter is therefore suitable for **correctness and fixture validation**,

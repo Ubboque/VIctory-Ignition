@@ -170,9 +170,9 @@ legacy loader. It does not launch a title; see
 [legacy reuse audit](docs/LEGACY_REUSE_AUDIT.md).
 
 `--execution-bench` measures the self-authored two-million-instruction loop. The
-release build measured 16,151,869 instructions/s (61.91 ns/instruction) on this
+release build measured 15,659,818 instructions/s (63.86 ns/instruction) on this
 machine. That is a CPU-backend probe, not title or gameplay performance; at
-30 Hz it leaves room for roughly 538,000 guest instructions per frame, so the
+30 Hz it leaves room for roughly 522,000 guest instructions per frame, so the
 interpreter remains a correctness path rather than a sustained-performance
 solution.
 

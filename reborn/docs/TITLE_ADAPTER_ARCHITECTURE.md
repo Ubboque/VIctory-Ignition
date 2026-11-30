@@ -121,8 +121,8 @@ submission, and the zero-state pad did not validate button mapping on hardware.
 
 ## Validation
 
-- Workspace: **216 tests passed, 1 ignored** (`cargo test --workspace --all-targets`):
-  6 app, 17 core, 20 d3d12 (1 ignored), 18 gpu, 18 loader, 46 memory,
+- Workspace: **223 tests passed, 1 ignored** (`cargo test --workspace --all-targets`):
+  6 app, 17 core, 20 d3d12 (1 ignored), 18 gpu, 25 loader, 46 memory,
   2 platform, 61 runtime, 28 title-adapter.
 - Execution smoke: 62 guest instructions, seven HLE calls, two guest threads,
   two executable-authored graphics records, exit code 42, and two native
