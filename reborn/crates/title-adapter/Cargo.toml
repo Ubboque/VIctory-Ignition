@@ -10,3 +10,7 @@ publish.workspace = true
 victory-reborn-core.workspace = true
 victory-reborn-memory.workspace = true
 victory-reborn-runtime.workspace = true
+# The legacy shader translator is a pure library (no legacy GPU/runtime backend).
+# It is reused as a reference implementation for actual GFX10/DXIL translation.
+victory-shader = { path = "../../../crates/victory-shader" }
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }

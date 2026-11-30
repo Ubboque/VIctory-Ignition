@@ -272,6 +272,116 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         Ok(handle)
     }
 
+    /// Removes a just-declared, never-backed record after a downstream table
+    /// registration failed. This is intentionally narrower than reclaim: it
+    /// cannot discard a materialised or generation-bumped record.
+    pub fn withdraw_declared(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if record.handle.generation != Generation::FIRST
+            || record.backing.is_some()
+            || record.backing_state != BackingState::Unbacked
+            || record.has_dependencies()
+        {
+            return Err(MemoryError::BusyReferences);
+        }
+        shard.remove(&handle.id);
+        Ok(())
+    }
+
+    /// Re-opens a reclaimed registry record as a new buffer generation. The
+    /// record is retained by the registry after `reclaim` (so its generation
+    /// can be checked), but it must be fully retired and dependency-free. The
+    /// returned handle is the registry's next generation for this id, not the
+    /// stale handle that reclaimed it.
+    pub fn redeclare_reclaimed_with_id(
+        &self,
+        id: ResourceId,
+        guest: Range64,
+        class: ResourceClass,
+    ) -> Result<ResourceHandle, MemoryError> {
+        self.redeclare_reclaimed(id, guest, class, None)
+    }
+
+    /// Texture counterpart to `redeclare_reclaimed_with_id`. The reclaimed
+    /// record's old texture shape is replaced, never reused implicitly.
+    pub fn redeclare_reclaimed_texture_with_id(
+        &self,
+        id: ResourceId,
+        texture: victory_reborn_core::resource::Texture2d,
+    ) -> Result<ResourceHandle, MemoryError> {
+        let bytes = texture.logical_bytes().ok_or(MemoryError::OutOfRange)?;
+        self.redeclare_reclaimed(
+            id,
+            Range64::new(0, bytes),
+            ResourceClass::Texture,
+            Some(texture),
+        )
+    }
+
+    fn redeclare_reclaimed(
+        &self,
+        id: ResourceId,
+        guest: Range64,
+        class: ResourceClass,
+        texture: Option<victory_reborn_core::resource::Texture2d>,
+    ) -> Result<ResourceHandle, MemoryError> {
+        if guest.is_empty() {
+            return Err(MemoryError::ZeroSize);
+        }
+        self.next_resource
+            .fetch_max(id.get().saturating_add(1), Ordering::Relaxed);
+        let mut shard = self
+            .shard(id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard.get_mut(&id).ok_or(MemoryError::UnknownResource(id))?;
+        // Reclaim is the authority that increments generation. A FIRST
+        // generation record has never been through that path, so allowing it
+        // here would turn a duplicate declare into an implicit reuse.
+        if record.handle.generation == Generation::FIRST
+            || record.backing.is_some()
+            || record.backing_state != BackingState::Unbacked
+            || record.lifetime != Lifetime::NONE
+            || record.has_dependencies()
+        {
+            return Err(MemoryError::BusyReferences);
+        }
+        let handle = record.handle;
+        record.texture = texture;
+        record.initialized_mips = 0;
+        record.transfer_claimed = false;
+        record.guest = guest;
+        record.class = class;
+        record.size = guest.len();
+        record.authority = Authority::Coherent;
+        record.backing = None;
+        record.backing_owner = None;
+        record.backing_offset = 0;
+        record.view_refs = 0;
+        record.temperature = Temperature::Cold;
+        record.dirty = DirtyRanges::default();
+        record.last_access = None;
+        record.descriptor_refs = 0;
+        record.command_refs = 0;
+        record.fences.clear();
+        record.touched = 0;
+        record.authoritative = 0;
+        record.duplicate = 0;
+        record.cpu_mirror = None;
+        record.mirror_claiming = false;
+        record.uploads = 0;
+        record.readbacks = 0;
+        record.idle_retained = 0;
+        Ok(handle)
+    }
+
     /// Declares typed texture identity with no physical commitment.
     pub fn declare_texture_with_id(
         &self,
@@ -1629,6 +1739,64 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_unbacked_declaration_can_be_withdrawn() {
+        let registry = UnifiedRegistry::new(1, SyntheticBacking::default());
+        let handle = declare(&registry, 73, 512);
+        registry.withdraw_declared(handle).unwrap();
+        assert!(matches!(
+            registry.record(handle),
+            Err(MemoryError::UnknownResource(_))
+        ));
+        assert!(
+            registry
+                .declare_with_id(
+                    ResourceId::new(73),
+                    Range64::new(0, 512),
+                    ResourceClass::Buffer,
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_reclaimed_record_can_be_redeclared_only_as_a_new_generation() {
+        let registry = UnifiedRegistry::new(1, SyntheticBacking::default());
+        let first = declare(&registry, 71, 512);
+        registry.materialise(first, FrameId::new(1)).unwrap();
+        registry.mark_cold(first).unwrap();
+        registry.reclaim(first).unwrap();
+        let second = registry
+            .redeclare_reclaimed_with_id(
+                ResourceId::new(71),
+                Range64::new(0, 512),
+                ResourceClass::Buffer,
+            )
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        assert!(second.generation > first.generation);
+        assert!(registry.record(second).unwrap().backing.is_none());
+        registry.materialise(second, FrameId::new(2)).unwrap();
+        assert!(matches!(
+            registry.reclaim(first),
+            Err(MemoryError::StaleHandle { .. })
+        ));
+    }
+
+    #[test]
+    fn a_fresh_record_is_not_treated_as_reclaimed_reuse() {
+        let registry = UnifiedRegistry::new(1, SyntheticBacking::default());
+        let _ = declare(&registry, 72, 512);
+        assert!(matches!(
+            registry.redeclare_reclaimed_with_id(
+                ResourceId::new(72),
+                Range64::new(0, 512),
+                ResourceClass::Buffer,
+            ),
+            Err(MemoryError::BusyReferences)
+        ));
+    }
+
+    #[test]
     fn readonly_diagnostics_do_not_mutate_the_registry() {
         let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
         let h = declare(&registry, 11, 256);
@@ -2071,6 +2239,7 @@ mod tests {
             width: 4,
             height: 4,
             mip_levels: 3,
+            format: victory_reborn_core::resource::TextureFormat::Rgba8Unorm,
         };
         let owner = registry
             .declare_texture_with_id(ResourceId::new(920), shape)
@@ -2126,11 +2295,13 @@ mod tests {
                 width: 8,
                 height: 4,
                 mip_levels: 1,
+                format: victory_reborn_core::resource::TextureFormat::Rgba8Unorm,
             };
             let b = victory_reborn_core::resource::Texture2d {
                 width: 4,
                 height: 8,
                 mip_levels: 1,
+                format: victory_reborn_core::resource::TextureFormat::Rgba8Unorm,
             };
             let owner = registry
                 .declare_texture_with_id(ResourceId::new(930), a)
@@ -2164,6 +2335,7 @@ mod tests {
             width: 128,
             height: 128,
             mip_levels: 8,
+            format: victory_reborn_core::resource::TextureFormat::Rgba8Unorm,
         };
         let handle = registry
             .declare_texture_with_id(ResourceId::new(940), shape)

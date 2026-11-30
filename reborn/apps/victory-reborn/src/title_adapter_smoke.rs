@@ -18,25 +18,29 @@ use victory_reborn_d3d12::{
     detect_device,
 };
 use victory_reborn_memory::{ResourceHandle, UnifiedRegistry};
+use victory_reborn_platform::{WaveOutAudioSink, XInputController};
 use victory_reborn_runtime::{
     AudioFormat, AudioFrame, AudioSink, ControllerSource, GuestMemoryMap, NullAudioSink,
     SyntheticController,
 };
 use victory_reborn_title_adapter::{
-    BufferUsage, CommandTranslator, GuestRange, ResourceTable, TitleBufferDesc, TitleCommand,
-    TitleFormat, TitleResourceDesc, TitleResourceId, TitleTextureDesc, TranslatedCommand,
-    parse_dxbc,
+    AdapterError, BufferUsage, CommandTranslator, GuestRange, ResourceTable, TitleBufferDesc,
+    TitleCommand, TitleDraw, TitleFormat, TitleResourceDesc, TitleResourceId, TitleResourceState,
+    TitleTextureDesc, TranslatedCommand, fixture::synthetic_console_container, parse_dxbc,
+    translate_title_shader,
 };
 
 type Registry = UnifiedRegistry<D3dBackingProvider>;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const VERTEX_ID: TitleResourceId = TitleResourceId(1);
-const INDEX_ID: TitleResourceId = TitleResourceId(2);
-const TEXTURE_ID: TitleResourceId = TitleResourceId(3);
+const VERTEX_ID: TitleResourceId = TitleResourceId::new(1);
+const INDEX_ID: TitleResourceId = TitleResourceId::new(2);
+const TEXTURE_ID: TitleResourceId = TitleResourceId::new(3);
+const BC1_ID: TitleResourceId = TitleResourceId::new(4);
 const GUEST_VERTEX: u64 = 0x1000;
 const GUEST_INDEX: u64 = 0x2000;
 const GUEST_TEXTURE: u64 = 0x3000;
+const GUEST_BC1: u64 = 0x4000;
 const INDEX_COUNT: u32 = 3;
 const VERTEX_BYTES: u64 = 3 * 9 * 4;
 const INDEX_BYTES: u64 = 3 * 4;
@@ -90,6 +94,35 @@ fn geometry() -> (Vec<u8>, Vec<u8>) {
     (vertices, indices)
 }
 
+fn rgb565(rgb: [u8; 3]) -> u16 {
+    (u16::from(rgb[0] >> 3) << 11) | (u16::from(rgb[1] >> 2) << 5) | u16::from(rgb[2] >> 3)
+}
+
+/// Opaque BC1 blocks: colour0 with all indices zero. Four 8-bit block colours
+/// produce a readable fixture while exercising the real compressed footprint.
+fn bc1_mips() -> Vec<Vec<u8>> {
+    let mut mips = Vec::new();
+    for (mip, (width, height)) in [(0, (8u32, 8u32)), (1, (4, 4)), (2, (2, 2)), (3, (1, 1))] {
+        let blocks_x = width.div_ceil(4);
+        let blocks_y = height.div_ceil(4);
+        let mut bytes = Vec::with_capacity((blocks_x * blocks_y * 8) as usize);
+        for block_y in 0..blocks_y {
+            for block_x in 0..blocks_x {
+                let rgb = [
+                    (64 + block_x * 48 + mip * 17) as u8,
+                    (32 + block_y * 48 + mip * 11) as u8,
+                    192u8.saturating_sub((block_x + block_y) as u8 * 16 + mip as u8 * 8),
+                ];
+                bytes.extend_from_slice(&rgb565(rgb).to_le_bytes());
+                bytes.extend_from_slice(&0u16.to_le_bytes());
+                bytes.extend_from_slice(&[0; 4]);
+            }
+        }
+        mips.push(bytes);
+    }
+    mips
+}
+
 fn texture_mips() -> Vec<Vec<u8>> {
     let mut mips = Vec::new();
     for (mip, size) in [(0, 8u32), (1, 4), (2, 2), (3, 1)] {
@@ -112,6 +145,7 @@ fn texture_mips() -> Vec<Vec<u8>> {
 fn declare_and_register(
     registry: &Registry,
     table: &mut ResourceTable,
+    translator: &mut CommandTranslator,
     command: &TranslatedCommand,
 ) -> Result<()> {
     let TranslatedCommand::Create { id, desc } = command else {
@@ -119,19 +153,34 @@ fn declare_and_register(
     };
     let handle = match desc {
         TitleResourceDesc::Buffer(buffer) => registry.declare_with_id(
-            ResourceId::new(id.0),
+            ResourceId::new(id.address),
             Range64::new(0, buffer.bytes),
             ResourceClass::Buffer,
-        )?,
+        ),
         TitleResourceDesc::Texture2d(texture) => {
             let shape = texture.validate()?;
-            registry.declare_texture_with_id(ResourceId::new(id.0), shape)?
+            registry.declare_texture_with_id(ResourceId::new(id.address), shape)
         }
-    };
-    table.register(*id, handle, *desc)?;
+    }
+    .map_err(|error| {
+        translator.rollback_create(*id);
+        Box::<dyn Error>::from(error)
+    })?;
+    if let Err(error) = table.register(*id, handle, *desc) {
+        // Roll back both authorities: withdraw the never-backed registry
+        // declaration and remove the translator's accepted create.
+        let registry_rollback = registry.withdraw_declared(handle);
+        translator.rollback_create(*id);
+        if let Err(rollback_error) = registry_rollback {
+            return fail(format!(
+                "table registration failed: {error}; registry rollback failed: {rollback_error}"
+            ));
+        }
+        return Err(error.into());
+    }
     println!(
         "title_adapter_create id={} handle={} desc={:?} class=measured source=registry",
-        id.0,
+        id.address,
         handle.id.get(),
         desc
     );
@@ -167,27 +216,15 @@ fn execute_upload(
     )?;
     println!(
         "title_adapter_upload id={} mip={mip:?} bytes={} verified=true class=measured source=copy-queue-readback",
-        id.0, range.length
+        id.address, range.length
     );
     Ok(())
 }
 
-fn draw_from_command(table: &ResourceTable, command: &TranslatedCommand) -> Result<StressDraw> {
-    let TranslatedCommand::Draw {
-        vertex,
-        index,
-        texture,
-        index_count,
-        mvp,
-        tint,
-        transparent,
-    } = command
-    else {
-        return fail("expected a translated draw command");
-    };
-    let vertex_entry = table.get(*vertex)?;
-    let index_entry = table.get(*index)?;
-    let texture_entry = table.get(*texture)?;
+fn draw_from_command(table: &ResourceTable, draw: &TitleDraw) -> Result<StressDraw> {
+    let vertex_entry = table.get(draw.vertex)?;
+    let index_entry = table.get(draw.index)?;
+    let texture_entry = table.get(draw.texture)?;
     let TitleResourceDesc::Buffer(_) = vertex_entry.desc else {
         return fail("vertex title identity is not a buffer");
     };
@@ -204,10 +241,10 @@ fn draw_from_command(table: &ResourceTable, command: &TranslatedCommand) -> Resu
         texture: texture_entry.handle,
         texture_slot: 0,
         first_mip: 0,
-        index_count: *index_count,
-        mvp: *mvp,
-        tint: *tint,
-        transparent: *transparent,
+        index_count: draw.index_count,
+        mvp: draw.mvp,
+        tint: draw.tint,
+        transparent: draw.transparent,
         pipeline: 0,
     })
 }
@@ -228,6 +265,7 @@ pub fn run(args: &[String]) -> Result<()> {
 
     let (vertices, indices) = geometry();
     let mips = texture_mips();
+    let bc1_mips = bc1_mips();
     let mut guest = GuestMemoryMap::new(1 << 20);
     guest.insert(GUEST_VERTEX, vertices)?;
     guest.insert(GUEST_INDEX, indices)?;
@@ -238,10 +276,18 @@ pub fn run(args: &[String]) -> Result<()> {
             .checked_add(mip.len() as u64)
             .ok_or("guest texture offset overflow")?;
     }
+    let mut bc1_offset = GUEST_BC1;
+    for mip in &bc1_mips {
+        guest.insert(bc1_offset, mip.clone())?;
+        bc1_offset = bc1_offset
+            .checked_add(mip.len() as u64)
+            .ok_or("guest BC1 offset overflow")?;
+    }
     println!(
-        "title_adapter_guest mapped_bytes={} vertex={GUEST_VERTEX:#x}+{VERTEX_BYTES} index={GUEST_INDEX:#x}+{INDEX_BYTES} texture={GUEST_TEXTURE:#x}+{} class=measured source=guest-read",
+        "title_adapter_guest mapped_bytes={} vertex={GUEST_VERTEX:#x}+{VERTEX_BYTES} index={GUEST_INDEX:#x}+{INDEX_BYTES} texture={GUEST_TEXTURE:#x}+{} bc1={GUEST_BC1:#x}+{} class=measured source=guest-read",
         guest.total_bytes(),
-        texture_offset - GUEST_TEXTURE
+        texture_offset - GUEST_TEXTURE,
+        bc1_offset - GUEST_BC1
     );
 
     let shader = compile_pixel_shader(SHADER)?;
@@ -257,6 +303,18 @@ pub fn run(args: &[String]) -> Result<()> {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
+    let translated_shader = translate_title_shader(&synthetic_console_container())?;
+    println!(
+        "title_adapter_shader_translate stage={:?} dxil_bytes={} digest={} user_data_dwords={} source=victory-shader class=measured",
+        translated_shader.stage,
+        translated_shader.dxil.len(),
+        translated_shader
+            .digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        translated_shader.user_data_dwords
+    );
 
     let texture_desc = TitleTextureDesc {
         width: 8,
@@ -268,6 +326,11 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     texture_desc.validate()?;
     let texture_shape: Texture2d = texture_desc.validate()?;
+    let bc1_desc = TitleTextureDesc {
+        format: TitleFormat::Bc1Unorm,
+        ..texture_desc
+    };
+    let bc1_shape = bc1_desc.validate()?;
     let mut commands = vec![
         TitleCommand::Create {
             id: VERTEX_ID,
@@ -286,6 +349,10 @@ pub fn run(args: &[String]) -> Result<()> {
         TitleCommand::Create {
             id: TEXTURE_ID,
             desc: TitleResourceDesc::Texture2d(texture_desc),
+        },
+        TitleCommand::Create {
+            id: BC1_ID,
+            desc: TitleResourceDesc::Texture2d(bc1_desc),
         },
         TitleCommand::Upload {
             id: VERTEX_ID,
@@ -307,7 +374,16 @@ pub fn run(args: &[String]) -> Result<()> {
         });
         offset += bytes.len() as u64;
     }
-    commands.push(TitleCommand::Draw {
+    let mut offset = GUEST_BC1;
+    for (mip, bytes) in bc1_mips.iter().enumerate() {
+        commands.push(TitleCommand::Upload {
+            id: BC1_ID,
+            mip: Some(mip as u32),
+            guest: GuestRange::new(offset, bytes.len() as u64),
+        });
+        offset += bytes.len() as u64;
+    }
+    let draw_rgba = TitleDraw {
         vertex: VERTEX_ID,
         index: INDEX_ID,
         texture: TEXTURE_ID,
@@ -315,31 +391,58 @@ pub fn run(args: &[String]) -> Result<()> {
         mvp: identity(),
         tint: [1.0; 4],
         transparent: false,
+    };
+    let draw_bc1 = TitleDraw {
+        texture: BC1_ID,
+        ..draw_rgba
+    };
+    commands.push(TitleCommand::Barrier {
+        id: VERTEX_ID,
+        before: TitleResourceState::Common,
+        after: TitleResourceState::VertexBuffer,
+    });
+    commands.push(TitleCommand::Barrier {
+        id: INDEX_ID,
+        before: TitleResourceState::Common,
+        after: TitleResourceState::IndexBuffer,
+    });
+    commands.push(TitleCommand::Barrier {
+        id: TEXTURE_ID,
+        before: TitleResourceState::Common,
+        after: TitleResourceState::ShaderResource,
+    });
+    commands.push(TitleCommand::Barrier {
+        id: BC1_ID,
+        before: TitleResourceState::Common,
+        after: TitleResourceState::ShaderResource,
+    });
+    commands.push(TitleCommand::DrawBatch {
+        draws: vec![draw_rgba, draw_bc1],
     });
     commands.push(TitleCommand::Destroy { id: INDEX_ID });
     commands.push(TitleCommand::Present);
 
     let mut translator = CommandTranslator::new(8);
-    // A format outside the current backend must fail before any registry row is
-    // created. This is a generated negative fixture, not a skipped resource.
+    // BC1 is accepted as native block data. A format the current backend
+    // cannot describe must fail before any registry row is created.
     let bad_format = TitleCommand::Create {
-        id: TitleResourceId(99),
+        id: TitleResourceId::new(99),
         desc: TitleResourceDesc::Texture2d(TitleTextureDesc {
-            format: TitleFormat::Bc1Unorm,
+            format: TitleFormat::Bc3Unorm,
             ..texture_desc
         }),
     };
     let format_rejected = translator.translate(&bad_format).is_err();
     if !format_rejected {
-        return fail("BC1 title texture was accepted by the RGBA8-only backend");
+        return fail("BC3 title texture was accepted by the current backend");
     }
-    println!("title_adapter_format_guard=pass rejected=BC1 class=measured");
+    println!("title_adapter_format_guard=pass rejected=BC3 bc1=accepted class=measured");
 
     let device = detect_device()?;
     let window = create_probe_window(width, height)?;
     let queue = create_command_queue(&device.device, QueueKind::Graphics)?;
     let swap = create_swap_chain(&window, &queue, width, height, 2)?;
-    let mut renderer = SceneRenderer::new_stress(&device.device, queue, &swap, SHADER, 1)?;
+    let mut renderer = SceneRenderer::new_stress(&device.device, queue, &swap, SHADER, 2)?;
     renderer.set_present_sync(1)?;
     renderer.set_present_enabled(true);
     let registry = UnifiedRegistry::new(8, D3dBackingProvider::new(&device.device));
@@ -349,6 +452,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut drawn = false;
     let mut destroyed_index = None;
     let mut stats = None;
+    let mut barrier_declarations = 0u32;
     for command in &commands {
         let translated = match translator.translate(command) {
             Ok(translated) => translated,
@@ -358,13 +462,38 @@ pub fn run(args: &[String]) -> Result<()> {
         };
         match &translated {
             TranslatedCommand::Create { .. } => {
-                declare_and_register(&registry, &mut table, &translated)?
+                declare_and_register(&registry, &mut table, &mut translator, &translated)?
             }
-            TranslatedCommand::Upload { .. } => {
-                execute_upload(&registry, &mut transfers, &table, &guest, &translated)?
+            TranslatedCommand::Upload { id, mip, .. } => {
+                execute_upload(&registry, &mut transfers, &table, &guest, &translated)?;
+                // Only after the bounded COPY/readback path has completed does
+                // the adapter mark the subresource usable by a draw.
+                translator.mark_upload_complete(*id, *mip)?;
             }
             TranslatedCommand::Draw { .. } => {
-                let draw = draw_from_command(&table, &translated)?;
+                let draw = draw_from_command(
+                    &table,
+                    &match &translated {
+                        TranslatedCommand::Draw {
+                            vertex,
+                            index,
+                            texture,
+                            index_count,
+                            mvp,
+                            tint,
+                            transparent,
+                        } => TitleDraw {
+                            vertex: *vertex,
+                            index: *index,
+                            texture: *texture,
+                            index_count: *index_count,
+                            mvp: *mvp,
+                            tint: *tint,
+                            transparent: *transparent,
+                        },
+                        _ => return fail("expected a translated draw"),
+                    },
+                )?;
                 renderer.draw_stress(
                     &registry,
                     &swap,
@@ -373,6 +502,25 @@ pub fn run(args: &[String]) -> Result<()> {
                 )?;
                 stats = Some(renderer.last_stress());
                 drawn = true;
+            }
+            TranslatedCommand::DrawBatch { draws } => {
+                let mut draws = draws
+                    .iter()
+                    .map(|draw| draw_from_command(&table, draw))
+                    .collect::<Result<Vec<_>>>()?;
+                // Give each distinct texture in this batch its own SRV slot;
+                // the stress path deliberately binds one texture per slot.
+                for (slot, draw) in draws.iter_mut().enumerate() {
+                    draw.texture_slot = slot as u32;
+                }
+                renderer.draw_stress(&registry, &swap, &draws, Some([255, 0, 255, 255]))?;
+                stats = Some(renderer.last_stress());
+                drawn = true;
+            }
+            TranslatedCommand::Barrier { .. } => {
+                // Reborn's renderer records the physical D3D12 transitions;
+                // the title declaration was validated and is not replayed.
+                barrier_declarations += 1;
             }
             TranslatedCommand::Destroy { id } => {
                 // draw_stress returns only after its graphics fence, so the
@@ -383,7 +531,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 destroyed_index = Some((*id, bytes));
                 println!(
                     "title_adapter_destroy id={} bytes={} fence=completed class=measured source=registry",
-                    id.0, bytes
+                    id.address, bytes
                 );
             }
             TranslatedCommand::Present => {}
@@ -399,10 +547,17 @@ pub fn run(args: &[String]) -> Result<()> {
     let full = texture_shape.all_mips();
     if mask & full != full {
         return fail(format!(
-            "texture upload did not publish every mip: mask={mask:#x} wanted={full:#x}"
+            "RGBA8 texture upload did not publish every mip: mask={mask:#x} wanted={full:#x}"
         ));
     }
-    if table.len() != 2 {
+    let bc1_mask = registry.texture_mips(table.handle(BC1_ID)?)?;
+    let bc1_full = bc1_shape.all_mips();
+    if bc1_mask & bc1_full != bc1_full {
+        return fail(format!(
+            "BC1 texture upload did not publish every mip: mask={bc1_mask:#x} wanted={bc1_full:#x}"
+        ));
+    }
+    if table.len() != 3 {
         return fail(format!(
             "unexpected live resource count after destroy: {}",
             table.len()
@@ -424,6 +579,48 @@ pub fn run(args: &[String]) -> Result<()> {
         control.buttons, audio.frames
     );
 
+    let mut native_controller = XInputController::new(0);
+    let native_connected = native_controller.probe();
+    println!(
+        "title_adapter_native_controller backend=xinput slot=0 available={} source=xinput class=measured",
+        native_connected
+    );
+    if native_connected {
+        let native_control = native_controller.poll(0)?;
+        println!(
+            "title_adapter_native_controller_state buttons={} left=({}, {}) right=({}, {}) triggers=({}, {}) class=measured",
+            native_control.buttons,
+            native_control.left_x,
+            native_control.left_y,
+            native_control.right_x,
+            native_control.right_y,
+            native_control.left_trigger,
+            native_control.right_trigger
+        );
+    }
+    let native_format = AudioFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    match WaveOutAudioSink::open(native_format) {
+        Ok(mut sink) => {
+            sink.submit(&AudioFrame {
+                format: native_format,
+                samples: vec![0; 480],
+            })?;
+            println!(
+                "title_adapter_native_audio backend=waveout devices={} available=true frames=1 source=winmm class=measured",
+                WaveOutAudioSink::device_count()
+            );
+        }
+        Err(reason) => {
+            println!(
+                "title_adapter_native_audio backend=waveout devices={} available=false reason={reason} source=winmm class=measured",
+                WaveOutAudioSink::device_count()
+            );
+        }
+    }
+
     let stats = stats.ok_or("generated adapter draw produced no readback")?;
     if stats.center_pixel != [255, 0, 255, 255] || stats.non_black_pixels == 0 {
         return fail(format!(
@@ -432,8 +629,13 @@ pub fn run(args: &[String]) -> Result<()> {
         ));
     }
     println!(
-        "title_adapter_draw draws={} index_count={} center={:?} non_black={} unique_colors={} class=measured source=graphics-readback",
-        stats.draws, INDEX_COUNT, stats.center_pixel, stats.non_black_pixels, stats.unique_colors
+        "title_adapter_draw draws={} index_count={} texture_binds={} center={:?} non_black={} unique_colors={} class=measured source=graphics-readback",
+        stats.draws,
+        INDEX_COUNT,
+        stats.texture_binds,
+        stats.center_pixel,
+        stats.non_black_pixels,
+        stats.unique_colors
     );
 
     // The translator removed INDEX_ID on Destroy. A later draw must fail before
@@ -441,7 +643,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let after_destroy = TitleCommand::Draw {
         vertex: VERTEX_ID,
         index: INDEX_ID,
-        texture: TEXTURE_ID,
+        texture: BC1_ID,
         index_count: INDEX_COUNT,
         mvp: identity(),
         tint: [1.0; 4],
@@ -451,17 +653,122 @@ pub fn run(args: &[String]) -> Result<()> {
     if !lifetime_guard {
         return fail("destroyed index was accepted by the command translator");
     }
-    println!("title_adapter_lifetime_guard=pass destroyed=2 live=2 class=measured");
+    println!("title_adapter_lifetime_guard=pass destroyed=2 live=3 class=measured");
+
+    // Address reuse requires a new token generation. The old index token stays
+    // dead; even the same identity cannot resurrect it after destroy.
+    let same_generation_rejected = matches!(
+        translator.translate(&TitleCommand::Create {
+            id: INDEX_ID,
+            desc: TitleResourceDesc::Buffer(TitleBufferDesc {
+                bytes: INDEX_BYTES,
+                usage: BufferUsage::Index,
+            }),
+        }),
+        Err(AdapterError::StaleResourceGeneration { .. })
+    );
+    if !same_generation_rejected {
+        return fail("same-generation index token was resurrected after destroy");
+    }
+    let reused_index = INDEX_ID.next();
+    translator.translate(&TitleCommand::Create {
+        id: reused_index,
+        desc: TitleResourceDesc::Buffer(TitleBufferDesc {
+            bytes: INDEX_BYTES,
+            usage: BufferUsage::Index,
+        }),
+    })?;
+    // The registry keeps the reclaimed record for generation checking. Reopen
+    // that record under its bumped registry generation, then exercise the new
+    // title token through the table, a real upload and a real draw.
+    let reused_handle = registry.redeclare_reclaimed_with_id(
+        ResourceId::new(reused_index.address),
+        Range64::new(0, INDEX_BYTES),
+        ResourceClass::Buffer,
+    )?;
+    table.register(
+        reused_index,
+        reused_handle,
+        TitleResourceDesc::Buffer(TitleBufferDesc {
+            bytes: INDEX_BYTES,
+            usage: BufferUsage::Index,
+        }),
+    )?;
+    let reused_upload = translator.translate(&TitleCommand::Upload {
+        id: reused_index,
+        mip: None,
+        guest: GuestRange::new(GUEST_INDEX, INDEX_BYTES),
+    })?;
+    execute_upload(&registry, &mut transfers, &table, &guest, &reused_upload)?;
+    translator.mark_upload_complete(reused_index, None)?;
+    translator.translate(&TitleCommand::Barrier {
+        id: reused_index,
+        before: TitleResourceState::Common,
+        after: TitleResourceState::IndexBuffer,
+    })?;
+    barrier_declarations += 1;
+    let reused_title_draw = TitleDraw {
+        vertex: VERTEX_ID,
+        index: reused_index,
+        texture: BC1_ID,
+        index_count: INDEX_COUNT,
+        mvp: identity(),
+        tint: [1.0; 4],
+        transparent: false,
+    };
+    let reused_batch = translator.translate(&TitleCommand::DrawBatch {
+        draws: vec![reused_title_draw],
+    })?;
+    let TranslatedCommand::DrawBatch { draws } = &reused_batch else {
+        return fail("reused-generation draw did not translate to a batch");
+    };
+    let mut reused_draws = draws
+        .iter()
+        .map(|draw| draw_from_command(&table, draw))
+        .collect::<Result<Vec<_>>>()?;
+    for (slot, draw) in reused_draws.iter_mut().enumerate() {
+        draw.texture_slot = slot as u32;
+    }
+    renderer.draw_stress(&registry, &swap, &reused_draws, Some([255, 0, 255, 255]))?;
+    let reused_stats = renderer.last_stress();
+    if reused_stats.center_pixel != [255, 0, 255, 255] || reused_stats.non_black_pixels == 0 {
+        return fail("reused-generation draw produced no verified readback");
+    }
+    println!(
+        "title_adapter_generation_reuse=pass address={} registered=true uploaded=true drawn=true texture_binds={} center={:?} non_black={} class=measured source=registry-copy-queue-graphics",
+        reused_index.address,
+        reused_stats.texture_binds,
+        reused_stats.center_pixel,
+        reused_stats.non_black_pixels
+    );
+    let reused_entry = table.remove(reused_index)?;
+    registry.mark_cold(reused_entry.handle)?;
+    registry.reclaim(reused_entry.handle)?;
+    translator.translate(&TitleCommand::Destroy { id: reused_index })?;
+    println!(
+        "title_adapter_generation_guard=pass address={} old_generation={} new_generation={} same_generation_rejected=true class=measured source=adapter",
+        INDEX_ID.address, INDEX_ID.generation, reused_index.generation
+    );
+    println!(
+        "title_adapter_graphics draws=3 barrier_declarations={} command_families=create,upload,barrier,draw_batch,destroy,present class=measured source=adapter",
+        barrier_declarations
+    );
 
     transfers.drain(&registry)?;
     println!(
-        "title_adapter_resource_table live={} unique_title_ids={} legacy_duplicate_allocations=0 class=measured source=adapter",
-        table.len(),
-        translator.live_count()
+        "title_adapter_resource_table live={} adapter_tokens=5 legacy_duplicate_allocations=0 class=measured source=adapter",
+        table.len()
     );
     println!(
-        "title_adapter_result status=complete native_resolution={width}x{height} format_guard=pass shader_container=pass command_translation=pass guest_mapping=pass resource_lifetime=pass presentation=pass class=measured"
+        "title_adapter_result status=complete native_resolution={width}x{height} format_guard=pass bc1=pass shader_container=pass shader_translation=pass graphics_commands=3 generation_guard=pass command_translation=pass guest_mapping=pass resource_lifetime=pass presentation=pass class=measured"
     );
-    let _: ResourceHandle = table.handle(TEXTURE_ID)?;
+    println!(
+        "title_adapter_bc1 texture={}x{} mips={} bytes={} verified=true class=measured source=copy-queue-readback",
+        bc1_shape.width,
+        bc1_shape.height,
+        bc1_shape.mip_levels,
+        bc1_shape.logical_bytes().unwrap_or(0)
+    );
+    let _: ResourceHandle = table.handle(BC1_ID)?;
     Ok(())
 }

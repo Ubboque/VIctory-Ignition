@@ -108,6 +108,11 @@ pub fn parse_dxbc(data: &[u8]) -> Result<ShaderContainer, AdapterError> {
     for index in 0..count {
         let header_at = HEADER_SIZE + index * 4;
         let offset = u32_at(data, header_at)? as usize;
+        if offset < table_end {
+            return Err(AdapterError::InvalidShader(
+                "part header overlaps the container table",
+            ));
+        }
         let fourcc: [u8; 4] = data
             .get(offset..offset + 4)
             .ok_or(AdapterError::InvalidShader("part tag out of bounds"))?
@@ -128,6 +133,20 @@ pub fn parse_dxbc(data: &[u8]) -> Result<ShaderContainer, AdapterError> {
             offset: offset as u32,
             size: size as u32,
         });
+    }
+    let mut ranges = parts
+        .iter()
+        .map(|part| {
+            let start = part.offset as usize;
+            let end = start + 8 + part.size as usize;
+            (start, end)
+        })
+        .collect::<Vec<_>>();
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(AdapterError::InvalidShader("part bodies overlap"));
+        }
     }
     let kind = if parts.iter().any(|part| &part.fourcc == b"ACCC") {
         ShaderKind::XboxNative
@@ -199,6 +218,19 @@ mod tests {
 
         let mut bytes = build_container(&[(b"SHDR", &[0; 4])]);
         bytes[0x20..0x24].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert!(parse_dxbc(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_parts_inside_the_table_and_overlapping_parts() {
+        let mut bytes = build_container(&[(b"SHDR", &[0; 4])]);
+        bytes[0x20..0x24].copy_from_slice(&0x20u32.to_le_bytes());
+        assert!(parse_dxbc(&bytes).is_err());
+
+        let mut bytes = build_container(&[(b"SHDR", &[0; 4]), (b"STAT", &[0; 4])]);
+        let second = 0x24;
+        let first_offset = u32::from_le_bytes(bytes[0x20..0x24].try_into().unwrap());
+        bytes[second..second + 4].copy_from_slice(&first_offset.to_le_bytes());
         assert!(parse_dxbc(&bytes).is_err());
     }
 

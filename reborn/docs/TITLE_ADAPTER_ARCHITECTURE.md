@@ -1,99 +1,157 @@
 # Title adapter architecture — reuse, rewrite and remaining gates
 
 This checkpoint adds a title-facing adapter boundary beside the legacy runtime.
-The legacy backend is a **reference only**: Reborn does not link it, modify it,
-or create a second set of GPU resources. No title executable or data was opened
-or launched.
+The legacy backend is a **reference only**: Reborn does not link the legacy GPU
+or game runtime, modify it, or create a second set of GPU resources. The one
+legacy library reused is the pure `victory-shader` translator (container/GFX10
+lowering to host DXIL); it owns no device, runtime or title state. No title
+executable or data was opened or launched.
 
 The implemented boundary is `victory-reborn-title-adapter`:
 
-- `format`: title descriptors to Reborn's conservative texture/buffer shape;
+- `format`: title descriptors to Reborn RGBA8 or native BC1 texture shapes;
 - `guest`: bounded guest ranges and copied upload payloads;
 - `shader`: independent DXBC container parsing and native-part identification;
-- `command`: validated create/upload/draw/destroy/present command semantics;
-- `resources`: one title identity to one `ResourceHandle`, no duplicate backing.
+- `shader_translate`: actual container translation through `victory-shader`;
+- `command`: validated create/upload/barrier/draw/batch/destroy/present state;
+- `resources`: generation-bearing title tokens to one `ResourceHandle` each.
 
-The generated fixture connects those modules to the real `UnifiedRegistry`,
+`victory-reborn-platform` adds native Windows XInput and winmm audio boundaries.
+The generated fixture connects all of this to the real `UnifiedRegistry`,
 `D3dBackingProvider`, COPY queue, graphics queue, native swap chain and
 `SceneRenderer`.
 
+## What is now implemented
+
+### BC1 textures
+
+`Texture2d` carries a typed `TextureFormat::{Rgba8Unorm, Bc1Unorm}`. BC1 uses
+four-by-four blocks and eight bytes per block throughout:
+
+- logical/mip byte counts and row/block counts;
+- D3D12 resource creation as `DXGI_FORMAT_BC1_UNORM`;
+- copyable footprints and row-wise COPY upload (including the final small mips);
+- SRV creation with BC1 format;
+- shader sampling and draw readback.
+
+The generated fixture creates an 8x8 four-mip BC1 texture (56 compressed
+bytes), verifies every mip through COPY readback, and draws with it. BC3, BC7,
+BGRA, float, depth, arrays and multisampling still fail closed before a registry
+row exists.
+
+### Actual shader translation
+
+`translate_title_shader` wraps `victory-shader::emit::translate` as a pure
+function. It returns the host DXIL container, DXIL digest, stage, user-data
+dword count, root CBV/SRV/UAV indices, sampler count and indexed-view count.
+
+A generated synthetic console vertex program (FSSM/XBCH, `s_endpgm` only) is
+translated in the smoke fixture to a 1,276-byte host DXIL container
+(`digest=773387582835b73ae7a2d8a27ab20553`). A PC-only DXBC shader is rejected
+through the translation boundary, so a host shader cannot be mistaken for a
+translated title shader.
+
+This is actual translation of a generated console container. It is not evidence
+that an authorised title's full shader set translates, because no title shader
+bytes or title compiler are present. The emitted DXIL is not yet consumed by a
+title PSO/root-signature builder; the stress renderer still uses its generated
+HLSL pipeline.
+
+### Command coverage
+
+The adapter now validates:
+
+- `Create`, exact-size `Upload`, `Draw`, `DrawBatch`, `Barrier`, `Destroy`,
+  `Present`;
+- duplicate/unknown/destroyed token rejection;
+- exact buffer and per-mip texture byte counts (RGBA8 and BC1);
+- complete verified mip chains before a draw;
+- index capacity, descriptor-kind and draw-limit checks;
+- barrier before-state/current-state ordering (a declaration, not a replayed
+  legacy barrier);
+- multiple draws in one submission, each independently validated.
+
+The fixture declares vertex/index/ShaderResource states with five barriers and
+submits a two-draw batch (RGBA8 then BC1) plus a reused-generation draw. It does **not** implement title PSO creation, root constants,
+descriptor tables, GPU-to-GPU copies, compute dispatch or indirect draws.
+
+### Generation-safe identity
+
+A `TitleResourceId` is `{ address, generation }`, not a bare address. Destroying
+an identity invalidates that exact token. Reusing the address requires
+`id.next()`; the old token remains rejected while the new token can be created
+and drawn. `ResourceTable` is keyed by the full token and a unit test proves the
+old generation cannot resolve after reuse. The registry's own generation
+remains the stale-handle authority.
+
+### Native controller and audio
+
+`victory-reborn-platform` contains:
+
+- `XInputController`: bounded slot 0..3, XInput state polling, button/stick/
+  trigger mapping into the runtime `ControllerFrame`; no controller is
+  synthesised when the probe fails.
+- `WaveOutAudioSink`: winmm 16-bit PCM device output, format validation,
+  prepared-header ownership, completion waiting, and safe close/leak-on-timeout
+  behavior. It owns the device handle and sample buffer.
+
+The smoke probes XInput slot 0 (this machine reported a zero-state device on
+slot 0) and opens the native audio device (two devices reported). It submits one
+silent 480-sample frame and verifies the native path opened. This is not title
+audio: there is no mixer, sample-clock synchronization or title audio
+submission, and the zero-state pad did not validate button mapping on hardware.
+
 ## Legacy reference audit
 
-| Interface | Reusable from the legacy source | Must be rewritten in Reborn |
+| Interface | Reusable from the legacy source | Rewritten in Reborn |
 |---|---|---|
-| Guest memory | Guest-address semantics, host-memory reads, read-only resource descriptions, page/range concepts from `victory-loader` and `victory-hle` | The authorised title mapping provider, sparse/page backing, bounds policy and adapter that exposes only declared ranges; no second allocation |
-| Command translation | D3D12.X call ordering, descriptor/barrier semantics, draw/copy/present state machine from `victory-gpu` list/resource/queue modules | Capture at the title API boundary into typed Reborn commands; do not replay host D3D12 methods or retain legacy command lists |
-| Resource descriptions | DXGI format numbers, texture dimensions/mips/array/sample fields and buffer classes from `victory-formats`/legacy resources | BCn, array/cube/depth/planar formats, detiling/swizzle, format reinterpretation, mip and subresource rules; current Reborn only accepts RGBA8 UNORM 2D |
-| Resource lifetime | Fence serials, resource ownership, retirement-after-reader concepts | Single-owner registry records, transfer claims, publication gates and fence-safe retirement; legacy twin/host copies are not reusable |
-| Shader containers | DXBC header/part table, `DXIL`/`ACCC`/`SHDR` identification, root/resource metadata concepts from `victory-shader` | GFX10/DXIL to host shader translation, resource binding mapping, pipeline-root layout and shader cache integration |
-| Pipelines/descriptors | Root-parameter types, sampler/resource ranges, PSO/cache concepts | Bindless/tiered descriptor heaps, material pipeline layout, async promotion and Reborn pipeline ownership |
-| Synchronization/queues | Fence ordering and queue-role concepts | Nonblocking COPY admission, bounded in-flight work, no synchronous submission in the title path; compute queue and title ordering remain |
-| Loader/build identity | PE preparation, import resolution, build-hash lookup concepts from `victory-loader`/`victory-game` | Wiring an authorised title loader to Reborn; `KNOWN_BUILDS` is empty and no title image is present |
-| Controller | Legacy input concepts and button mapping | A real XInput/raw-input/title backend; current fixture uses `SyntheticController` only |
-| Audio | Legacy audio endpoint concepts | A real device graph, mixing, sample-clock synchronization and title submission; current fixture uses `NullAudioSink` only |
-| Presentation | Native swap-chain and fence/present ordering | Title presentation policy, HDR/frame-generation pairing, history/motion vectors and the hidden-window verification limitation |
-
-## Implemented interfaces
-
-### Guest mapping
-
-`GuestRange` is read through the `GuestMemory` trait, copies only its declared
-bytes, rejects empty/unmapped/oversized ranges and never holds a borrowed slice
-across registry or queue work. The fixture maps 460 bytes of generated vertex,
-index and mip payloads.
-
-### Command translation
-
-`TitleCommand` and `TranslatedCommand` cover create, upload, draw, destroy and
-present. The translator rejects duplicate IDs, unknown IDs, destroyed IDs,
-wrong descriptor kinds, invalid mips, empty guest ranges and excessive draws.
-It does not accept a title command without a live Reborn identity.
-
-### Resource formats
-
-The adapter maps a title texture descriptor to Reborn's `Texture2d` only when it
-is a single-sample, non-array RGBA8 2D texture. BC1/BC3/BC7, BGRA, float, depth
-and unknown formats are rejected before registry creation. This is intentionally
-narrower than the legacy format table; accepting a format without a real upload
-and render path would be a correctness bug.
-
-### Shader containers
-
-`parse_dxbc` independently checks the DXBC signature, declared total size,
-part table, part bounds and digest, and identifies `DXIL`, `ACCC`, `SHDR` and
-`SHEX` parts. It does not translate code. The fixture compiled the Reborn
-pixel shader with `D3DCompile`; its 520-byte container has five parts and is
-identified as a container. A title DXIL/native program still needs the real
-translation path.
-
-### Resource lifetimes
-
-`ResourceTable` has one row per live title ID, each holding exactly one
-`ResourceHandle`. The fixture creates three identities, uploads three resources
-through verified COPY submissions, draws, destroys the index buffer only after
-the draw's graphics fence, reclaims its 12 bytes, and confirms that the
-translator refuses a later draw referencing the destroyed ID. There are no
-legacy twin allocations or duplicate registrations.
+| Guest memory | Guest-address semantics, host-memory reads, read-only resource descriptions from `victory-loader`/`victory-hle` | Authorised title mapping, sparse/page backing, bounds policy; no second allocation |
+| Command translation | D3D12.X call ordering, descriptor/barrier semantics, draw/copy/present state machine from `victory-gpu` | Capture at the title API boundary into typed Reborn commands; no legacy command-list replay |
+| Resource descriptions | DXGI format numbers, dimensions/mips/array/sample fields, layout/detile concepts from `victory-formats` | Native RGBA8/BC1 upload and sampling; BC3/BC7/array/depth/planar/detiling still absent |
+| Resource lifetime | Fence serials, ownership and retirement-after-reader concepts | Generation-bearing title tokens, single-owner registry records, transfer claims, publication gates |
+| Shader containers | **Reused as a pure library**: `victory-shader` parses DXBC/Xbox extras and lowers GFX10/LLVM to host DXIL | Title-facing result type and validation; host PSO/root binding consumption is still missing |
+| Pipelines/descriptors | Root-parameter types, sampler/resource ranges, PSO/cache concepts | Bindless/tiered heaps, material pipeline layout, title PSO promotion |
+| Queues/fences | Fence ordering and queue-role concepts | Nonblocking COPY admission, bounded in-flight work, unified registry ownership |
+| Loader/build identity | PE preparation, import resolution, build-hash lookup from `victory-loader`/`victory-game` | Wiring an authorised title loader; `KNOWN_BUILDS` is empty and no title image exists |
+| Controller | `victory-hle::modules::gameinput` contains real XInput/keyboard/mouse handling | A small native XInput boundary; no title action mapping or HID/PS5 support |
+| Audio | `victory-hle::modules::audio` contains substantial WASAPI/audio-coprocessor work | A native winmm output sink; no title mixer/sample clock |
+| Presentation | Native swap-chain and fence/present ordering | Title presentation policy, HDR/frame-generation pairing and displayed-60 validation |
 
 ## Validation
 
-- Adapter unit tests: 15 passed (`cargo test -p victory-reborn-title-adapter`).
-- Runtime-harness tests: 60 passed, including 10 repeated runs.
+- Workspace: **195 tests passed** (`cargo test --workspace --all-targets`):
+  6 app, 16 core, 20 d3d12, 18 gpu, 46 memory, 2 platform, 60 runtime,
+  27 title-adapter.
+- Adapter tests cover format gating, exact uploads, DXBC bounds/overlap,
+  command state, full mip readiness, index capacity, batch/barrier validation,
+  generation reuse and synthetic console translation.
+- Platform tests cover invalid audio formats and out-of-range controller slots.
 - Generated GPU fixture:
-  - 520-byte shader container, five parts, `kind=container`;
-  - 460 guest bytes mapped;
-  - three title identities → three registry handles;
-  - four verified texture mips plus vertex/index uploads;
-  - one 1920×1080 Reborn draw, marker `[255, 0, 255, 255]`, 16,320 non-black
-    coverage samples, 355 unique colours;
-  - index destroyed/reclaimed after the graphics fence, then a later draw was
-    rejected before binding;
-  - two live resources remained after destruction, with zero duplicate title
-    allocations.
-- The existing runtime harness remains validated at 3,000 frames, 1080p,
-  29.707 FPS presented, P99 34.342 ms, zero frames over 40 ms.
+  - 516 guest bytes mapped (RGBA8 and BC1 payloads);
+  - 520-byte host DXBC container parsed, five parts;
+  - 1,276-byte translated console DXIL;
+  - BC1 accepted, BC3 rejected;
+  - four initial title identities → four registry handles, plus a fifth
+    reused-generation handle;
+  - RGBA8 340-byte and BC1 56-byte complete mip chains verified by COPY
+    readback;
+  - five barrier declarations and three draws; two distinct texture binds
+    (RGBA8 and BC1) in the initial batch; 16,320 non-black samples, 335 unique
+    colours, magenta marker;
+  - index reclaimed after the graphics fence, same-generation recreation
+    rejected; the new-generation token was registered, uploaded, barrier-
+    declared and drawn through the real table/registry/renderer;
+  - native XInput reported a zero-state device; native waveOut opened and
+    accepted one silent frame;
+  - three live registry resources and zero legacy duplicate allocations.
+- Runtime harness re-run on the final binary: 3,000 frames at 1080p,
+  29.709 FPS presented, avg 33.655 ms, P99 34.264 ms, P99.9 39.830 ms, max
+  41.416 ms, **2 frames over 40 ms**, 0 over 50 ms, 0 gate-blocked frames.
+  This corrects the earlier 0-over-40 claim; the presented path remains
+  DWM-limited near 30 Hz.
 
-Raw adapter log: `D:/VIctory-Reborn-evidence/2026-11-30-runtime/title-adapter-smoke.log`.
+Raw logs: `D:/VIctory-Reborn-evidence/2026-11-30-runtime/title-adapter-smoke.log`
+and `runtime-1080p-30fps-3000-final.log`.
 
 ## What remains before an authorised title-screen smoke test
 
@@ -101,18 +159,18 @@ Raw adapter log: `D:/VIctory-Reborn-evidence/2026-11-30-runtime/title-adapter-sm
    none are present and `KNOWN_BUILDS` is empty.
 2. A real guest-memory provider over the title's authorised mapping and page
    ownership, replacing the generated map.
-3. A real command capture adapter at the title's D3D12.X boundary, with
-   resource creation/destruction and command ordering connected to Reborn.
-4. BCn/array/depth/planar/detiling texture support and title upload layouts;
-   the current backend accepts only RGBA8 2D.
-5. GFX10/DXIL shader translation, root-signature/resource binding mapping and
-   pipeline/PSO promotion.
-6. A title loader/HLE integration path and startup/menu presentation; Reborn
-   currently has no title launch route.
-7. Real controller and audio backends with a shared clock.
+3. A real command-capture adapter at the title's D3D12.X boundary, including
+   resource creation/destruction, PSO/root state, copies, compute/indirect work
+   and command ordering.
+4. BC3/BC7/array/depth/planar/detiling support and title upload layouts; only
+   RGBA8 and BC1 are native now.
+5. A title pipeline builder that consumes translated DXIL and maps root
+   signatures/descriptors to Reborn's bindless material path.
+6. A title loader/HLE integration path and startup/menu presentation.
+7. Real title controller mapping and audio mixing/clock synchronization; native
+   device boundaries exist but are not wired into a title session.
 8. Frame-generation pairing (colour, depth, motion vectors, history) and
-   presentation validation; it is presently unavailable.
+   presentation validation.
 
-The first in-game milestone should be a title-screen smoke test, not gameplay.
-It cannot be honestly scheduled until items 1–3 at minimum are supplied; the
-generated adapter fixture is ready to serve as the validation harness.
+The generated fixture is ready to serve as the validation harness. The first
+in-game milestone should be a title-screen smoke test, not gameplay.

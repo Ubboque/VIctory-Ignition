@@ -8,11 +8,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use victory_reborn_core::resource::Texture2d;
+use victory_reborn_core::resource::{Texture2d, TextureFormat};
 use victory_reborn_core::{BackingId, Bytes, Generation};
 use victory_reborn_memory::{BackingProvider, BackingStats, MemoryError};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 
 use crate::{HeapKind, PlacedBuffer, create_buffer_heap};
 
@@ -43,7 +45,10 @@ pub(crate) fn texture_desc(texture: Texture2d) -> D3D12_RESOURCE_DESC {
         Height: texture.height,
         DepthOrArraySize: 1,
         MipLevels: texture.mip_levels as u16,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: match texture.format {
+            TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+            TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+        },
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,

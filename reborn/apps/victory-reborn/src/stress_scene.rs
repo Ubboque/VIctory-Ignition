@@ -272,12 +272,13 @@ pub(crate) fn texture_shape(index: usize) -> Texture2d {
         width,
         height: width,
         mip_levels: width.ilog2() + 1,
+        format: victory_reborn_core::resource::TextureFormat::Rgba8Unorm,
     }
 }
 
 pub(crate) fn texture_mip_bytes(index: usize, mip: u32, shape: Texture2d) -> Vec<u8> {
     let (width, height) = shape.dimensions(mip).expect("valid mip");
-    let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+    let mut bytes = Vec::with_capacity(shape.mip_bytes(mip).expect("bounded mip") as usize);
     for y in 0..height {
         for x in 0..width {
             let seed = index as u32;

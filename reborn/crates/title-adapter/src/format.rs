@@ -1,11 +1,11 @@
 //! Title-facing resource descriptions and the conservative Reborn format map.
 //!
 //! The legacy console runtime describes textures with DXGI-format numbers,
-//! dimensions, mip count, array size and swizzle. Reborn currently renders
-//! RGBA8 UNORM 2D textures only. Descriptions outside that supported subset are
+//! dimensions, mip count, array size and swizzle. Reborn currently has native
+//! RGBA8 UNORM and BC1 UNORM 2D paths. Descriptions outside that subset are
 //! rejected at the adapter boundary instead of being silently reinterpreted.
 
-use victory_reborn_core::resource::Texture2d;
+use victory_reborn_core::resource::{Texture2d, TextureFormat};
 
 use crate::error::AdapterError;
 
@@ -56,10 +56,14 @@ impl TitleFormat {
         }
     }
 
-    /// This is deliberately narrower than the legacy texture layout support.
-    /// Reborn's current sampled-texture upload path accepts RGBA8 UNORM only.
-    pub const fn accepted_as_rgba8(self) -> bool {
-        matches!(self, Self::Rgba8Unorm)
+    /// Formats with a real typed upload and sample path. BC1 is native block
+    /// data; other compressed formats are not silently decoded or relabelled.
+    pub const fn reborn_format(self) -> Option<TextureFormat> {
+        match self {
+            Self::Rgba8Unorm => Some(TextureFormat::Rgba8Unorm),
+            Self::Bc1Unorm => Some(TextureFormat::Bc1Unorm),
+            _ => None,
+        }
     }
 }
 
@@ -105,9 +109,10 @@ impl TitleTextureDesc {
                 "multisampled title textures are not supported",
             ));
         }
-        if !self.format.accepted_as_rgba8() {
-            return Err(AdapterError::UnsupportedFormat(self.format.dxgi()));
-        }
+        let format = self
+            .format
+            .reborn_format()
+            .ok_or(AdapterError::UnsupportedFormat(self.format.dxgi()))?;
         if self.width > 4096
             || self.height > 4096
             || self.width.max(self.height).max(1).leading_zeros() == 0
@@ -125,6 +130,7 @@ impl TitleTextureDesc {
             width: self.width,
             height: self.height,
             mip_levels: mips,
+            format,
         };
         if !shape.validate() {
             return Err(AdapterError::InvalidDescriptor(
@@ -177,8 +183,30 @@ impl TitleResourceDesc {
     }
 }
 
+/// A title resource token, not a bare address. A title may reuse a guest
+/// address after retirement; the generation makes an old token stale even when
+/// the address is live again.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct TitleResourceId(pub u64);
+pub struct TitleResourceId {
+    pub address: u64,
+    pub generation: u32,
+}
+
+impl TitleResourceId {
+    pub const fn new(address: u64) -> Self {
+        Self {
+            address,
+            generation: 0,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        Self {
+            address: self.address,
+            generation: self.generation.saturating_add(1),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -203,7 +231,8 @@ mod tests {
             Texture2d {
                 width: 64,
                 height: 32,
-                mip_levels: 7
+                mip_levels: 7,
+                format: TextureFormat::Rgba8Unorm
             }
         );
         assert_eq!(
@@ -216,9 +245,13 @@ mod tests {
 
     #[test]
     fn unsupported_formats_and_arrays_fail_closed() {
+        let bc1 = texture(TitleFormat::Bc1Unorm).validate().unwrap();
+        assert_eq!(bc1.format, TextureFormat::Bc1Unorm);
+        // 64x32 down to 1x1: 1024+256+64+16+8+8+8 block bytes.
+        assert_eq!(bc1.logical_bytes(), Some(1384));
         for format in [
             TitleFormat::Bgra8Unorm,
-            TitleFormat::Bc1Unorm,
+            TitleFormat::Bc3Unorm,
             TitleFormat::Bc7Unorm,
             TitleFormat::Rgba16Float,
             TitleFormat::D32Float,

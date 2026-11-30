@@ -257,9 +257,10 @@ impl TransferQueue {
                 .texture
                 .ok_or_else(|| error("mip requires typed texture"))?;
             let (width, height) = shape.dimensions(mip).ok_or_else(|| error("invalid mip"))?;
-            if request.bytes.len() as u64 != u64::from(width) * u64::from(height) * 4
-                || record.initialized_mips & (1 << mip) != 0
-            {
+            let expected = shape
+                .mip_bytes(mip)
+                .ok_or_else(|| error("invalid mip size"))?;
+            if request.bytes.len() as u64 != expected || record.initialized_mips & (1 << mip) != 0 {
                 return Err(error(
                     "mip size mismatch or immutable mip already initialized",
                 ));
@@ -288,10 +289,18 @@ impl TransferQueue {
             let end = offset
                 .checked_add(total)
                 .ok_or_else(|| error("texture footprint overflow"))?;
+            let expected_rows = shape
+                .format
+                .block_rows(height)
+                .ok_or_else(|| error("texture block rows overflow"))?;
+            let expected_row_bytes = shape
+                .format
+                .row_bytes(width)
+                .ok_or_else(|| error("texture block row bytes overflow"))?;
             if total == 0
                 || footprint.Offset != offset
-                || rows != height
-                || row_bytes != u64::from(width) * 4
+                || rows != expected_rows
+                || row_bytes != expected_row_bytes
             {
                 return Err(error("invalid texture footprint"));
             }

@@ -18,12 +18,16 @@
 
 pub mod command;
 pub mod error;
+pub mod fixture;
 pub mod format;
 pub mod guest;
 pub mod resources;
 pub mod shader;
+pub mod shader_translate;
 
-pub use command::{CommandTranslator, TitleCommand, TranslatedCommand};
+pub use command::{
+    CommandTranslator, TitleCommand, TitleDraw, TitleResourceState, TranslatedCommand,
+};
 pub use error::AdapterError;
 pub use format::{
     BufferUsage, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM,
@@ -34,3 +38,4 @@ pub use format::{
 pub use guest::GuestRange;
 pub use resources::{ResourceEntry, ResourceTable};
 pub use shader::{ShaderContainer, ShaderKind, ShaderPart, parse_dxbc};
+pub use shader_translate::{TitleShaderStage, TranslatedTitleShader, translate_title_shader};

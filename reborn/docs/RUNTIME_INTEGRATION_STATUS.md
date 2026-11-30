@@ -23,15 +23,15 @@ adapter must use:
 | Interface | State in this checkpoint | Evidence / limitation |
 |---|---|---|
 | Guest memory | Implemented as a portable `GuestMemory` trait and bounded `GuestMemoryMap`; fixture validates a 16-byte command ingress | Synthetic mapping only; the title's authorised memory mapping is absent |
-| Graphics command translation | Synthetic adapter and guest command record only | The real D3D12.X/console packet-to-host translator is not wired; the legacy `victory-gpu` implementation was not modified |
+| Graphics command translation | Typed create/upload/barrier/draw-batch/destroy/present stream; actual console shader translation through pure `victory-shader` | The real D3D12.X capture/PSO/root/copy/compute/indirect adapter is not wired; the legacy GPU backend was not modified |
 | Resource create/destroy | Registry declarations, verified buffers/textures, texture retirement and reclaim | Tests cover retirement; real title resource lifetimes remain unimplemented |
 | Descriptors/bindless | Two fixed SRV slots used by the stress path | No bindless/tiered descriptor heap for a title material system |
-| Shader translation/pipelines | Generated HLSL compiled by `D3DCompile`; one canonical runtime pipeline | No title DXBC/GFX10 translation in this path; no asynchronous shader promotion in the fixture |
-| Texture/geometry upload | COPY queue, complete mip chains, readback verification, progressive preload | Only generated 32x32/64x64 fixtures, not title formats, BCn, array/cube maps or detiling |
+| Shader translation/pipelines | Generated HLSL for the runtime pipeline; synthetic console VS translated to 1,276 B host DXIL; PC-only DXBC rejected | Emitted title DXIL is not yet consumed by a PSO/root-signature builder; no asynchronous title pipeline promotion |
+| Texture/geometry upload | COPY queue, complete mip chains, readback verification, progressive preload; native RGBA8 and BC1 typed textures | Only generated fixtures; BC3/BC7, array/cube, depth, planar and detiling remain absent |
 | Sync/queue ordering | Graphics + COPY queues, per-resource claims, fence completion before publication/retirement | No separate compute queue; no title synchronization topology |
 | Swap chain | Native 1920x1080 and 2560x1440 targets with D32 depth | Hidden-window DWM limits the presented path to about 30 Hz |
-| Audio | `AudioSink` boundary and `NullAudioSink`; 480 samples every 30 frames | Silent sink only; no device graph, mixing, clock sync or title audio |
-| Controller | `ControllerSource` boundary and deterministic synthetic controller | No XInput/raw-input/title controller backend; menu only changes fixture state |
+| Audio | `AudioSink` boundary, synthetic runtime sink, native winmm `WaveOutAudioSink` (opens device, one silent frame in adapter smoke) | Runtime harness still uses the silent sink; no title mixer, clock sync or title audio |
+| Controller | `ControllerSource` boundary, synthetic controller, native XInput boundary | Slot 0 reported a zero-state device; no button-mapping validation, title action mapping or HID/PS5 support |
 | Readiness | Required/pending/ready/failed/retired set; fixture refuses to draw on a missing requirement | Tests cover failure, speculative resources and retirement |
 | Frame generation | **Unavailable** | No paired motion vectors, depth, colour or presentation history; no Streamline/FSR integration |
 | Menus/loading UI | **Unavailable** | The fixture only reports menu state and a readiness gate; it does not draw UI |
@@ -62,7 +62,7 @@ verified asset upload and readiness.
 
 | Workload | Frames | Presented FPS | Avg ms | P99 ms | P99.9 ms | Max ms | >40 ms | >50 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1080p, 128 objects, 30 Hz | 3,000 | 29.707 | 33.657 | 34.342 | 36.355 | 37.922 | 0 | 0 |
+| 1080p, 128 objects, 30 Hz | 3,000 | 29.709 | 33.655 | 34.264 | 39.830 | 41.416 | 2 | 0 |
 | 1080p, 512 objects, 30 Hz | 1,200 | 29.708 | 33.655 | 34.230 | 35.959 | 39.459 | 0 | 0 |
 | 1440p, 256 objects, 30 Hz | 1,200 | 29.716 | 33.647 | 34.192 | 34.868 | 35.299 | 0 | 0 |
 | 1080p, 512 objects, uncapped no-present | 1,000 | 523.756 | 1.909 | 2.566 | 3.497 | 3.497 | 0 | 0 |
@@ -78,7 +78,7 @@ displayed FPS result.
 
 | Workload | OS peak commit | OS peak WS | Peak dedicated VRAM | Peak shared GPU | 10 GiB headroom |
 |---|---:|---:|---:|---:|---:|
-| 1080p, 128, 3,000 | 397,705,216 B | 364,707,840 B | 61,542,400 B | 301,760,512 B | 9,602,294,784 B |
+| 1080p, 128, 3,000 | 396,521,472 B | 367,259,648 B | 61,542,400 B | 301,760,512 B | 9,603,478,528 B |
 | 1080p, 512, 1,200 | 398,061,568 B | 364,847,104 B | 61,542,400 B | 301,760,512 B | 9,601,938,432 B |
 | 1440p, 256, 1,200 | 403,755,008 B | 364,666,880 B | 96,145,408 B | 301,760,512 B | 9,596,244,992 B |
 | 1080p, 512, no-present | 394,633,216 B | 362,213,376 B | 61,280,256 B | 301,146,112 B | 9,605,366,784 B |
@@ -96,7 +96,9 @@ Proven:
   3,000 interactive-loop frames, changes generated environments, retires an old
   texture without a live-reference bypass, and keeps P99 under 40 ms at both
   tested resolutions;
-- no measured frame exceeded 50 ms and no readiness gate was bypassed;
+- no measured frame exceeded 50 ms and no readiness gate was bypassed; the
+  final 3,000-frame run had 2 frames over 40 ms (max 41.416 ms), so the earlier
+  zero-over-40 claim is superseded;
 - every rendered frame passed the marker and non-black/colour-diversity oracle.
 
 Not proven, and not claimable from this checkpoint:
@@ -118,8 +120,9 @@ Present) also does not establish a displayed 60 FPS result.
    translation, title resource lifetimes and shader containers.
 2. Supply authorised title content for geometry, BCn/array textures, materials,
    world streaming and interiors.
-3. Add XInput/raw input and a real audio device graph with a shared presentation
-   clock.
+3. Wire the native XInput/winmm boundaries into a title session with action
+   mapping, mixing and a shared presentation clock; hardware pad validation is
+   still absent.
 4. Add menu/loading UI and actual scene-transition policy.
 5. Add bindless/tiered descriptors and asynchronous shader/pipeline promotion to
    the runtime path, not only the benchmark.

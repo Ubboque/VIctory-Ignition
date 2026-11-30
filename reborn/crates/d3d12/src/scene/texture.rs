@@ -33,7 +33,7 @@ impl SceneRenderer {
         let (width, height) = shape
             .dimensions(mip)
             .ok_or_else(|| error("invalid mip level"))?;
-        if pixels.len() as u64 != u64::from(width) * u64::from(height) * 4
+        if pixels.len() as u64 != shape.mip_bytes(mip).expect("validated mip")
             || record.backing_owner.is_some()
         {
             return Err(error("texture upload must match owner mip dimensions"));
@@ -69,7 +69,9 @@ impl SceneRenderer {
                     Some(&mut total),
                 );
             }
-            if total > self.capacity || row_bytes != u64::from(width) * 4 || rows != height {
+            let expected_rows = shape.format.block_rows(height).expect("bounded height");
+            let expected_row_bytes = shape.format.row_bytes(width).expect("bounded width");
+            if total > self.capacity || row_bytes != expected_row_bytes || rows != expected_rows {
                 return Err(error(
                     "texture footprint exceeds staging or mismatches shape",
                 ));
@@ -87,7 +89,7 @@ impl SceneRenderer {
                 upload_buffer
                     .Map(0, None, Some(&mut mapped))
                     .map_err(error)?;
-                for row in 0..height as usize {
+                for row in 0..expected_rows as usize {
                     std::ptr::copy_nonoverlapping(
                         pixels.as_ptr().add(row * row_bytes as usize),
                         mapped.cast::<u8>().add(
@@ -237,7 +239,14 @@ impl SceneRenderer {
                 o.device.CreateShaderResourceView(
                     &resource,
                     Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Format: match shape.format {
+                            victory_reborn_core::resource::TextureFormat::Rgba8Unorm => {
+                                DXGI_FORMAT_R8G8B8A8_UNORM
+                            }
+                            victory_reborn_core::resource::TextureFormat::Bc1Unorm => {
+                                DXGI_FORMAT_BC1_UNORM
+                            }
+                        },
                         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {

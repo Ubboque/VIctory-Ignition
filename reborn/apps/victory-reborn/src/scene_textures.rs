@@ -1,7 +1,10 @@
 //! Generated immutable material assets. Stores handles and counters, never a
 //! second backing/authority registry or permanent CPU copies of textures.
 use crate::scene::TEXTURE_BASE;
-use victory_reborn_core::{FrameId, ResourceId, resource::Texture2d};
+use victory_reborn_core::{
+    FrameId, ResourceId,
+    resource::{Texture2d, TextureFormat},
+};
 use victory_reborn_d3d12::{
     D3dBackingProvider,
     transfer::{TransferQueue, TransferRequest},
@@ -12,6 +15,7 @@ pub const SHAPE: Texture2d = Texture2d {
     width: 128,
     height: 128,
     mip_levels: 8,
+    format: TextureFormat::Rgba8Unorm,
 };
 pub const SHADER: &str = r#"
 Texture2D<float4> albedo : register(t0);
@@ -47,7 +51,7 @@ fn shareable(mask: u32) -> bool {
 
 fn pixels(zone: usize, mip: u32) -> Vec<u8> {
     let (width, height) = SHAPE.dimensions(mip).expect("valid generated mip");
-    let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+    let mut bytes = Vec::with_capacity(SHAPE.mip_bytes(mip).expect("bounded mip") as usize);
     for y in 0..height {
         for x in 0..width {
             bytes.extend_from_slice(&texel(zone, mip, x, y));
