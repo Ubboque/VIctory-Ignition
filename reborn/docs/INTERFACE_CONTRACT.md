@@ -345,3 +345,44 @@ production behavior.
 - These additions do not relax any earlier ownership, lock-order, reclamation,
   no-game, or evidence-class requirements. The remaining full GPU-idle and
   game/FG-display measurement requirements are explicitly unfinished.
+
+## 10. Integrated native mesh renderer (CP31)
+
+- `SceneRenderer` is a stateful D3D12 boundary, not a second resource registry.
+  Geometry is declared/materialised only through `UnifiedRegistry`; command
+  references are acquired before physical resources are obtained. One renderer
+  owns one graphics queue/fence domain, allocator/list, native shader pipeline,
+  bounded upload/verification buffers, pixel readback, RTVs and back-buffer COM
+  references. Other queues must not reuse its registry queue identity.
+- Upload completion requires a real producing-fence observation plus complete
+  byte-for-byte mapped readback before `complete_upload()`. A draw records a
+  read-only producing fence through `submit_gpu_read()`, which preserves content
+  authority. Read fences block reclamation and only their own queue completes
+  them. No registry/descriptor/submission lock is held during either wait.
+- Shared views may not be withdrawn while descriptor, command, child-view or
+  GPU-fence dependencies remain. The backing owner retains its view reference
+  until safe withdrawal. Renderer bindings currently support only full-size,
+  zero-offset immutable vertex assets; unsupported subrange bindings fail.
+- Generated scene zone pairs may share an explicit view of one immutable asset
+  by known asset identity. This is not automatic content deduplication between
+  independently committed GPU resources. That operation continues to require
+  the provider's byte-equality proof; the D3D12 provider still fails it closed.
+- A new resource generation resets old stream prediction/claim history. An
+  expired stride no longer pins a resource indefinitely after the idle period;
+  active prediction claims still prevent deload. Planner deloads remain only
+  candidates for registry claim/finalize or dependency-checked view withdrawal.
+- Every accepted Prefetch can drive a real bounded upload before use. Required
+  geometry that cannot fit the local resource cap or the measured DXGI budget
+  after reserves fails; a missing resource is never silently replaced.
+- The application composes streaming, registry, real shader/buffer bindings,
+  drawing, pixel verification, native presentation and FrameLoop settlement.
+  First previous-frame timing is unavailable and excluded, rather than filled
+  from a nominal cap. Native histories remain bounded and FG policy is disabled
+  for this native-only path. Device-wide idle/displayed-FPS gates stay absent.
+- Native HLSL compilation is not Xbox shader translation. Texture descriptors,
+  general scene assets, asynchronous multi-frame scheduling, upscaling and real
+  Streamline/FSR integration remain separate work. No game launch is implied.
+- Failed in-flight work retains its bounded D3D12 object capsule until process
+  exit when completion cannot be proven. It cannot release/reuse those objects
+  as successful work. Hardware timeout/device-removal injection is not yet a
+  validated recovery scenario; the application stops on an error.

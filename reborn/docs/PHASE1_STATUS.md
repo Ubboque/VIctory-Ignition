@@ -2027,3 +2027,37 @@ measurements or Project 10GB. See [the complete CP30 machine/evidence report](CP
 for source paths, lifetimes, raw logs, hashes, measured/derived values, confidence
 and outstanding requirements. No push, game launch, deploy, legacy change or
 existing-release-executable replacement occurred.
+
+## Checkpoint 31 — integrated native renderer and streaming lifecycle
+
+Verified `D:\VIctory-NVIDIA-main\VIctory-NVIDIA-main`, branch
+`rebuild-from-scratch`, HEAD `0f6644b459a438207962aaae2947eb950d5cd2e3`
+before this local checkpoint. Added the actual `--render-scene` application:
+registry-owned mesh backing, prediction-driven GPU uploads with full byte
+verification, shared immutable asset views, native HLSL/pipeline/vertex binding,
+drawing and pixel checks, native Present, and producing-fence FrameLoop
+settlement. This is runtime functionality, not another clear-only telemetry
+probe. Native HLSL is not Xbox shader translation, and FG remains unattached.
+
+Added GPU read fences preserving authority, blocking in-flight view withdrawal,
+prediction expiry and resource-generation reset. One reusable pipeline,
+allocator/list and bounded transfer buffers replace per-frame setup. First
+unavailable timing is excluded, and all unavailable gate fields remain absent.
+
+140 tests and fmt/clippy/whitespace passed. Four final-release runs verified
+5,700 rendered frames, including two equivalent 900-frame grid128 runs, a
+900-frame grid256 run, and 3,000 frames over 99.980 seconds. The latter kept
+registry-owned geometry at a 9 MiB peak while performing 63 uploads, 63 asset
+view bindings and 60 checked reclaims. Those are generated-scene ledger
+observations, not total RAM/VRAM or Project 10GB proof. A separate 24-cycle
+2 MiB CPU-provider test validates general byte-equality sharing/reclamation;
+GPU content deduplication stays fail-closed without its proof.
+
+See [CP31 renderer status](CP31_RENDERER_STATUS.md) and the
+[machine/evidence report](../../memory-investigation/reborn-integrated-scene-cp31.md)
+for exact scope, resource owners, hashes, measured/derived samples and limits.
+Final probe SHA-256:
+`6CDEF7F8F41A7668D374D6547235579ADAF4BCC11D3BEF3BE7EFB6D6DC628534`.
+Raw evidence remains under
+`D:\VIctory-Reborn-evidence\2026-11-30-integrated-scene\validated`.
+No game launch, push, deploy, executable replacement or legacy backend change.

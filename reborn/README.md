@@ -33,9 +33,33 @@ cargo test --workspace --all-targets
 cargo run -p victory-reborn
 ```
 
-## Current checkpoint
+## Current checkpoint: CP31 integrated native renderer
 
-Phase 0 foundation: architecture contract, memory foundation, synchronization
-plan, descriptor generation checks, bounded frame statistics, and gate
-evaluator. No game rendering, no deployed build, and no measured performance
-claim is part of this checkpoint.
+Reborn now has an opt-in generated-scene application that drives actual mesh
+uploads, resource bindings, native shaders, drawing and presentation through
+registry-owned GPU geometry. The same loop connects the streaming planner to
+real transfers, shares immutable mesh assets through explicit registry views,
+retires cold resources with generation checks, and settles native runtime
+frames only after their producing fence completes.
+
+```powershell
+cd reborn
+cargo run --release -p victory-reborn -- --render-scene --frames 900 --grid 128
+```
+
+This uses a hidden 512x512 swap chain and verifies an actual rendered pixel on
+every frame. Each 128x128 mesh has 98,304 vertices (2.25 MiB); `--grid 256` uses
+393,216 vertices (9 MiB). `--frames` is bounded to 1–18,000 and `--grid` to
+8–256. Sixteen zone bindings rotate through eight immutable mesh assets.
+No game files or deployed executable are used. Default tests create no device.
+
+The renderer retains one pipeline and bounded staging/readback buffers across
+frames. Native HLSL is compiled once per renderer instance; it is not Xbox
+shader translation. Current bindings are full-size, zero-offset vertex buffers.
+Asset views reuse a known immutable asset; general GPU content deduplication
+still requires proof and is not claimed as a saving. Frame generation remains
+unattached, and unavailable measurements do not produce a passing gate.
+
+See [the CP31 runtime status](docs/CP31_RENDERER_STATUS.md) and
+[the machine/evidence report](../memory-investigation/reborn-integrated-scene-cp31.md)
+for validation, exact workload scope and outstanding Project 10GB work.

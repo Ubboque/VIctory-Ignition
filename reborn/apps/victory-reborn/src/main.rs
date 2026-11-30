@@ -1,4 +1,7 @@
+#![forbid(unsafe_code)]
+
 mod bench;
+mod scene;
 
 use victory_reborn_core::{config::Preset, hw::HardwareProfile};
 use victory_reborn_gpu::{descriptor::DescriptorTable, sync::SyncPlan};
@@ -9,6 +12,13 @@ use victory_reborn_core::{FenceSerial, FrameId, ResourceId, id::Range64, state::
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--render-scene") {
+        if let Err(error) = scene::run(&args) {
+            eprintln!("scene_result=failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|arg| arg == "--version") {
         println!("victory-reborn phase1");
         return;

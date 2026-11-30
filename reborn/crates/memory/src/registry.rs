@@ -777,6 +777,13 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         if record.backing_owner != Some(owner_id) {
             return Err(MemoryError::NotReclaimable);
         }
+        if record.command_refs > 0
+            || record.descriptor_refs > 0
+            || !record.fences.is_empty()
+            || record.view_refs > 0
+        {
+            return Err(MemoryError::BusyReferences);
+        }
         record.backing = None;
         record.backing_state = BackingState::Unbacked;
         record.backing_owner = None;
@@ -1084,6 +1091,31 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         Self::validate(handle, record)?;
         record.command_refs = record.command_refs.saturating_sub(1);
         record.maybe_reclaimable();
+        Ok(())
+    }
+
+    /// Pins a read-only GPU use to its producing queue without changing content
+    /// authority. The caller completes the fence only after an external wait.
+    pub fn submit_gpu_read(&self, handle: ResourceHandle, fence: Fence) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if record.backing_state != BackingState::Backed {
+            return Err(MemoryError::NotBacked);
+        }
+        if !record.dirty.snapshot().is_empty() {
+            return Err(MemoryError::DirtyPending);
+        }
+        if fence.serial.get() == 0 || fence.serial.get() == u64::MAX {
+            return Err(MemoryError::Backend("invalid read fence serial"));
+        }
+        record.fences.push(fence);
+        record.update_dependency_flags();
         Ok(())
     }
 
@@ -1774,5 +1806,123 @@ mod tests {
                 .claim_reclaim(&PressureController::default(), 8)
                 .is_empty()
         );
+    }
+    #[test]
+    fn in_flight_shared_vertex_views_cannot_be_withdrawn() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let owner = declare(&registry, 910, 4096);
+        let view = declare(&registry, 911, 4096);
+        registry.materialise(owner, FrameId::new(1)).unwrap();
+        registry
+            .publish_view(view, owner, 0, FrameId::new(1))
+            .unwrap();
+        registry
+            .submit_gpu_read(view, Fence::new(QueueId::GRAPHICS, FenceSerial::new(1)))
+            .unwrap();
+        assert_eq!(
+            registry.withdraw_view(view),
+            Err(MemoryError::BusyReferences)
+        );
+        assert_eq!(registry.record(owner).unwrap().view_refs, 1);
+        registry.complete_fence(QueueId::COPY, FenceSerial::new(1));
+        assert_eq!(
+            registry.withdraw_view(view),
+            Err(MemoryError::BusyReferences)
+        );
+        registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(1));
+        registry.withdraw_view(view).unwrap();
+        assert_eq!(registry.record(owner).unwrap().view_refs, 0);
+    }
+
+    #[test]
+    fn repeated_large_content_dedup_and_reclaim_do_not_retain_backing() {
+        const BYTES: u64 = 2 << 20;
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let mut owner = declare(&registry, 912, BYTES);
+        let duplicate = declare(&registry, 913, BYTES);
+        for cycle in 0..24u64 {
+            let frame = FrameId::new(cycle * 256 + 1);
+            registry.materialise(owner, frame).unwrap();
+            registry.materialise(duplicate, frame).unwrap();
+            let payload = vec![cycle as u8; BYTES as usize];
+            for handle in [owner, duplicate] {
+                let (backing, generation) = registry.record(handle).unwrap().backing.unwrap();
+                registry
+                    .backing
+                    .write()
+                    .unwrap()
+                    .write_committed(backing, generation, 0, &payload)
+                    .unwrap();
+            }
+            assert_eq!(registry.ledger(0).committed, BYTES * 2);
+            assert_eq!(
+                registry
+                    .share_identical_backing(duplicate, owner, frame)
+                    .unwrap(),
+                BYTES
+            );
+            assert_eq!(registry.ledger(0).committed, BYTES);
+            registry.withdraw_view(duplicate).unwrap();
+            registry.observe_frame(
+                FrameId::new(frame.get() + 121),
+                &PressureController::default(),
+            );
+            let claim = registry.claim_reclaim(&PressureController::default(), 2)[0];
+            assert_eq!(registry.finalize_reclaim(claim).unwrap(), BYTES);
+            assert!(registry.record(owner).is_err());
+            owner.generation = owner.generation.next();
+            assert_eq!(registry.ledger(0).committed, 0);
+            assert_eq!(registry.with_backing(|p| p.stats().committed).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn read_fences_preserve_authority_and_prevent_early_reclamation() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let h = declare(&registry, 901, 4096);
+        assert_eq!(
+            registry.submit_gpu_read(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(1))),
+            Err(MemoryError::NotBacked)
+        );
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        let authority = registry.record(h).unwrap().authority;
+        registry
+            .submit_gpu_read(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(1)))
+            .unwrap();
+        assert_eq!(registry.record(h).unwrap().authority, authority);
+        registry.observe_frame(FrameId::new(200), &PressureController::default());
+        assert!(
+            registry
+                .claim_reclaim(&PressureController::default(), 8)
+                .is_empty()
+        );
+        registry.complete_fence(QueueId::COPY, FenceSerial::new(100));
+        assert_eq!(registry.record(h).unwrap().fences.len(), 1);
+        registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(1));
+        let claim = registry.claim_reclaim(&PressureController::default(), 8)[0];
+        registry.finalize_reclaim(claim).unwrap();
+        assert!(
+            registry
+                .submit_gpu_read(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(2)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dirty_and_sentinel_reads_fail_without_recording_a_fence() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let h = declare(&registry, 902, 4096);
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        assert!(
+            registry
+                .submit_gpu_read(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(u64::MAX)))
+                .is_err()
+        );
+        registry.mark_dirty(h, Range64::new(0, 32)).unwrap();
+        assert_eq!(
+            registry.submit_gpu_read(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(1))),
+            Err(MemoryError::DirtyPending)
+        );
+        assert!(registry.record(h).unwrap().fences.is_empty());
     }
 }

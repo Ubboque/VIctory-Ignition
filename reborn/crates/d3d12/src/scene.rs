@@ -1,0 +1,629 @@
+//! Stateful native mesh renderer. Registry handles own geometry identity and
+//! lifetime; this boundary owns bounded staging, pipeline and command objects.
+//! No title shader translation or frame generation is implied by native HLSL.
+
+use crate::{D3dBackingProvider, DeviceError, QueueKind, RealCommandQueue, SwapChainProbe};
+use std::{mem::ManuallyDrop, time::Duration};
+use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64};
+use victory_reborn_memory::{ResourceHandle, UnifiedRegistry};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{Common::*, DXGI_PRESENT};
+use windows::core::{Interface, PCSTR, s};
+
+type Registry = UnifiedRegistry<D3dBackingProvider>;
+const WAIT: Duration = Duration::from_secs(10);
+pub const VERTEX_STRIDE: u32 = 24;
+
+fn error(e: impl std::fmt::Display) -> DeviceError {
+    DeviceError::new("scene renderer", e)
+}
+
+fn buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+    kind: D3D12_HEAP_TYPE,
+    state: D3D12_RESOURCE_STATES,
+) -> Result<ID3D12Resource, DeviceError> {
+    let mut resource = None;
+    // SAFETY: local output and valid buffer descriptor.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES {
+                Type: kind,
+                ..Default::default()
+            },
+            D3D12_HEAP_FLAG_NONE,
+            &crate::heap::buffer_desc(bytes),
+            state,
+            None,
+            &mut resource,
+        )
+    }
+    .map_err(error)?;
+    resource.ok_or_else(|| error("null staging buffer"))
+}
+
+fn barrier(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed resource remains retained through fence completion.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+        ..Default::default()
+    }
+}
+
+fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob, DeviceError> {
+    let mut code = None;
+    let mut diagnostics: Option<ID3DBlob> = None;
+    // SAFETY: source and strings remain live; no includes or external files.
+    let result = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            s!("reborn-native-scene"),
+            None,
+            None,
+            entry,
+            profile,
+            0,
+            0,
+            &mut code,
+            Some(&mut diagnostics),
+        )
+    };
+    if let Err(e) = result {
+        let message = diagnostics
+            .map(|blob| unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                ))
+                .into_owned()
+            })
+            .unwrap_or_default();
+        return Err(error(format!("shader compilation: {e}; {message}")));
+    }
+    code.ok_or_else(|| error("shader compiler returned no bytecode"))
+}
+
+struct Objects {
+    queue: RealCommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    command: ID3D12CommandList,
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    _rtvs: ID3D12DescriptorHeap,
+    rtv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    rtv_step: usize,
+    buffers: Vec<ID3D12Resource>,
+    upload: ID3D12Resource,
+    verify: ID3D12Resource,
+    pixel: ID3D12Resource,
+    geometry: Option<ID3D12Resource>,
+}
+
+pub struct SceneRenderer {
+    objects: Option<Objects>,
+    capacity: u64,
+    width: u32,
+    height: u32,
+    serial: u64,
+    in_flight: bool,
+}
+
+impl Drop for SceneRenderer {
+    fn drop(&mut self) {
+        if self.in_flight {
+            // An unproven fence must never release resources the GPU may use.
+            // Quarantine this bounded capsule until process exit on failure.
+            if let Some(objects) = self.objects.take() {
+                std::mem::forget(objects);
+            }
+        }
+    }
+}
+
+impl SceneRenderer {
+    pub fn new(
+        device: &ID3D12Device,
+        queue: RealCommandQueue,
+        swap: &SwapChainProbe,
+        capacity: u64,
+        source: &str,
+    ) -> Result<Self, DeviceError> {
+        if queue.kind() != QueueKind::Graphics || capacity == 0 || capacity > 64 << 20 {
+            return Err(error(
+                "graphics queue and a 1..64 MiB transfer capacity required",
+            ));
+        }
+        let vertex = compile(source, s!("vs_main"), s!("vs_5_1"))?;
+        let pixel_shader = compile(source, s!("ps_main"), s!("ps_5_1"))?;
+        // SAFETY: all descriptors and bytecode remain valid through creation.
+        unsafe {
+            let mut signature = None;
+            D3D12SerializeRootSignature(
+                &D3D12_ROOT_SIGNATURE_DESC {
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+                    ..Default::default()
+                },
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut signature,
+                None,
+            )
+            .map_err(error)?;
+            let signature = signature.ok_or_else(|| error("null root signature blob"))?;
+            let root: ID3D12RootSignature = device
+                .CreateRootSignature(
+                    0,
+                    std::slice::from_raw_parts(
+                        signature.GetBufferPointer().cast::<u8>(),
+                        signature.GetBufferSize(),
+                    ),
+                )
+                .map_err(error)?;
+            let input = [
+                D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: s!("POSITION"),
+                    Format: DXGI_FORMAT_R32G32_FLOAT,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                    ..Default::default()
+                },
+                D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: s!("COLOR"),
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    AlignedByteOffset: 8,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                    ..Default::default()
+                },
+            ];
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: ManuallyDrop::new(Some(root.clone())),
+                VS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vertex.GetBufferPointer(),
+                    BytecodeLength: vertex.GetBufferSize(),
+                },
+                PS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: pixel_shader.GetBufferPointer(),
+                    BytecodeLength: pixel_shader.GetBufferSize(),
+                },
+                InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: input.as_ptr(),
+                    NumElements: input.len() as u32,
+                },
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: false.into(),
+                    StencilEnable: false.into(),
+                    ..Default::default()
+                },
+                SampleMask: u32::MAX,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+                SrcBlend: D3D12_BLEND_ONE,
+                DestBlend: D3D12_BLEND_ZERO,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_ZERO,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                LogicOp: D3D12_LOGIC_OP_NOOP,
+                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                ..Default::default()
+            };
+            let made = device.CreateGraphicsPipelineState(&desc);
+            ManuallyDrop::drop(&mut desc.pRootSignature);
+            let pipeline = made.map_err(error)?;
+            let report = swap.report();
+            let rtvs = device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: report.buffer_count,
+                    ..Default::default()
+                })
+                .map_err(error)?;
+            let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart();
+            let rtv_step =
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let mut buffers = Vec::new();
+            for index in 0..report.buffer_count {
+                let back: ID3D12Resource = swap.swap_chain().GetBuffer(index).map_err(error)?;
+                device.CreateRenderTargetView(
+                    &back,
+                    None,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: rtv_start.ptr + index as usize * rtv_step,
+                    },
+                );
+                buffers.push(back);
+            }
+            let allocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(error)?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .map_err(error)?;
+            list.Close().map_err(error)?;
+            let command = list.cast().map_err(error)?;
+            Ok(Self {
+                objects: Some(Objects {
+                    queue,
+                    allocator,
+                    list,
+                    command,
+                    root,
+                    pipeline,
+                    _rtvs: rtvs,
+                    rtv_start,
+                    rtv_step,
+                    buffers,
+                    upload: buffer(
+                        device,
+                        capacity,
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                    )?,
+                    verify: buffer(
+                        device,
+                        capacity,
+                        D3D12_HEAP_TYPE_READBACK,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )?,
+                    pixel: buffer(
+                        device,
+                        256,
+                        D3D12_HEAP_TYPE_READBACK,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )?,
+                    geometry: None,
+                }),
+                width: report.width,
+                height: report.height,
+                capacity,
+                serial: 0,
+                in_flight: false,
+            })
+        }
+    }
+
+    pub fn next_serial(&self) -> u64 {
+        self.serial + 1
+    }
+
+    fn begin(
+        &mut self,
+        registry: &Registry,
+        handle: ResourceHandle,
+        materialise: Option<FrameId>,
+    ) -> Result<(), DeviceError> {
+        if self.in_flight {
+            return Err(error("previous GPU work has no completion proof"));
+        }
+        registry.bind_command(handle).map_err(error)?;
+        let result = (|| {
+            if let Some(frame) = materialise {
+                registry.materialise(handle, frame).map_err(error)?;
+            }
+            let record = registry.record(handle).map_err(error)?;
+            if record.backing_offset != 0 {
+                return Err(error("subrange vertex views are not implemented"));
+            }
+            let backing = record
+                .backing
+                .ok_or_else(|| error("geometry is not materialised"))?;
+            let target = registry
+                .with_backing(|p| p.resource(backing.0, backing.1).cloned())
+                .map_err(error)?
+                .map_err(error)?;
+            let o = self.objects.as_mut().expect("live renderer");
+            o.geometry = Some(target);
+            unsafe {
+                o.allocator.Reset().map_err(error)?;
+                o.list.Reset(&o.allocator, None).map_err(error)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.release(registry, handle)?;
+        }
+        result
+    }
+
+    fn release(&mut self, registry: &Registry, handle: ResourceHandle) -> Result<(), DeviceError> {
+        self.objects.as_mut().expect("live renderer").geometry = None;
+        registry.unbind_command(handle).map_err(error)
+    }
+
+    fn execute(&mut self, registry: &Registry) -> Result<u64, DeviceError> {
+        let o = self.objects.as_ref().expect("live renderer");
+        unsafe {
+            o.list.Close().map_err(error)?;
+        }
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .filter(|s| *s < u64::MAX)
+            .ok_or_else(|| error("fence serial exhausted"))?;
+        self.in_flight = true;
+        unsafe {
+            o.queue
+                .queue()
+                .ExecuteCommandLists(&[Some(o.command.clone())]);
+        }
+        o.queue.signal(self.serial)?;
+        let wait = o.queue.wait_for(self.serial, WAIT)?;
+        if !wait.is_ready() {
+            return Err(error("scene GPU fence timed out"));
+        }
+        registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(self.serial));
+        self.in_flight = false;
+        Ok(self.serial)
+    }
+
+    pub fn upload(
+        &mut self,
+        registry: &Registry,
+        handle: ResourceHandle,
+        frame: FrameId,
+        bytes: &[u8],
+    ) -> Result<u64, DeviceError> {
+        if bytes.is_empty()
+            || bytes.len() as u64 > self.capacity
+            || registry.record(handle).map_err(error)?.size != bytes.len() as u64
+        {
+            return Err(error(
+                "geometry upload must match resource size and fit staging",
+            ));
+        }
+        self.begin(registry, handle, Some(frame))?;
+        let result = (|| {
+            registry
+                .mark_dirty(handle, Range64::new(0, bytes.len() as u64))
+                .map_err(error)?;
+            let _ranges = registry.take_dirty_for_upload(handle).map_err(error)?;
+            registry
+                .submit_gpu_write(
+                    handle,
+                    Fence::new(QueueId::GRAPHICS, FenceSerial::new(self.next_serial())),
+                )
+                .map_err(error)?;
+            let o = self.objects.as_ref().expect("live renderer");
+            let target = o.geometry.as_ref().expect("pinned geometry");
+            unsafe {
+                let mut mapped = std::ptr::null_mut();
+                o.upload.Map(0, None, Some(&mut mapped)).map_err(error)?;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+                o.upload.Unmap(0, None);
+                o.list.ResourceBarrier(&[barrier(
+                    target,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                o.list
+                    .CopyBufferRegion(target, 0, &o.upload, 0, bytes.len() as u64);
+                o.list.ResourceBarrier(&[barrier(
+                    target,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                o.list
+                    .CopyBufferRegion(&o.verify, 0, target, 0, bytes.len() as u64);
+                o.list.ResourceBarrier(&[barrier(
+                    target,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            let serial = self.execute(registry)?;
+            let o = self.objects.as_ref().expect("live renderer");
+            let identical = unsafe {
+                let mut mapped = std::ptr::null_mut();
+                o.verify.Map(0, None, Some(&mut mapped)).map_err(error)?;
+                let equal = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes.len()) == bytes;
+                o.verify.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                equal
+            };
+            if !identical {
+                return Err(error("GPU geometry readback differs from upload"));
+            }
+            registry.complete_upload(handle, frame).map_err(error)?;
+            Ok(serial)
+        })();
+        if !self.in_flight {
+            self.release(registry, handle)?;
+        }
+        result
+    }
+
+    pub fn draw(
+        &mut self,
+        registry: &Registry,
+        handle: ResourceHandle,
+        swap: &SwapChainProbe,
+        vertices: u32,
+        expected_pixel: [u8; 4],
+    ) -> Result<u64, DeviceError> {
+        let bytes = u64::from(vertices) * u64::from(VERTEX_STRIDE);
+        if vertices == 0
+            || !vertices.is_multiple_of(3)
+            || bytes > registry.record(handle).map_err(error)?.size
+            || bytes > u32::MAX as u64
+        {
+            return Err(error("invalid triangle vertex binding"));
+        }
+        self.begin(registry, handle, None)?;
+        let result = (|| {
+            registry
+                .submit_gpu_read(
+                    handle,
+                    Fence::new(QueueId::GRAPHICS, FenceSerial::new(self.next_serial())),
+                )
+                .map_err(error)?;
+            let o = self.objects.as_ref().expect("live renderer");
+            let target = o.geometry.as_ref().expect("pinned geometry");
+            unsafe {
+                let index = swap.swap_chain().GetCurrentBackBufferIndex() as usize;
+                let back = o
+                    .buffers
+                    .get(index)
+                    .ok_or_else(|| error("swap-chain index out of bounds"))?;
+                let rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: o.rtv_start.ptr + index * o.rtv_step,
+                };
+                o.list.SetGraphicsRootSignature(&o.root);
+                o.list.SetPipelineState(&o.pipeline);
+                o.list.RSSetViewports(&[D3D12_VIEWPORT {
+                    Width: self.width as f32,
+                    Height: self.height as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                o.list.RSSetScissorRects(&[RECT {
+                    left: 0,
+                    top: 0,
+                    right: self.width as i32,
+                    bottom: self.height as i32,
+                }]);
+                o.list.ResourceBarrier(&[
+                    barrier(
+                        target,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                    ),
+                    barrier(
+                        back,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    ),
+                ]);
+                o.list
+                    .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+                o.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                o.list
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                o.list.IASetVertexBuffers(
+                    0,
+                    Some(&[D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: target.GetGPUVirtualAddress(),
+                        SizeInBytes: bytes as u32,
+                        StrideInBytes: VERTEX_STRIDE,
+                    }]),
+                );
+                o.list.DrawInstanced(vertices, 1, 0, 0);
+                o.list.ResourceBarrier(&[
+                    barrier(
+                        target,
+                        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ),
+                    barrier(
+                        back,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                ]);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    ..Default::default()
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&o.pixel),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: 1,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let x = self.width / 2;
+                let y = self.height / 2;
+                o.list.CopyTextureRegion(
+                    &to,
+                    0,
+                    0,
+                    0,
+                    &from,
+                    Some(&D3D12_BOX {
+                        left: x,
+                        top: y,
+                        front: 0,
+                        right: x + 1,
+                        bottom: y + 1,
+                        back: 1,
+                    }),
+                );
+                o.list.ResourceBarrier(&[barrier(
+                    back,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            }
+            let serial = self.execute(registry)?;
+            let o = self.objects.as_ref().expect("live renderer");
+            // No extra fence or wait is inserted before the one native Present.
+            unsafe {
+                swap.swap_chain()
+                    .Present(1, DXGI_PRESENT(0))
+                    .ok()
+                    .map_err(error)?;
+            }
+            let pixel = unsafe {
+                let mut mapped = std::ptr::null_mut();
+                o.pixel.Map(0, None, Some(&mut mapped)).map_err(error)?;
+                let pixel: [u8; 4] = std::slice::from_raw_parts(mapped.cast::<u8>(), 4)
+                    .try_into()
+                    .expect("four pixel bytes");
+                o.pixel.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                pixel
+            };
+            if pixel
+                .iter()
+                .zip(expected_pixel)
+                .any(|(&got, want)| got.abs_diff(want) > 1)
+            {
+                return Err(error(format!(
+                    "rendered center pixel {pixel:?}, expected {expected_pixel:?}"
+                )));
+            }
+            Ok(serial)
+        })();
+        if !self.in_flight {
+            self.release(registry, handle)?;
+        }
+        result
+    }
+}

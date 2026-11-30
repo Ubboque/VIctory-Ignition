@@ -139,6 +139,18 @@ impl StreamPlanner {
         frame: FrameId,
     ) {
         if let Some(entry) = self.history.get_mut(&handle.id) {
+            if entry.handle.generation != handle.generation {
+                *entry = History {
+                    handle,
+                    bytes,
+                    class,
+                    previous: None,
+                    last: frame,
+                    stride: None,
+                    claims: 0,
+                };
+                return;
+            }
             let previous = entry.last;
             let limit = self.policy.lookahead_frames.max(1);
             let stride = match entry.previous {
@@ -269,7 +281,9 @@ impl StreamPlanner {
             .into_iter()
             .filter(|entry| {
                 entry.claims == 0
-                    && entry.stride.is_none()
+                    && entry
+                        .stride
+                        .is_none_or(|stride| entry.last.get().saturating_add(stride) < frame.get())
                     && frame.get().saturating_sub(entry.last.get()) >= self.policy.idle_frames
             })
             .map(|entry| StreamDecision {
@@ -292,7 +306,9 @@ impl StreamPlanner {
             .values()
             .filter(|entry| {
                 entry.claims == 0
-                    && entry.stride.is_none()
+                    && entry
+                        .stride
+                        .is_none_or(|stride| entry.last.get().saturating_add(stride) < frame.get())
                     && frame.get().saturating_sub(entry.last.get()) >= self.policy.idle_frames
             })
             .count();
@@ -419,8 +435,54 @@ mod tests {
         let decisions = planner
             .plan(FrameId::new(20), budget(), local_used)
             .unwrap();
-        assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0].handle.id, idle.id);
-        assert_eq!(decisions[0].action, StreamAction::DeloadCandidate);
+        assert_eq!(decisions.len(), 2);
+        assert!(
+            decisions
+                .iter()
+                .all(|d| d.action == StreamAction::DeloadCandidate)
+        );
+        assert!(decisions.iter().any(|d| d.handle.id == idle.id));
+        assert!(decisions.iter().any(|d| d.handle.id == periodic.id));
+    }
+
+    #[test]
+    fn expired_prediction_can_deload_but_an_active_claim_still_blocks_it() {
+        let mut planner = StreamPlanner::new(policy()).unwrap();
+        let h = handle(90);
+        planner.observe(h, 64, StreamClass::Geometry, FrameId::new(1));
+        planner.observe(h, 64, StreamClass::Geometry, FrameId::new(2));
+        planner.claim(h.id).unwrap();
+        assert!(
+            planner
+                .plan(FrameId::new(20), budget(), 0)
+                .unwrap()
+                .is_empty()
+        );
+        planner.release(h.id).unwrap();
+        assert_eq!(
+            planner.plan(FrameId::new(20), budget(), 0).unwrap()[0].action,
+            StreamAction::DeloadCandidate
+        );
+    }
+
+    #[test]
+    fn a_new_resource_generation_cannot_inherit_a_prediction_or_claim() {
+        let mut planner = StreamPlanner::new(policy()).unwrap();
+        let old = handle(91);
+        planner.observe(old, 64, StreamClass::Geometry, FrameId::new(1));
+        planner.observe(old, 64, StreamClass::Geometry, FrameId::new(2));
+        planner.claim(old.id).unwrap();
+        let current = ResourceHandle {
+            generation: old.generation.next(),
+            ..old
+        };
+        planner.observe(current, 64, StreamClass::Geometry, FrameId::new(3));
+        assert!(
+            planner
+                .plan(FrameId::new(3), budget(), 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(planner.stats(FrameId::new(3)).active_claims, 0);
     }
 }

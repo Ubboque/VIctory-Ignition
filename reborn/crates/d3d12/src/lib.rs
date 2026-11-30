@@ -14,6 +14,7 @@ pub mod heap;
 pub mod integration;
 pub mod present;
 pub mod queue;
+pub mod scene;
 pub mod swapchain;
 pub mod timing;
 pub mod upload;
