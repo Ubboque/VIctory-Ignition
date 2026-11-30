@@ -12,7 +12,7 @@ pub mod ledger;
 pub mod pressure;
 pub mod registry;
 
-pub use backing::{BackingProvider, BackingStats, SyntheticBacking};
+pub use backing::{BackingProvider, BackingStats, PooledBacking, SyntheticBacking};
 pub use dirty::DirtyRanges;
 pub use error::MemoryError;
 pub use ledger::MemoryLedger;

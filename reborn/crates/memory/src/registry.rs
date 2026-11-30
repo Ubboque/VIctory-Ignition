@@ -783,6 +783,15 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         Ok(reclaimed)
     }
 
+    /// Final stage of the bounded reclamation path. It acquires only the
+    /// backing lock and never touches a registry shard or waits on a fence.
+    pub fn reclaim_empty_heaps(&self) -> Bytes {
+        self.backing
+            .write()
+            .expect("allocator poisoned")
+            .reclaim_empty_heaps()
+    }
+
     /// Builds the non-overlapping ledger. `os_committed` must come from a real
     /// process measurement; pass 0 when unavailable.
     pub fn ledger(&self, os_committed: Bytes) -> MemoryLedger {
@@ -815,6 +824,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         let stats = self.backing.read().expect("allocator poisoned").stats();
         ledger.reserved = stats.reserved;
         ledger.committed = stats.committed;
+        ledger.committed_occupied = stats.committed_occupied;
+        ledger.heap_capacity = stats.heap_capacity;
+        ledger.committed_slack = stats.committed_slack;
         ledger.reclaimed = stats.reclaimed;
         ledger.overlap_guard = ledger.duplicate;
         ledger.reconcile(os_committed);
