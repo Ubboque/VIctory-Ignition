@@ -149,7 +149,7 @@ At `d2baf27`, after streaming checkpoint:
   `phase1-stream-bench-v1-repeat.log` (SHA-256
   `9A8D4A8A902F7852E9FFA6CB659E8F92928910A56AA3D0B6A20F96EEA92B7ED3`).
 
-Current uncommitted submission work:
+At `f52a729`, after submission checkpoint:
 
 - `cargo fmt --all` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean.
@@ -200,14 +200,13 @@ Current uncommitted submission work:
 
 ## Next steps
 
-1. Commit the validated submission checkpoint locally.
-2. Continue with the safest independent subsystem work: synthetic present timing
+1. Continue with the safest independent subsystem work: synthetic present timing
    and FG-input separation with explicit native/displayed frame identity.
-3. Then model AutoTune policy without launching the game or changing deployed
+2. Then model AutoTune policy without launching the game or changing deployed
    settings.
-4. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
+3. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
    tests, repeated concurrency stress, and a raw benchmark log outside the
    source tree.
-5. Only approach real D3D12 integration through explicit contracts and
+4. Only approach real D3D12 integration through explicit contracts and
    synthetic adapters unless the user gives separate authorization for broader
    system interaction.

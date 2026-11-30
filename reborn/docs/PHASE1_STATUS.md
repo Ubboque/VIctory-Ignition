@@ -376,6 +376,8 @@ Repeat log: `local-kbm/phase4-submission-bench-v1-repeat.log`, SHA-256
 - fence order matched batch, frame, and serial identity: `true`; final in-flight:
   `0` — measured synthetic contract check.
 
+Checkpoint committed locally as `f52a729`; no push or deploy is part of it.
+
 This checkpoint is an ownership/contract model. It does not create a D3D12 queue,
 call `ExecuteCommandLists`, signal a hardware fence, measure present latency, or
 claim FPS/stutter improvement. The original host, queue, fence, Streamline, and
