@@ -2,9 +2,11 @@
 //! native shader pipeline -> draw/pixel verification -> Present -> reclamation.
 //! This is a renderer workload, not title shader translation or a game launch.
 
+use crate::scene_textures::{SHAPE, TextureAssets};
 use std::{collections::HashSet, time::Instant};
 use victory_reborn_core::{FenceSerial, FrameId, QueueId, Range64, ResourceClass, ResourceId};
 use victory_reborn_core::{config::Preset, hw::HardwareProfile};
+use victory_reborn_d3d12::scene::TexturedDraw;
 use victory_reborn_d3d12::scene::{SceneRenderer, VERTEX_STRIDE};
 use victory_reborn_d3d12::{
     D3dBackingProvider, QueueKind, create_command_queue, create_probe_window, create_swap_chain,
@@ -82,7 +84,13 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let grid = argument(args, "--grid", 128, 8, 256)? as u32;
     let vertices = grid * grid * 6;
     let bytes = u64::from(vertices) * u64::from(VERTEX_STRIDE);
-    let max_resident = bytes * 8;
+    let textured = args.iter().any(|arg| arg == "--render-textured-scene");
+    let texture_bytes = if textured {
+        SHAPE.logical_bytes().expect("valid texture")
+    } else {
+        0
+    };
+    let max_resident = (bytes + texture_bytes) * 8;
     println!("scene_scope=generated-integrated-mesh class=contract");
     println!(
         "scene_frames={frames} grid={grid} zones={ZONES} bytes_per_zone={bytes} resident_cap_bytes={max_resident} class=policy-input"
@@ -103,8 +111,26 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let window = create_probe_window(512, 512)?;
     let queue = create_command_queue(&device.device, QueueKind::Graphics)?;
     let swap = create_swap_chain(&window, &queue, 512, 512, 2)?;
-    let mut renderer = SceneRenderer::new(&device.device, queue, &swap, bytes, SHADER)?;
+    let mut renderer = SceneRenderer::new(
+        &device.device,
+        queue,
+        &swap,
+        bytes,
+        if textured {
+            crate::scene_textures::SHADER
+        } else {
+            SHADER
+        },
+    )?;
     let registry = UnifiedRegistry::new(8, D3dBackingProvider::new(&device.device));
+    let mut textures = if textured {
+        Some(TextureAssets::new(&registry, ZONES)?)
+    } else {
+        None
+    };
+    println!(
+        "scene_textures_enabled={textured} physical_sparse_mip_residency=false class=contract"
+    );
     let mut handles: Vec<ResourceHandle> = (0..ZONES)
         .map(|zone| {
             registry.declare_with_id(
@@ -173,18 +199,34 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 aliases_withdrawn += 1;
             }
         }
-        for claim in registry.claim_reclaim(&pressure, ZONES) {
-            if !deloads.contains(&claim.handle.id) {
+        if let Some(assets) = &mut textures {
+            for (index, handle) in assets.handles.iter().enumerate() {
+                if deloads.contains(&handles[index].id)
+                    && registry.record(*handle)?.backing_owner.is_some()
+                {
+                    registry.withdraw_view(*handle)?;
+                    assets.withdrawals += 1;
+                }
+            }
+        }
+        for claim in registry.claim_reclaim(&pressure, ZONES * 2) {
+            let is_texture = claim.handle.id.get() >= 60_000;
+            let index = (claim.handle.id.get() - if is_texture { 60_000 } else { 50_000 }) as usize;
+            if index >= ZONES || !deloads.contains(&handles[index].id) {
                 continue;
             }
-            let index = (claim.handle.id.get() - 50_000) as usize;
             let old = claim.handle;
             reclaimed += registry.finalize_reclaim(claim)?;
             if registry.record(old).is_err() {
                 stale_rejected += 1;
             }
-            handles[index].generation = old.generation.next();
-            registry.record(handles[index])?;
+            let next = if is_texture {
+                &mut textures.as_mut().expect("texture handles").handles[index]
+            } else {
+                &mut handles[index]
+            };
+            next.generation = old.generation.next();
+            registry.record(*next)?;
         }
         let mut requested = vec![(zone, false)];
         for decision in decisions {
@@ -195,6 +237,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        let texture_requests = requested.clone();
         for (index, predicted) in requested {
             let handle = handles[index];
             if registry.record(handle)?.backing.is_some() {
@@ -251,6 +294,21 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "scene_upload_frame={frame} zone={index} predicted={predicted} verified_bytes={bytes} class=measured source=real-upload-readback-comparison"
             );
         }
+        if let Some(assets) = &mut textures {
+            for (index, _) in texture_requests {
+                let current_memory = device.query_video_memory()?;
+                assets.advance(
+                    &registry,
+                    &mut renderer,
+                    index,
+                    id,
+                    max_resident,
+                    budget.available_for_streaming(current_memory.dedicated.current_usage),
+                )?;
+            }
+            let texture = assets.handles[zone];
+            registry.touch(texture, id, registry.record(texture)?.authority)?;
+        }
         planner.observe(handles[zone], bytes, StreamClass::Geometry, id);
         registry.touch(handles[zone], id, registry.record(handles[zone])?.authority)?;
         // Explicitly exercise fail-closed hardware deduplication. The provider
@@ -274,19 +332,41 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let serial = renderer.next_serial();
+        let mut items = vec![SubmitItem {
+            resource: handles[zone].id,
+            queue: QueueId::GRAPHICS,
+            bytes,
+        }];
+        if let Some(assets) = &textures {
+            items.push(SubmitItem {
+                resource: assets.handles[zone].id,
+                queue: QueueId::GRAPHICS,
+                bytes: texture_bytes,
+            });
+        }
         let outcome = runtime.run_native_frame(FrameLoopInput {
             frame: id,
             fence_queue: QueueId::GRAPHICS,
             fence_serial: FenceSerial::new(serial),
-            items: vec![SubmitItem {
-                resource: handles[zone].id,
-                queue: QueueId::GRAPHICS,
-                bytes,
-            }],
+            items,
             native_ms: last_ms,
             present_timing: PresentTiming::default(),
         })?;
-        let observed = renderer.draw(&registry, handles[zone], &swap, vertices, color(zone))?;
+        let observed = if let Some(assets) = &textures {
+            renderer.draw_textured(
+                &registry,
+                &swap,
+                TexturedDraw {
+                    geometry: handles[zone],
+                    texture: assets.handles[zone],
+                    first_mip: assets.first_mip(&registry, zone)?,
+                    vertices,
+                    expected_pixel: assets.expected_pixel(&registry, zone, color(zone))?,
+                },
+            )?
+        } else {
+            renderer.draw(&registry, handles[zone], &swap, vertices, color(zone))?
+        };
         if observed != serial {
             return Err("renderer/runtime fence identity mismatch".into());
         }
@@ -315,6 +395,12 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let end = registry.ledger(0);
+    if let Some(assets) = &textures {
+        println!(
+            "scene_texture_mip_uploads={} shared_texture_views={} texture_views_withdrawn={} class=measured source=texture-asset-lifecycle",
+            assets.uploads, assets.views, assets.withdrawals
+        );
+    }
     println!(
         "scene_result=success rendered_frames={frames} pixel_checks={frames} uploads={uploads} prefetch_uploads={prefetches} asset_alias_bindings={alias_bindings} aliases_withdrawn={aliases_withdrawn} reclaimed_bytes={reclaimed} stale_handles_rejected={stale_rejected} dedup_without_proof_rejected={dedup_rejected} peak_registry_committed={peak_committed} end_registry_committed={} wall_seconds={:.3} class=measured source=integrated-scene-runtime",
         end.committed,

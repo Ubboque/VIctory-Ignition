@@ -2061,3 +2061,31 @@ Final probe SHA-256:
 Raw evidence remains under
 `D:\VIctory-Reborn-evidence\2026-11-30-integrated-scene\validated`.
 No game launch, push, deploy, executable replacement or legacy backend change.
+
+## Checkpoint 32 — sampled textures, progressive mips and shared materials
+
+Verified repository `D:\VIctory-NVIDIA-main\VIctory-NVIDIA-main`, branch
+`rebuild-from-scratch`, parent CP31
+`e08a05b9d7947bf97fb5c9f063b41bc5677da8e2`. Added atomic typed texture
+declaration, actual default-heap RGBA8 backing, pitched per-mip uploads and
+readback proof, live-owner mip readiness, safe shared-view retirement,
+generation-checked SRVs/point sampling and material-tinted pixel verification.
+Full-chain physical allocation is distinct from progressive mip initialization.
+
+145 tests, fmt, strict clippy, whitespace and ten repeated concurrency runs
+passed. Final release passed smoke, flat regression, 1,500 textured frames and
+10,000 sustained textured frames (333.337 seconds). The long run verified
+1,672 mip uploads and 10,000 center pixels, with 205 view withdrawals of each
+asset type and 410 rejected stale handles. Peak/end logical registry backing
+was 9,786,704 bytes. No gameplay memory or FPS result is inferred.
+
+The explicit objective is sustained 30 FPS native in representative gameplay
+alongside Project 10GB. Async transfers, broader scene/material support, genuine
+title shader translation and game integration remain unfinished. Device-wide
+idle, displayed/FG FPS and the final gate remain unavailable.
+
+See [CP32 status](CP32_TEXTURE_STATUS.md) and the
+[machine report](../../memory-investigation/reborn-textures-cp32.md).
+Evidence is outside source in
+`D:\VIctory-Reborn-evidence\2026-11-30-textures-cp32\candidate-1`.
+No game, push, deploy, existing executable replacement or legacy modification.

@@ -40,6 +40,9 @@ impl ResourceHandle {
 /// `view_refs`, never inferred from heap placement.
 #[derive(Clone, Debug)]
 pub struct ResourceRecord {
+    pub texture: Option<victory_reborn_core::resource::Texture2d>,
+    /// Valid content on the backing owner, never physical sparse residency.
+    pub initialized_mips: u32,
     pub handle: ResourceHandle,
     pub guest: Range64,
     pub class: ResourceClass,
@@ -78,6 +81,8 @@ pub struct ResourceRecord {
 impl ResourceRecord {
     fn new(handle: ResourceHandle, guest: Range64, class: ResourceClass) -> Self {
         Self {
+            texture: None,
+            initialized_mips: 0,
             handle,
             guest,
             class,
@@ -230,6 +235,16 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         guest: Range64,
         class: ResourceClass,
     ) -> Result<ResourceHandle, MemoryError> {
+        self.declare_typed_with_id(id, guest, class, None)
+    }
+
+    fn declare_typed_with_id(
+        &self,
+        id: ResourceId,
+        guest: Range64,
+        class: ResourceClass,
+        texture: Option<victory_reborn_core::resource::Texture2d>,
+    ) -> Result<ResourceHandle, MemoryError> {
         if guest.is_empty() {
             return Err(MemoryError::ZeroSize);
         }
@@ -246,8 +261,83 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         if shard.contains_key(&id) {
             return Err(MemoryError::BusyReferences);
         }
-        shard.insert(id, ResourceRecord::new(handle, guest, class));
+        let mut record = ResourceRecord::new(handle, guest, class);
+        record.texture = texture;
+        shard.insert(id, record);
         Ok(handle)
+    }
+
+    /// Declares typed texture identity with no physical commitment.
+    pub fn declare_texture_with_id(
+        &self,
+        id: ResourceId,
+        texture: victory_reborn_core::resource::Texture2d,
+    ) -> Result<ResourceHandle, MemoryError> {
+        let bytes = texture.logical_bytes().ok_or(MemoryError::OutOfRange)?;
+        self.declare_typed_with_id(
+            id,
+            Range64::new(0, bytes),
+            ResourceClass::Texture,
+            Some(texture),
+        )
+    }
+
+    /// Called by the hardware boundary only after verified upload completion.
+    pub fn complete_texture_mip(
+        &self,
+        handle: ResourceHandle,
+        mip: u32,
+        frame: FrameId,
+    ) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        let texture = record.texture.ok_or(MemoryError::OutOfRange)?;
+        if texture.dimensions(mip).is_none() {
+            return Err(MemoryError::OutOfRange);
+        }
+        if record.backing.is_none() || record.backing_owner.is_some() {
+            return Err(MemoryError::NotBacked);
+        }
+        if !record.fences.is_empty() {
+            return Err(MemoryError::BusyReferences);
+        }
+        if !record.dirty.snapshot().is_empty() {
+            return Err(MemoryError::DirtyPending);
+        }
+        record.initialized_mips |= 1 << mip;
+        record.authority = Authority::Coherent;
+        record.uploads = record.uploads.saturating_add(1);
+        record.last_access = Some(frame);
+        record.temperature = Temperature::Hot;
+        Ok(())
+    }
+
+    pub fn texture_mips(&self, handle: ResourceHandle) -> Result<u32, MemoryError> {
+        let view = self.record(handle)?;
+        if view.texture.is_none() || view.backing.is_none() {
+            return Err(MemoryError::NotBacked);
+        }
+        if let Some(owner_id) = view.backing_owner {
+            let shard = self
+                .shard(owner_id)
+                .read()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let owner = shard
+                .get(&owner_id)
+                .ok_or(MemoryError::UnknownResource(owner_id))?;
+            if owner.backing != view.backing {
+                return Err(MemoryError::BusyReferences);
+            }
+            Ok(owner.initialized_mips)
+        } else {
+            Ok(view.initialized_mips)
+        }
     }
 
     /// A meaningful access updates recency and authority but never commits
@@ -298,11 +388,16 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             return Err(MemoryError::CommitInProgress);
         }
         let size = record.size;
-        let (backing_id, backing_generation) = self
-            .backing
-            .write()
-            .map_err(|_| MemoryError::BusyReferences)?
-            .reserve_or_reuse(size)?;
+        let (backing_id, backing_generation) = {
+            let mut provider = self
+                .backing
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            match record.texture {
+                Some(texture) => provider.reserve_texture(texture)?,
+                None => provider.reserve_or_reuse(size)?,
+            }
+        };
         record.backing = Some((backing_id, backing_generation));
         record.backing_state = BackingState::Committing;
         let commit = self
@@ -313,6 +408,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         if let Err(error) = commit {
             record.backing = None;
             record.backing_state = BackingState::Unbacked;
+            record.initialized_mips = 0;
             let _ = self
                 .backing
                 .write()
@@ -398,12 +494,16 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         backing_offset: Bytes,
         frame: FrameId,
     ) -> Result<BackingId, MemoryError> {
-        let (backing, owner_size) = {
+        let (backing, owner_size, owner_texture) = {
             let owner_record = owner_shard
                 .get(&owner.id)
                 .ok_or(MemoryError::UnknownResource(owner.id))?;
             Self::validate(owner, owner_record)?;
-            (Self::owner_backing(owner_record)?, owner_record.size)
+            (
+                Self::owner_backing(owner_record)?,
+                owner_record.size,
+                owner_record.texture,
+            )
         };
         let end = backing_offset
             .checked_add(view_shard.get(&view.id).map(|r| r.size).unwrap_or(0))
@@ -416,6 +516,11 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
                 .get_mut(&view.id)
                 .ok_or(MemoryError::UnknownResource(view.id))?;
             Self::validate(view, view_record)?;
+            if view_record.texture != owner_texture
+                || (owner_texture.is_some() && backing_offset != 0)
+            {
+                return Err(MemoryError::OutOfRange);
+            }
             if view_record.backing.is_some() || view_record.backing_state != BackingState::Unbacked
             {
                 return Err(MemoryError::BusyReferences);
@@ -452,18 +557,27 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         backing_offset: Bytes,
         frame: FrameId,
     ) -> Result<BackingId, MemoryError> {
-        let (backing, owner_size) = {
+        let (backing, owner_size, owner_texture) = {
             let owner_record = shard
                 .get(&owner.id)
                 .ok_or(MemoryError::UnknownResource(owner.id))?;
             Self::validate(owner, owner_record)?;
-            (Self::owner_backing(owner_record)?, owner_record.size)
+            (
+                Self::owner_backing(owner_record)?,
+                owner_record.size,
+                owner_record.texture,
+            )
         };
         let view_size = {
             let view_record = shard
                 .get(&view.id)
                 .ok_or(MemoryError::UnknownResource(view.id))?;
             Self::validate(view, view_record)?;
+            if view_record.texture != owner_texture
+                || (owner_texture.is_some() && backing_offset != 0)
+            {
+                return Err(MemoryError::OutOfRange);
+            }
             if view_record.backing.is_some() || view_record.backing_state != BackingState::Unbacked
             {
                 return Err(MemoryError::BusyReferences);
@@ -650,7 +764,10 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             Self::validate(canonical, canonical_record)?;
             Self::validate_share_source(duplicate_record)?;
             Self::validate_share_target(canonical_record)?;
-            if duplicate_record.size != canonical_record.size {
+            if duplicate_record.size != canonical_record.size
+                || duplicate_record.texture != canonical_record.texture
+                || duplicate_record.initialized_mips != canonical_record.initialized_mips
+            {
                 return Err(MemoryError::ContentMismatch);
             }
             let duplicate_backing = duplicate_record.backing.ok_or(MemoryError::NotBacked)?;
@@ -694,7 +811,10 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             Self::validate(canonical, canonical_record)?;
             Self::validate_share_source(duplicate_record)?;
             Self::validate_share_target(canonical_record)?;
-            if duplicate_record.size != canonical_record.size {
+            if duplicate_record.size != canonical_record.size
+                || duplicate_record.texture != canonical_record.texture
+                || duplicate_record.initialized_mips != canonical_record.initialized_mips
+            {
                 return Err(MemoryError::ContentMismatch);
             }
             let duplicate_backing = duplicate_record.backing.ok_or(MemoryError::NotBacked)?;
@@ -786,6 +906,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         }
         record.backing = None;
         record.backing_state = BackingState::Unbacked;
+        record.initialized_mips = 0;
         record.backing_owner = None;
         record.backing_offset = 0;
         record.authority = Authority::Coherent;
@@ -1281,6 +1402,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         record.backing_state = BackingState::Retiring;
         record.backing = None;
         record.backing_state = BackingState::Unbacked;
+        record.initialized_mips = 0;
         record.backing_offset = 0;
         record.view_refs = 0;
         record.handle.generation = record.handle.generation.next();
@@ -1807,6 +1929,128 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn texture_mips_publish_only_after_completion_and_reset_on_reclaim() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let shape = victory_reborn_core::resource::Texture2d {
+            width: 4,
+            height: 4,
+            mip_levels: 3,
+        };
+        let owner = registry
+            .declare_texture_with_id(ResourceId::new(920), shape)
+            .unwrap();
+        let view = registry
+            .declare_texture_with_id(ResourceId::new(921), shape)
+            .unwrap();
+        assert_eq!(registry.ledger(0).committed, 0);
+        assert_eq!(
+            registry.complete_texture_mip(owner, 2, FrameId::FIRST),
+            Err(MemoryError::NotBacked)
+        );
+        registry.materialise(owner, FrameId::FIRST).unwrap();
+        registry
+            .submit_gpu_write(owner, Fence::new(QueueId::COPY, FenceSerial::new(7)))
+            .unwrap();
+        assert_eq!(
+            registry.complete_texture_mip(owner, 2, FrameId::FIRST),
+            Err(MemoryError::BusyReferences)
+        );
+        registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(100));
+        assert_eq!(registry.texture_mips(owner).unwrap(), 0);
+        registry.complete_fence(QueueId::COPY, FenceSerial::new(7));
+        registry
+            .complete_texture_mip(owner, 2, FrameId::FIRST)
+            .unwrap();
+        registry
+            .publish_view(view, owner, 0, FrameId::FIRST)
+            .unwrap();
+        assert_eq!(registry.texture_mips(view).unwrap(), 4);
+        registry
+            .complete_texture_mip(owner, 1, FrameId::FIRST)
+            .unwrap();
+        assert_eq!(registry.texture_mips(view).unwrap(), 6);
+        registry.withdraw_view(view).unwrap();
+        registry.observe_frame(FrameId::new(200), &PressureController::default());
+        let claim = registry.claim_reclaim(&PressureController::default(), 2)[0];
+        registry.finalize_reclaim(claim).unwrap();
+        let new = ResourceHandle {
+            generation: owner.generation.next(),
+            ..owner
+        };
+        registry.materialise(new, FrameId::new(201)).unwrap();
+        assert_eq!(registry.texture_mips(new).unwrap(), 0);
+        assert!(registry.texture_mips(owner).is_err());
+    }
+
+    #[test]
+    fn texture_views_require_identical_shapes_and_zero_offsets() {
+        for shards in [1, 8] {
+            let registry = UnifiedRegistry::new(shards, SyntheticBacking::default());
+            let a = victory_reborn_core::resource::Texture2d {
+                width: 8,
+                height: 4,
+                mip_levels: 1,
+            };
+            let b = victory_reborn_core::resource::Texture2d {
+                width: 4,
+                height: 8,
+                mip_levels: 1,
+            };
+            let owner = registry
+                .declare_texture_with_id(ResourceId::new(930), a)
+                .unwrap();
+            let wrong = registry
+                .declare_texture_with_id(ResourceId::new(931), b)
+                .unwrap();
+            let buffer = declare(&registry, 932, a.logical_bytes().unwrap());
+            registry.materialise(owner, FrameId::FIRST).unwrap();
+            assert_eq!(
+                registry.publish_view(wrong, owner, 0, FrameId::FIRST),
+                Err(MemoryError::OutOfRange)
+            );
+            assert_eq!(
+                registry.publish_view(buffer, owner, 0, FrameId::FIRST),
+                Err(MemoryError::OutOfRange)
+            );
+            assert_eq!(registry.record(owner).unwrap().view_refs, 0);
+            registry.materialise(wrong, FrameId::FIRST).unwrap();
+            assert_eq!(
+                registry.share_identical_backing(wrong, owner, FrameId::FIRST),
+                Err(MemoryError::ContentMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_texture_first_access_retains_the_declared_shape() {
+        let registry = Arc::new(UnifiedRegistry::new(2, SyntheticBacking::default()));
+        let shape = victory_reborn_core::resource::Texture2d {
+            width: 128,
+            height: 128,
+            mip_levels: 8,
+        };
+        let handle = registry
+            .declare_texture_with_id(ResourceId::new(940), shape)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for _ in 0..8 {
+                let registry = &registry;
+                threads.push(
+                    scope.spawn(move || registry.materialise(handle, FrameId::FIRST).unwrap()),
+                );
+            }
+            let ids: Vec<_> = threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect();
+            assert!(ids.iter().all(|id| *id == ids[0]));
+        });
+        assert_eq!(registry.record(handle).unwrap().texture, Some(shape));
+        assert_eq!(registry.ledger(0).committed, shape.logical_bytes().unwrap());
+    }
+
     #[test]
     fn in_flight_shared_vertex_views_cannot_be_withdrawn() {
         let registry = UnifiedRegistry::new(2, SyntheticBacking::default());

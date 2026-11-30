@@ -14,8 +14,18 @@ use windows::Win32::Graphics::Dxgi::{Common::*, DXGI_PRESENT};
 use windows::core::{Interface, PCSTR, s};
 
 type Registry = UnifiedRegistry<D3dBackingProvider>;
+mod texture;
 const WAIT: Duration = Duration::from_secs(10);
 pub const VERTEX_STRIDE: u32 = 24;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TexturedDraw {
+    pub geometry: ResourceHandle,
+    pub texture: ResourceHandle,
+    pub first_mip: u32,
+    pub vertices: u32,
+    pub expected_pixel: [u8; 4],
+}
 
 fn error(e: impl std::fmt::Display) -> DeviceError {
     DeviceError::new("scene renderer", e)
@@ -101,6 +111,11 @@ fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob, Devic
 }
 
 struct Objects {
+    device: ID3D12Device,
+    srv_heap: ID3D12DescriptorHeap,
+    sampler_heap: ID3D12DescriptorHeap,
+    descriptors: victory_reborn_gpu::descriptor::DescriptorTable,
+    material: Option<TextureBinding>,
     queue: RealCommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -115,6 +130,12 @@ struct Objects {
     verify: ID3D12Resource,
     pixel: ID3D12Resource,
     geometry: Option<ID3D12Resource>,
+}
+
+struct TextureBinding {
+    resource: ID3D12Resource,
+    handle: ResourceHandle,
+    generation: victory_reborn_core::Generation,
 }
 
 pub struct SceneRenderer {
@@ -153,11 +174,36 @@ impl SceneRenderer {
         }
         let vertex = compile(source, s!("vs_main"), s!("vs_5_1"))?;
         let pixel_shader = compile(source, s!("ps_main"), s!("ps_5_1"))?;
+        let capacity = capacity.max(1 << 20);
         // SAFETY: all descriptors and bytecode remain valid through creation.
         unsafe {
             let mut signature = None;
+            let ranges = [
+                D3D12_DESCRIPTOR_RANGE {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                },
+                D3D12_DESCRIPTOR_RANGE {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                },
+            ];
+            let parameters = ranges.each_ref().map(|range| D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            });
             D3D12SerializeRootSignature(
                 &D3D12_ROOT_SIGNATURE_DESC {
+                    NumParameters: 2,
+                    pParameters: parameters.as_ptr(),
                     Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
                     ..Default::default()
                 },
@@ -271,8 +317,43 @@ impl SceneRenderer {
                 .map_err(error)?;
             list.Close().map_err(error)?;
             let command = list.cast().map_err(error)?;
+            let srv_heap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .map_err(error)?;
+            let sampler_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .map_err(error)?;
+            device.CreateSampler(
+                &D3D12_SAMPLER_DESC {
+                    Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                    MaxAnisotropy: 1,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                    MinLOD: 0.0,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                sampler_heap.GetCPUDescriptorHandleForHeapStart(),
+            );
             Ok(Self {
                 objects: Some(Objects {
+                    device: device.clone(),
+                    srv_heap,
+                    sampler_heap,
+                    descriptors: victory_reborn_gpu::descriptor::DescriptorTable::new(1),
+                    material: None,
                     queue,
                     allocator,
                     list,
@@ -498,6 +579,34 @@ impl SceneRenderer {
                 };
                 o.list.SetGraphicsRootSignature(&o.root);
                 o.list.SetPipelineState(&o.pipeline);
+                if let Some(material) = &o.material {
+                    let slot = o
+                        .descriptors
+                        .get(0)
+                        .ok_or_else(|| error("missing material descriptor"))?;
+                    if slot.generation != material.generation
+                        || slot.resource != Some(material.handle.id)
+                    {
+                        return Err(error("stale material descriptor generation"));
+                    }
+                    o.list.ResourceBarrier(&[barrier(
+                        &material.resource,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )]);
+                    o.list.SetDescriptorHeaps(&[
+                        Some(o.srv_heap.clone()),
+                        Some(o.sampler_heap.clone()),
+                    ]);
+                    o.list.SetGraphicsRootDescriptorTable(
+                        0,
+                        o.srv_heap.GetGPUDescriptorHandleForHeapStart(),
+                    );
+                    o.list.SetGraphicsRootDescriptorTable(
+                        1,
+                        o.sampler_heap.GetGPUDescriptorHandleForHeapStart(),
+                    );
+                }
                 o.list.RSSetViewports(&[D3D12_VIEWPORT {
                     Width: self.width as f32,
                     Height: self.height as f32,
@@ -536,6 +645,13 @@ impl SceneRenderer {
                     }]),
                 );
                 o.list.DrawInstanced(vertices, 1, 0, 0);
+                if let Some(material) = &o.material {
+                    o.list.ResourceBarrier(&[barrier(
+                        &material.resource,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
                 o.list.ResourceBarrier(&[
                     barrier(
                         target,

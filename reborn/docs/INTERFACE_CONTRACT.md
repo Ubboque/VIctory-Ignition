@@ -386,3 +386,32 @@ production behavior.
   exit when completion cannot be proven. It cannot release/reuse those objects
   as successful work. Hardware timeout/device-removal injection is not yet a
   validated recovery scenario; the application stops on an error.
+
+## 11. Registry-owned textures and materials (CP32)
+
+- `core::resource::Texture2d` defines validated RGBA8 dimensions/mip count only.
+  Registry declaration stores that shape atomically with identity. It commits
+  no backing; materialise remains the only commit entry point.
+- Texture backing belongs to the provider. Full-chain physical allocation is
+  distinct from initialized mip content. Neither initialized mip bits nor
+  logical byte counts imply sparse allocation or total process/GPU commitment.
+- A mip becomes initialized only after its producing graphics fence completes
+  and every packed texel row passes mapped readback comparison. Uploads pin the
+  owner, preserve subresource states and reuse bounded staging. Repeated writes
+  to initialized immutable mips are rejected. Reclaim resets initialized bits.
+- Texture views require matching shape and zero offset. Their mip readiness
+  resolves through the live backing owner; stale owner/backing generations fail.
+  General content-equal sharing also requires equal shape and initialized mask,
+  followed by the existing complete byte-equality proof.
+- A textured draw pins command and descriptor references before physical lookup.
+  The SRV exposes only a fully initialized contiguous mip suffix. Descriptor
+  generations must match the resource binding until the graphics fence finishes.
+  A missing/uninitialized texture fails rather than becoming a placeholder.
+- One reusable SRV slot and point sampler support the current standalone
+  material path. Multi-material scenes, general texture formats and asynchronous
+  copy queues require further integration; no such capability is implied here.
+- The development objective is sustained 30 FPS native in representative
+  gameplay alongside Project 10GB. Native excludes generated frames. Generated
+  scenes and synchronised Present rates cannot establish that objective.
+  Device-wide idle and displayed/FG FPS stay unavailable without their genuine
+  measurement paths, and the final gate remains fail-closed.

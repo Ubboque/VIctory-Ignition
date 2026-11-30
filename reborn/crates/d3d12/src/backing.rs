@@ -8,18 +8,45 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use victory_reborn_core::resource::Texture2d;
 use victory_reborn_core::{BackingId, Bytes, Generation};
 use victory_reborn_memory::{BackingProvider, BackingStats, MemoryError};
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
 use crate::{HeapKind, PlacedBuffer, create_buffer_heap};
 
 struct AllocatedBacking {
     heap_bytes: Bytes,
-    resource: PlacedBuffer,
+    resource: PhysicalResource,
+}
+
+enum PhysicalResource {
+    Buffer(PlacedBuffer),
+    Texture {
+        resource: ID3D12Resource,
+        _heap: ID3D12Heap,
+    },
+}
+
+pub(crate) fn texture_desc(texture: Texture2d) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(texture.width),
+        Height: texture.height,
+        DepthOrArraySize: 1,
+        MipLevels: texture.mip_levels as u16,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    }
 }
 
 struct Reservation {
+    texture: Option<Texture2d>,
     size: Bytes,
     generation: Generation,
     allocated: Option<AllocatedBacking>,
@@ -79,7 +106,10 @@ impl D3dBackingProvider {
             .allocated
             .as_ref()
             .ok_or(MemoryError::NotBacked)?;
-        Ok(&allocated.resource.resource)
+        Ok(match &allocated.resource {
+            PhysicalResource::Buffer(buffer) => &buffer.resource,
+            PhysicalResource::Texture { resource, .. } => resource,
+        })
     }
 
     fn committed_resources(&self) -> usize {
@@ -122,6 +152,18 @@ pub fn report_stats_lines(stats: &BackingStats, resource_count: usize) -> Vec<St
 }
 
 impl BackingProvider for D3dBackingProvider {
+    fn reserve_texture(
+        &mut self,
+        texture: Texture2d,
+    ) -> Result<(BackingId, Generation), MemoryError> {
+        let bytes = texture.logical_bytes().ok_or(MemoryError::OutOfRange)?;
+        let (id, generation) = self.reserve_or_reuse(bytes)?;
+        self.reservations
+            .get_mut(&id)
+            .expect("new reservation")
+            .texture = Some(texture);
+        Ok((id, generation))
+    }
     fn reserve_or_reuse(&mut self, size: Bytes) -> Result<(BackingId, Generation), MemoryError> {
         if size == 0 {
             return Err(MemoryError::ZeroSize);
@@ -133,6 +175,7 @@ impl BackingProvider for D3dBackingProvider {
             self.reservations.insert(
                 id,
                 Reservation {
+                    texture: None,
                     size,
                     generation,
                     allocated: None,
@@ -147,6 +190,7 @@ impl BackingProvider for D3dBackingProvider {
         self.reservations.insert(
             id,
             Reservation {
+                texture: None,
                 size,
                 generation: Generation::FIRST,
                 allocated: None,
@@ -165,6 +209,58 @@ impl BackingProvider for D3dBackingProvider {
         if reservation.allocated.is_some() {
             return Ok(());
         }
+        if let Some(texture) = reservation.texture {
+            let desc = texture_desc(texture);
+            // SAFETY: validated typed descriptor, local object outputs.
+            let (resource, heap, heap_bytes) = unsafe {
+                let info = self.device.GetResourceAllocationInfo(0, &[desc]);
+                if info.SizeInBytes == 0 || info.SizeInBytes == u64::MAX || info.Alignment == 0 {
+                    return Err(MemoryError::Backend("invalid texture allocation info"));
+                }
+                let mut heap = None;
+                self.device
+                    .CreateHeap(
+                        &D3D12_HEAP_DESC {
+                            SizeInBytes: info.SizeInBytes,
+                            Alignment: info.Alignment,
+                            Properties: D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_DEFAULT,
+                                ..Default::default()
+                            },
+                            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                        },
+                        &mut heap,
+                    )
+                    .map_err(|_| MemoryError::Backend("create texture heap"))?;
+                let heap = heap.ok_or(MemoryError::Backend("null texture heap"))?;
+                let mut resource = None;
+                self.device
+                    .CreatePlacedResource(
+                        &heap,
+                        0,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut resource,
+                    )
+                    .map_err(|_| MemoryError::Backend("create placed texture"))?;
+                (
+                    resource.ok_or(MemoryError::Backend("null placed texture"))?,
+                    heap,
+                    info.SizeInBytes,
+                )
+            };
+            reservation.allocated = Some(AllocatedBacking {
+                heap_bytes,
+                resource: PhysicalResource::Texture {
+                    resource,
+                    _heap: heap,
+                },
+            });
+            self.committed = self.committed.saturating_add(size);
+            self.heap_capacity = self.heap_capacity.saturating_add(heap_bytes);
+            return Ok(());
+        }
         let heap = create_buffer_heap(&self.device, HeapKind::Default, size, 1)
             .map_err(|_| MemoryError::Backend("create_buffer_heap"))?;
         let heap_bytes = heap.layout.heap_bytes;
@@ -173,7 +269,7 @@ impl BackingProvider for D3dBackingProvider {
             .map_err(|_| MemoryError::Backend("create_placed_resource"))?;
         reservation.allocated = Some(AllocatedBacking {
             heap_bytes,
-            resource,
+            resource: PhysicalResource::Buffer(resource),
         });
         self.committed = self.committed.saturating_add(size);
         self.heap_capacity = self.heap_capacity.saturating_add(heap_bytes);

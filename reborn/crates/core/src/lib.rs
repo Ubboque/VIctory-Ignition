@@ -7,6 +7,7 @@
 pub mod config;
 pub mod hw;
 pub mod id;
+pub mod resource;
 pub mod run_identity;
 pub mod state;
 pub mod telemetry;

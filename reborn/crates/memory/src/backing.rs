@@ -29,6 +29,12 @@ pub struct BackingStats {
 /// Physical backing provider. Implementations may be synthetic for tests or
 /// backed by D3D12 heaps later; the registry only knows identities and bytes.
 pub trait BackingProvider {
+    fn reserve_texture(
+        &mut self,
+        texture: victory_reborn_core::resource::Texture2d,
+    ) -> Result<(BackingId, Generation), MemoryError> {
+        self.reserve_or_reuse(texture.logical_bytes().ok_or(MemoryError::OutOfRange)?)
+    }
     fn reserve_or_reuse(&mut self, size: Bytes) -> Result<(BackingId, Generation), MemoryError>;
     fn commit(&mut self, id: BackingId, generation: Generation) -> Result<(), MemoryError>;
     fn decommit(&mut self, id: BackingId, generation: Generation) -> Result<Bytes, MemoryError>;
