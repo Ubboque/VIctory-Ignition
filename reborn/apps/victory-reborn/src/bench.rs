@@ -15,6 +15,7 @@ use victory_reborn_gpu::{
 use victory_reborn_memory::{PooledBacking, PressureController, UnifiedRegistry};
 use victory_reborn_runtime::autotune::{plan_for_preset, recommend_preset, recommended_plan};
 use victory_reborn_runtime::frame_loop::{FrameLoop, FrameLoopInput, GateStatus};
+use victory_reborn_runtime::launcher::{LaunchBlock, LaunchVerdict, LauncherModel};
 use victory_reborn_runtime::present::{
     FramegenInput, PresentPlanner, PresentPolicy, PresentTiming,
 };
@@ -427,6 +428,111 @@ pub fn run_frame_loop() {
     assert_eq!(present.rejected_inputs, 0);
     assert_eq!(present.pending_inputs, 0);
     assert_eq!(frames.len(), total_frames as usize);
+}
+
+/// Exercises the pure synthetic launcher/handoff model. It consumes an in-process
+/// AutoTune plan and frame-loop counters, then reports an in-memory verdict. It
+/// never reads settings, changes readiness, starts a process, or deploys.
+pub fn run_launcher() {
+    println!("run_id=launcher-synthetic-v1");
+    println!("classification=measured-synthetic");
+    println!(
+        "scope=in-memory policy verdict only; no settings/env/readiness/process/deploy writes"
+    );
+    println!("gate_source=caller-supplied; synthetic passing sample is not a measured gate pass");
+
+    let profile = HardwareProfile::primary_target();
+    let plan = recommended_plan(&profile, true);
+    let mut dispatcher = FrameLoop::new(&profile, plan, 64).unwrap();
+    let total_frames = 16u64;
+    let mut batches = Vec::with_capacity(total_frames as usize);
+
+    for frame in 1..=total_frames {
+        let outcome = dispatcher
+            .run_native_frame(FrameLoopInput {
+                frame: FrameId::new(frame),
+                fence_queue: QueueId::GRAPHICS,
+                fence_serial: FenceSerial::new(frame),
+                items: vec![SubmitItem {
+                    resource: ResourceId::new(9000 + frame),
+                    queue: QueueId::GRAPHICS,
+                    bytes: 4096,
+                }],
+                native_ms: 16.5,
+                present_timing: PresentTiming {
+                    present_to_record_us: Some(120 + frame),
+                    present_to_submit_us: Some(240 + frame),
+                    tail_us: Some(80 + frame),
+                    card_wait_us: Some(8),
+                },
+            })
+            .unwrap();
+        batches.push(outcome.batch);
+        if dispatcher.submission_stats().in_flight >= dispatcher.submission_limits().max_in_flight {
+            let head_frame = dispatcher.in_flight_frames()[0];
+            let head = batches
+                .iter()
+                .find(|batch| batch.frame == head_frame)
+                .expect("in-flight batch is recorded")
+                .clone();
+            dispatcher.settle_head(head.fence).unwrap();
+        }
+    }
+    while dispatcher.submission_stats().in_flight > 0 {
+        let head_frame = dispatcher.in_flight_frames()[0];
+        let head = batches
+            .iter()
+            .find(|batch| batch.frame == head_frame)
+            .expect("in-flight batch is recorded")
+            .clone();
+        dispatcher.settle_head(head.fence).unwrap();
+    }
+
+    let mut launcher = LauncherModel::new();
+    launcher.expect_preset(plan.preset);
+    launcher.select_plan(plan);
+    launcher.observe_frame_loop(dispatcher.stats());
+    launcher.observe_gate(GateStatus::Unavailable);
+
+    let blocked = launcher.decide();
+    assert_eq!(blocked.blocks(), &[LaunchBlock::GateUnavailable]);
+    println!(
+        "launcher_verdict_unavailable blocked=true blocks=1 gate=unavailable process_started=false"
+    );
+
+    // Caller-supplied synthetic gate sample only; not a measured gate pass.
+    launcher.observe_gate(GateStatus::Evaluated(Vec::new()));
+    let ready = launcher.decide();
+    assert!(ready.is_synthetic_ready());
+    let LaunchVerdict::SyntheticReady {
+        preset,
+        plan: ready_plan,
+    } = ready
+    else {
+        panic!("expected synthetic-ready verdict");
+    };
+    println!(
+        "launcher_verdict_synthetic_ready preset={} native_cap={} displayed_cap={} process_started=false settings_written=false readiness_touched=false",
+        preset.label(),
+        ready_plan.native_cap_fps,
+        ready_plan.displayed_fps()
+    );
+
+    let stats = launcher.stats();
+    println!(
+        "launcher_stats decisions={} blocked={} synthetic_ready={} plan_selections={} gate_observations={} frame_observations={}",
+        stats.decisions,
+        stats.blocked_decisions,
+        stats.synthetic_ready_decisions,
+        stats.plan_selections,
+        stats.gate_observations,
+        stats.frame_observations
+    );
+
+    assert_eq!(stats.decisions, 2);
+    assert_eq!(stats.blocked_decisions, 1);
+    assert_eq!(stats.synthetic_ready_decisions, 1);
+    assert_eq!(stats.frame_observations, 1);
 }
 
 /// Exercises the four-mode AutoTune policy model. This prints source-derived

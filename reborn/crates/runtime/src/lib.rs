@@ -5,6 +5,7 @@ pub mod autotune;
 pub mod frame;
 pub mod frame_loop;
 pub mod gate;
+pub mod launcher;
 pub mod present;
 pub mod scheduler;
 pub mod submission;
@@ -16,6 +17,7 @@ pub use autotune::{
 pub use frame_loop::{
     FrameLoop, FrameLoopError, FrameLoopInput, FrameLoopOutcome, FrameLoopStats, GateStatus,
 };
+pub use launcher::{LaunchBlock, LaunchVerdict, LauncherModel, LauncherStats};
 pub use present::{
     FramegenInput, PresentError, PresentPlan, PresentPlanner, PresentPolicy, PresentStats,
     PresentTiming,

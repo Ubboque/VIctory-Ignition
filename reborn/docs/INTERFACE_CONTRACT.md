@@ -128,6 +128,13 @@ redefine ownership in one crate.
   native frame behind.
 - A frame loop reports `Unavailable` when no gate sample is supplied; it never
   fabricates a sample to produce a gate result.
+- `LauncherModel` is an in-memory policy verdict only. It consumes plan, frame
+  counters, and a caller-supplied gate status; it never reads or writes settings
+  or environment variables, changes readiness markers, starts a process, or
+  deploys.
+- `SyntheticReady` is not authorization to launch. A missing plan, unavailable
+  gate, failed gate, absent synthetic frames, rejected frames, rejected
+  settlements, or mode mismatch each block in memory before any external action.
 - A run identity must state commit, working tree, executable hash, settings,
   hardware, driver, workload, and gate configuration. Derived, estimated,
   inferred, and measured numbers are labeled separately.

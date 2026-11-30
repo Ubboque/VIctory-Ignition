@@ -70,8 +70,9 @@ pub struct FrameLoopInput {
     pub present_timing: PresentTiming,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum GateStatus {
+    #[default]
     Unavailable,
     Evaluated(Vec<GateFailure>),
 }

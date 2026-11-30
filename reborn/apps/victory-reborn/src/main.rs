@@ -41,6 +41,10 @@ fn main() {
         bench::run_frame_loop();
         return;
     }
+    if args.iter().any(|arg| arg == "--bench-launcher") {
+        bench::run_launcher();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

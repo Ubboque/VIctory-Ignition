@@ -550,3 +550,65 @@ Repeat log: `local-kbm/phase7-frame-loop-bench-v1-repeat.log`, SHA-256
 This checkpoint does not create a D3D12 device, query DXGI, call Streamline,
 touch a swap chain, apply settings, or launch the game. No gameplay FPS, VRAM,
 stutter, or readiness result is claimed.
+
+## Checkpoint 12 — pure synthetic launcher/handoff model
+
+### Implemented
+
+- `runtime::launcher::{LauncherModel, LaunchVerdict, LaunchBlock, LauncherStats}`
+  consumes an AutoTune plan, frame-loop counters, and a caller-supplied gate
+  status to produce an in-memory handoff verdict.
+- `LaunchBlock` reports `NoPlan`, `GateUnavailable`, `GateFailed`,
+  `NoSyntheticFrames`, `RejectedFrames`, `RejectedSettlements`, and
+  `ModeMismatch`. `decide()` collects all applicable blocks instead of hiding
+  later diagnostics behind an early return.
+- `SyntheticReady` requires a selected plan, an evaluated gate with no failures,
+  observed native frames, zero rejected frames, zero rejected settlements, and
+  a matching expected mode. It is a policy verdict only: no process starts, no
+  settings or environment variables are written, and no readiness marker or
+  deployed file is touched.
+- `GateStatus::default()` is `Unavailable`, preserving fail-closed behavior for
+  a launcher that has not observed a gate sample.
+- `victory-reborn --bench-launcher` runs `16` synthetic native frames through the
+  frame loop, then shows both the unavailable-gate block and a synthetic-ready
+  verdict from a caller-supplied gate sample. Neither path launches anything.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 94 passed, 0 failed
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-launcher` — 1 recorded run
+  plus 3 repeated runs, identical contract counters, 0 failures.
+
+### Measured synthetic results
+
+Run identity is `launcher-synthetic-v1`. Raw log:
+`local-kbm/phase8-launcher-validation-v1.log`, SHA-256
+`54B0A662AD80611B7440DC3DD9775617B8ADA5519AE2C40FE09DF79AE519BF77`.
+Stress log: `local-kbm/phase8-launcher-concurrent-stress-v1.log`, SHA-256
+`F40FD3EB245D59439153477D6C368A166736A81D003FB344F38F9CC300E1256B`.
+Bench log: `local-kbm/phase8-launcher-bench-v1.log`, SHA-256
+`0A38B7D1DB08556FF09890CE1BC40CBC122AC8903653BB7BB85F2A5FD8C45112`.
+Repeat log: `local-kbm/phase8-launcher-bench-v1-repeat.log`, SHA-256
+`DAC47688CCE1823E20B22503B9616BD62DCD7F75658F1E25E0B59FBC1E535BDA`.
+
+- unavailable gate: `1` blocked verdict with `1` block — measured fail-closed
+  behavior; no verdict was synthesized from a missing sample.
+- synthetic-ready verdict: preset `performance`, native cap `30`, displayed cap
+  `60`, `process_started=false`, `settings_written=false`,
+  `readiness_touched=false` — measured in-memory result; caps are source-derived
+  policy, not measured FPS.
+- launcher stats: `2` decisions, `1` blocked, `1` synthetic-ready, `1` plan
+  selection, `2` gate observations, `1` frame observation — measured synthetic
+  counters across 4 identical runs.
+- gate sample used for the ready path is caller-supplied and synthetic; it is
+  not a measured gate pass and authorizes no launch.
+
+This checkpoint does not create a D3D12 device, start a game process, write
+settings or environment variables, change a readiness marker, replace a deployed
+file, or deploy anything. No gameplay FPS, VRAM, stutter, or readiness result is
+claimed.

@@ -142,11 +142,27 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   `0` rejections, loop wall time `0.007–0.009 ms` across `4` runs.
   Classification: measured synthetic counters, not hardware timing or FPS.
 
-### Phases 8–9 — rendering, launcher and final gate
+### Phase 8 — pure synthetic launcher/handoff model
+
+- **State:** in-memory contract checkpoint complete; no process, settings, or
+  readiness side effects.
+- `LauncherModel` consumes an AutoTune plan, frame-loop counters, and a
+  caller-supplied gate status. It emits `SyntheticReady` only when the plan,
+  mode, gate, frame, and settlement checks all pass.
+- A missing plan, unavailable gate, failed gate, absent frames, rejected frames,
+  rejected settlements, or mode mismatch blocks in memory. `Unavailable` is the
+  fail-closed default and is never converted into a pass.
+- Synthetic benchmark: `1` unavailable-gate block and `1` synthetic-ready verdict
+  from a caller-supplied gate sample, `process_started=false`,
+  `settings_written=false`, `readiness_touched=false` across `4` runs.
+  Classification: measured synthetic counters; caps are source-derived policy.
+
+### Phase 9 — rendering and final gate
 
 - **State:** not started in the independent rebuild.
-- The existing core config, gate contract, and sync plan are present but not
-  connected to a real rendering path or measured gate sample.
+- The existing core config, gate contract, sync plan, frame loop, and launcher
+  model are present but not connected to a real rendering path or measured gate
+  sample.
 - Native 30 FPS / displayed 60 FPS and Project 10GB remain targets, not
   achievements. No FPS, stutter, VRAM, or gameplay measurement is claimed.
 
@@ -282,6 +298,29 @@ Frame-loop checkpoint validation:
   `phase7-frame-loop-bench-v1-repeat.log` (SHA-256
   `53A711D64C1D6A05AD40FE42D9F83C6A265DB3FE49C1E43424F307502D088212`).
 
+Launcher checkpoint validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `94 passed, 0 failed`
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 37, app 0). Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --bench-launcher` — 1 recorded run
+  and 3 repeated runs, `0 failures`. `1` unavailable-gate block, `1`
+  synthetic-ready verdict from a caller-supplied gate sample,
+  `process_started=false`, `settings_written=false`,
+  `readiness_touched=false`. Classification: measured synthetic counters; the
+  ready verdict is an in-memory policy result, not authorization to launch.
+- Raw evidence: `local-kbm/phase8-launcher-validation-v1.log` (SHA-256
+  `54B0A662AD80611B7440DC3DD9775617B8ADA5519AE2C40FE09DF79AE519BF77`),
+  `phase8-launcher-concurrent-stress-v1.log` (SHA-256
+  `F40FD3EB245D59439153477D6C368A166736A81D003FB344F38F9CC300E1256B`),
+  `phase8-launcher-bench-v1.log` (SHA-256
+  `0A38B7D1DB08556FF09890CE1BC40CBC122AC8903653BB7BB85F2A5FD8C45112`), and
+  `phase8-launcher-bench-v1-repeat.log` (SHA-256
+  `DAC47688CCE1823E20B22503B9616BD62DCD7F75658F1E25E0B59FBC1E535BDA`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -301,6 +340,10 @@ Frame-loop checkpoint validation:
 - Synthetic frame loop counts `32` displayed frames from `16` native frames
   without submitting any displayed frame, settles all fences, and reports the
   gate as unavailable. Classification: measured synthetic contract check.
+- Synthetic handoff blocks on an unavailable gate and emits a synthetic-ready
+  verdict only from a caller-supplied gate sample, with `0` process starts,
+  settings writes, or readiness touches. Classification: measured synthetic
+  contract check; no launch was authorized or performed.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -311,20 +354,20 @@ Frame-loop checkpoint validation:
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
-3. Synthetic submission, present, AutoTune, and frame-loop policies exist, but
-   no real rendering path connects the gate, DXGI, Streamline, or a swap chain.
-   Confidence: high.
+3. Synthetic submission, present, AutoTune, frame-loop, and launcher policies
+   exist, but no real rendering path connects the gate, DXGI, Streamline, or a
+   swap chain. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample: C free `21.00 GB`, D free `684.49 GB`, free physical
-   RAM `6.91 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
+5. Latest resource sample: C free `21.00 GB`, D free `684.48 GB`, free physical
+   RAM `6.29 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
    Classification: measured. Confidence: high.
 
 ## Next steps
 
-1. Continue with the safest independent subsystem work: add a synthetic launcher
-   state model that consumes AutoTune plans and frame-loop stats without writing
-   settings, launching the game, or fabricating gate samples.
+1. Continue with the safest independent subsystem work: add a synthetic run
+   identity/telemetry snapshot contract that labels measured, derived,
+   estimated, inferred, and unavailable values without fabricating a gate pass.
 2. Keep the pure gate contract fail-closed until real measured samples exist.
 3. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
    tests, repeated concurrency stress, and a raw benchmark log outside the
