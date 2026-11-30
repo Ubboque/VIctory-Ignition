@@ -139,6 +139,14 @@ impl ResourceRecord {
     }
 }
 
+/// A reclamation snapshot taken under a registry shard read lock. It carries
+/// the resource generation so finalisation can detect reuse after an external
+/// fence wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReclaimClaim {
+    pub handle: ResourceHandle,
+}
+
 /// Sharded unified registry. There is no global resource lock and no blocking
 /// GPU wait inside any method.
 pub struct UnifiedRegistry<B: BackingProvider = SyntheticBacking> {
@@ -947,6 +955,22 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         candidates
     }
 
+    /// Phase 1 of the bounded reclamation sequence: claim candidates while
+    /// shard locks are held, then release them before any fence wait.
+    pub fn claim_reclaim(&self, pressure: &PressureController, max: usize) -> Vec<ReclaimClaim> {
+        self.reclaim_candidates(pressure, max)
+            .into_iter()
+            .map(|handle| ReclaimClaim { handle })
+            .collect()
+    }
+
+    /// Final phase after the caller has completed any queue fence wait outside
+    /// registry locks. Generation and reclaimability are revalidated here; a
+    /// stale claim fails closed instead of releasing reused backing.
+    pub fn finalize_reclaim(&self, claim: ReclaimClaim) -> Result<Bytes, MemoryError> {
+        self.reclaim(claim.handle)
+    }
+
     /// Releases backing and bumps generation. A stale handle cannot reclaim a
     /// reused allocation. No fence wait happens here.
     pub fn reclaim(&self, handle: ResourceHandle) -> Result<Bytes, MemoryError> {
@@ -1058,7 +1082,10 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, mpsc};
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
 
     use super::*;
 
@@ -1349,5 +1376,48 @@ mod tests {
         let ledger = registry.ledger(0);
         assert_eq!(ledger.committed, 0);
         assert_eq!(ledger.duplicate, 0);
+    }
+
+    #[test]
+    fn reclaim_claim_releases_lock_before_external_wait() {
+        let registry = Arc::new(UnifiedRegistry::new(2, SyntheticBacking::default()));
+        let h = declare(&registry, 40, 512);
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        registry.observe_frame(FrameId::new(200), &PressureController::default());
+        let claims = registry.claim_reclaim(&PressureController::default(), 8);
+        assert_eq!(claims.len(), 1);
+
+        let (tx, rx) = mpsc::channel();
+        let concurrent = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            concurrent
+                .touch(h, FrameId::new(201), Authority::Gpu)
+                .unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert!(matches!(
+            registry.finalize_reclaim(claims[0]),
+            Err(MemoryError::NotReclaimable)
+        ));
+    }
+
+    #[test]
+    fn stale_reclaim_claim_fails_closed_and_can_be_retried() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let h = declare(&registry, 41, 256);
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        registry.observe_frame(FrameId::new(200), &PressureController::default());
+        let claim = registry.claim_reclaim(&PressureController::default(), 8)[0];
+        assert_eq!(registry.finalize_reclaim(claim).unwrap(), 256);
+        assert!(matches!(
+            registry.finalize_reclaim(claim),
+            Err(MemoryError::StaleHandle { .. })
+        ));
+        assert!(
+            registry
+                .claim_reclaim(&PressureController::default(), 8)
+                .is_empty()
+        );
     }
 }

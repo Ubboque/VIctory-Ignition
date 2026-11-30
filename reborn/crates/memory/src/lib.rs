@@ -17,4 +17,4 @@ pub use dirty::DirtyRanges;
 pub use error::MemoryError;
 pub use ledger::MemoryLedger;
 pub use pressure::PressureController;
-pub use registry::{ResourceHandle, ResourceRecord, UnifiedRegistry};
+pub use registry::{ReclaimClaim, ResourceHandle, ResourceRecord, UnifiedRegistry};

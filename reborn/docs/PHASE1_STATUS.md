@@ -107,7 +107,7 @@ launched and no deployed executable was changed.
 ### Measured synthetic results
 
 Raw log: `local-kbm/phase1-synthetic-bench.log`, SHA-256
-`988AAF0D07A063DC44A9D97143C587789B100FC096D22A9B9F24DA0718CC4645`.
+`48F404E4A0D735EAA927592FFCB8768E3D772CA9BB9B73A7EA67666E9ED9B807`.
 Repeat log: `local-kbm/phase1-synthetic-bench-repeat.log`.
 
 For 240 declared resources requesting `45,830,592` bytes:
@@ -135,3 +135,33 @@ For 240 declared resources requesting `45,830,592` bytes:
 `os_committed` was unavailable, so ledger `unattributed` is not claimed as
 zero attribution from a real process measurement. No D3D12 device, DXGI query,
 game workload, GPU memory, FPS, or stutter result is claimed.
+
+## Checkpoint 4 — claim/wait/finalise reclamation sequence
+
+### Implemented
+
+- `claim_reclaim()` snapshots reclaimable candidates while shard locks are
+  held, then releases those locks.
+- `finalize_reclaim()` reacquires the registry shard, revalidates generation
+  and reclaimability, and fails closed on stale claims.
+- The benchmark now exercises `claim_reclaim()` → external phase →
+  `finalize_reclaim()` for both the primary and reuse reclamation cycles.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 47 passed, 0 failed
+  (`core` 10, `gpu` 5, `memory` 26, `runtime` 6, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-phase1` — 3 repeated runs
+  after the sequence change, identical allocator counters, 0 failures.
+- New tests prove a concurrent registry operation completes while an external
+  wait phase is in progress, and that a stale claim fails closed instead of
+  releasing reused backing.
+
+### Measurement status
+
+No new hardware or workload result is claimed. All values remain synthetic
+source-level measurements as classified in checkpoint 3.

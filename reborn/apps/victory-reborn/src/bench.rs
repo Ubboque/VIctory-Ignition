@@ -185,15 +185,19 @@ pub fn run_phase1() {
         registry.withdraw_view(*view).expect("withdraw view");
     }
     registry.observe_frame(FrameId::new(1000), &pressure);
-    let candidates = registry.reclaim_candidates(&pressure, owners.len());
-    println!("reclaim_candidates={}", candidates.len());
+    let claims = registry.claim_reclaim(&pressure, owners.len());
+    println!("reclaim_candidates={}", claims.len());
 
     let reclaim_at = Instant::now();
     let mut reclaimed = 0u64;
-    for (handle, _) in &owners {
-        reclaimed = reclaimed.saturating_add(registry.reclaim(*handle).expect("reclaim owner"));
+    for claim in &claims {
+        reclaimed = reclaimed.saturating_add(
+            registry
+                .finalize_reclaim(*claim)
+                .expect("finalize owner reclaim"),
+        );
         residency
-            .release(handle.id)
+            .release(claim.handle.id)
             .expect("release synthetic residency claim");
     }
     let reclaim_ms = ms(reclaim_at.elapsed());
@@ -228,8 +232,11 @@ pub fn run_phase1() {
     assert!(reused_ledger.reused_blocks > 0);
 
     registry.observe_frame(FrameId::new(3000), &pressure);
-    for handle in &reused {
-        registry.reclaim(*handle).expect("reclaim reused owner");
+    let reuse_claims = registry.claim_reclaim(&pressure, reused.len());
+    for claim in &reuse_claims {
+        registry
+            .finalize_reclaim(*claim)
+            .expect("reclaim reused owner");
     }
     let heap_bytes = registry.reclaim_empty_heaps();
     let final_ledger = registry.ledger(0);
