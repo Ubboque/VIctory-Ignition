@@ -12,7 +12,8 @@ use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
 use victory_reborn_d3d12::{
     D3dBackingProvider, HeapKind, QueueKind, VideoMemorySample, create_buffer_heap,
-    create_command_queue, create_probe_window, create_swap_chain, detect_device, upload_and_verify,
+    create_command_queue, create_probe_window, create_swap_chain, detect_device,
+    present_clear_frames, upload_and_verify,
 };
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
@@ -995,6 +996,99 @@ pub fn run_hw_swapchain() {
     println!(
         "shared_current_usage_delta_swap_chain_dropped_bytes={} class=derived source=after_minus_before",
         delta_bytes(before.shared.current_usage, after_drop.shared.current_usage)
+    );
+    println!("release_to_baseline_claimed=false class=contract");
+}
+
+/// Standalone render-target clear and real presentation probe. It creates RTVs
+/// for a hidden flip-discard swap chain, clears the current back buffer through
+/// one direct command list per frame, waits on the graphics queue's own fence,
+/// and calls `Present`. It does not launch a game or attach Streamline/FSR.
+pub fn run_hw_present() {
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 64;
+    const BUFFER_COUNT: u32 = 2;
+    const FRAMES: usize = 30;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+    const CLEAR_COLOR: [f32; 4] = [0.02, 0.04, 0.08, 1.0];
+
+    println!("run_id=hw-present-probe-v1");
+    println!("classification=measured-hardware");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=rtv-clear-and-real-present; no game/deploy");
+    println!("swap_chain_width={WIDTH} class=policy-input");
+    println!("swap_chain_height={HEIGHT} class=policy-input");
+    println!("swap_chain_buffer_count={BUFFER_COUNT} class=policy-input");
+    println!("present_frames_requested={FRAMES} class=policy-input");
+    println!("clear_color_rgba={:?} class=policy-input", CLEAR_COLOR);
+    println!("hidden_window_created=true class=fact");
+    println!("window_visible=false class=fact");
+    println!("streamline_fsr_attached=false class=fact");
+    println!("gameplay_fps_claim=false class=contract");
+
+    let device = detect_device().expect("a real hardware D3D12 device");
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+    let queue = create_command_queue(&device.device, QueueKind::Graphics)
+        .expect("a real graphics command queue");
+    for line in queue.report_lines() {
+        println!("{line}");
+    }
+    let window = create_probe_window(WIDTH, HEIGHT).expect("a hidden probe window");
+    let swap_chain = create_swap_chain(&window, &queue, WIDTH, HEIGHT, BUFFER_COUNT)
+        .expect("a real DXGI flip-discard swap chain");
+    for line in swap_chain.report_lines() {
+        println!("{line}");
+    }
+
+    let before = device
+        .query_video_memory()
+        .expect("before-present memory query");
+    print_video_memory_stage("before_present", &before);
+
+    let probe_started = Instant::now();
+    let probe = present_clear_frames(
+        &device.device,
+        &queue,
+        &swap_chain,
+        FRAMES,
+        CLEAR_COLOR,
+        WAIT_TIMEOUT,
+    )
+    .expect("a real clear and present sequence");
+    let probe_wall_ms = ms(probe_started.elapsed());
+    for line in probe.report_lines() {
+        println!("{line}");
+    }
+    println!(
+        "present_sequence_wall_ms={:.3} class=measured source=std_instant",
+        probe_wall_ms
+    );
+    println!(
+        "derived_present_rate_hz_from_sequence={:.3} class=derived source=frames_over_total_wall",
+        FRAMES as f64 / (probe_wall_ms / 1000.0)
+    );
+
+    assert_eq!(probe.frames_presented, FRAMES);
+    assert_eq!(probe.command_lists_submitted, FRAMES);
+    assert_eq!(probe.fence_value, FRAMES as u64);
+    assert_eq!(probe.fence_observed, probe.fence_value);
+
+    let after = device
+        .query_video_memory()
+        .expect("after-present memory query");
+    print_video_memory_stage("after_present_resources_live", &after);
+    println!(
+        "dedicated_current_usage_delta_present_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_present_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(before.shared.current_usage, after.shared.current_usage)
     );
     println!("release_to_baseline_claimed=false class=contract");
 }

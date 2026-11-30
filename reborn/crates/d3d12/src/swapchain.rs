@@ -159,9 +159,8 @@ impl SwapChainReport {
 /// struct drops the held references and then the swap chain; the probe window
 /// must outlive it.
 pub struct SwapChainProbe {
-    // Held for lifetime and deterministic release; no render path reads them.
-    _back_buffers: Vec<ID3D12Resource>,
-    _swap_chain: IDXGISwapChain3,
+    back_buffers: Vec<ID3D12Resource>,
+    swap_chain: IDXGISwapChain3,
     report: SwapChainReport,
 }
 
@@ -170,14 +169,22 @@ impl SwapChainProbe {
         self.report
     }
 
+    pub fn held_back_buffer_count(&self) -> usize {
+        self.back_buffers.len()
+    }
+
+    pub(crate) fn swap_chain(&self) -> &IDXGISwapChain3 {
+        &self.swap_chain
+    }
+
     pub fn report_lines(&self) -> Vec<String> {
         let mut lines = self.report.report_lines();
         lines.extend([
             "back_buffer_ownership=swap-chain-owned; probe-holds-com-references class=contract"
                 .to_string(),
-            "render_target_views_created=0 class=fact".to_string(),
-            "present_calls=0 class=fact".to_string(),
-            "submitted_command_lists=0 class=fact".to_string(),
+            "render_target_views_at_creation=0 class=fact".to_string(),
+            "present_calls_at_creation=0 class=fact".to_string(),
+            "submitted_command_lists_at_creation=0 class=fact".to_string(),
         ]);
         lines
     }
@@ -268,8 +275,8 @@ pub fn create_swap_chain(
     };
 
     Ok(SwapChainProbe {
-        _back_buffers: back_buffers,
-        _swap_chain: swap_chain,
+        back_buffers,
+        swap_chain,
         report,
     })
 }

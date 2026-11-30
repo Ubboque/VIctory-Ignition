@@ -228,3 +228,11 @@ production behavior.
 - Streamline and FSR proxies must not be implied by a bare DXGI swap chain. A
   swap-chain checkpoint must state `streamline_fsr_attached=false` until an
   explicit proxy integration checkpoint exists.
+- A render-target/present probe may create RTVs and submit one direct command
+  list per native probe frame, but it must report exact present and submission
+  counts and wait only the graphics queue's own fence. A newly created command
+  list must be closed before the first allocator reset.
+- Standalone clear/present interval and rate numbers are measured or derived
+  from the probe's own `std::Instant` calls. They are never native gameplay FPS,
+  displayed FPS with frame generation, or stutter evidence. A checkpoint must
+  print `gameplay_fps_claim=false` until a real game-frame source exists.

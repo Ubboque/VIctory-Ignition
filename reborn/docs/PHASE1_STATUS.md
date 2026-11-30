@@ -1110,3 +1110,81 @@ Across all 4 runs:
 This checkpoint does not connect the swap chain to registry authority, create
 render target views, clear or render a frame, call `Present`, measure frame
 timing, or claim FPS, stutter, or gameplay VRAM improvement.
+
+## Checkpoint 21 — real render-target clear and presentation
+
+### Implemented
+
+- `victory-reborn-d3d12::present` creates an RTV heap for all swap-chain back
+  buffers, one direct command allocator, and one direct command list.
+- Each native probe frame transitions the current back buffer
+  `PRESENT → RENDER_TARGET`, clears it with the requested RGBA color, transitions
+  it back, submits one command list, signals and waits only the graphics
+  queue's own fence, then calls DXGI `Present`.
+- The command list is explicitly closed once after creation before the first
+  allocator reset. The first hardware attempt failed at `ResetCommandAllocator`
+  with `0x80004005`; the failed raw log is preserved and the fix is source-traced
+  to the initial close.
+- `victory-reborn --hw-present` is opt-in and reports measured presentation
+  counts, queue-local fence values, `std::Instant` intervals, and explicit
+  `gameplay_fps_claim=false`.
+- No shader, texture, pipeline, frame-generation input, Streamline/FSR proxy,
+  game process, settings write, readiness touch, or deploy is involved.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 114 passed, 0 failed
+  (`core` 14, `d3d12` 15, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-present` — 1 recorded success
+  plus 3 repeated successes, 4 successes, 0 failures after the allocator fix.
+
+### Measured hardware evidence
+
+Validation log: `local-kbm/phase10-hw-present-validation-v1.log`, SHA-256
+`EE81B40B06166F05692411F47BCA912B68F4708A91923C1E11502E98AE3EA23F`.
+Stress log: `local-kbm/phase10-hw-present-concurrent-stress-v2.log`, SHA-256
+`2D5BB1E2B991E4A03AA5EC39E4EF3128B23680D167C4AF927D2A25479700604F`.
+Preserved failed attempt:
+`local-kbm/phase10-hw-present-bench-v1-failed-initial-reset.log`, SHA-256
+`A0806435C4C6D52EB2F8551C55F4FA4A77F48C71E7FF59D990AC41A609A2F9E6`.
+Bench log: `local-kbm/phase10-hw-present-bench-v2.log`, SHA-256
+`6DF8163DE6FE49AEAE6FAFF855F7E4B6DC97095BB993A0C684F1FA1C736BB39E`.
+Repeat log: `local-kbm/phase10-hw-present-bench-v2-repeat.log`, SHA-256
+`43321FD711205FE93856CBE0C83CB76074F2E20D827BDA97803A94D2B21C5614`.
+Release executable SHA-256:
+`DEECBE444FB0665AB4E304A6C73C6961A20EBC8EEC5E955A5B788423AC7BDA7C`.
+
+Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+processors; NVIDIA GeForce RTX 3060 driver `32.0.16.2101` dated `2026-10-19`.
+Build configuration: Cargo release profile reported as `optimized + debuginfo`.
+Scenario: one process per run, one hidden 64 × 64 window, one two-buffer
+flip-discard chain, 30 direct command lists, 30 graphics fence signals, and 30
+presents. Allocation stack capture is unavailable; ownership is source-traced
+to the probe and COM handles, and no shader/pipeline/cache path is involved.
+
+Across all 4 successes:
+
+- `30` presentations and `30` submitted direct command lists were reported;
+  graphics fence value `30` was observed as `30` — measured.
+- Frame interval mean `32.249–32.415 ms`, p95 `33.350–33.428 ms`, max
+  `33.369–33.534 ms`, and minimum `8.306–13.759 ms` — measured from
+  `std::Instant`, not gameplay frame time.
+- Present wall mean `27.322–30.754 ms` and p95 `28.873–32.171 ms` — measured.
+- Whole-sequence wall `969.034–973.901 ms`; derived sequence rate
+  `30.804–30.959 Hz` and derived interval rate `30.850–31.009 Hz`. These are
+  derived from a standalone clear/present workload, not native gameplay FPS.
+- Process-scoped dedicated usage rose from `12,447,744` to `12,709,888` bytes,
+  derived delta `+262,144`; shared usage rose from `24,997,888` to
+  `28,512,256`–`28,512,256` bytes (one run at `28,119,040`), derived delta
+  `+3,121,152`–`+3,514,368`. No release-to-baseline claim is made.
+- Resource sample after probing: C free `20.72 GB`, D free `684.07 GB`, free
+  physical RAM `6.54 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint does not connect RTV/present work to `UnifiedRegistry`
+authority, submit registry-owned GPU resources, connect the runtime frame loop,
+measure native gameplay frames, evaluate a real gate sample, or claim gameplay
+FPS, VRAM improvement, or stutter improvement.

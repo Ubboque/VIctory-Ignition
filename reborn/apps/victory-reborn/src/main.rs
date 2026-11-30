@@ -77,6 +77,10 @@ fn main() {
         bench::run_hw_swapchain();
         return;
     }
+    if args.iter().any(|arg| arg == "--hw-present") {
+        bench::run_hw_present();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

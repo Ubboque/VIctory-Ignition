@@ -11,6 +11,7 @@
 pub mod backing;
 pub mod device;
 pub mod heap;
+pub mod present;
 pub mod queue;
 pub mod swapchain;
 pub mod upload;
@@ -21,6 +22,7 @@ pub use device::{
     detect_device,
 };
 pub use heap::{HeapKind, HeapLayout, PlacedBuffer, RealHeap, create_buffer_heap};
+pub use present::{PresentProbe, present_clear_frames};
 pub use queue::{QueueKind, RealCommandQueue, WaitResult, create_command_queue};
 pub use swapchain::{
     ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window, create_swap_chain,
