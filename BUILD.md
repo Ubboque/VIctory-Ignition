@@ -1,4 +1,4 @@
-# Building VIctory-Ignition
+# Building Victory Ignition Reborn
 
 This tutorial builds the launcher/exe **before you touch the game dump**. You do not need the game files to build. The build output goes into `target\`; it never modifies your game folder.
 
@@ -28,7 +28,7 @@ git clone https://github.com/Ubboque/VIctory-Ignition.git
 cd VIctory-Ignition
 ```
 
-## 3. Build the exact candidate exe
+## 3. Build the current source
 
 ```powershell
 cargo build --locked --profile diag -p victory --features diagnostics
@@ -52,7 +52,10 @@ The committed artifact in `artifacts\victory.exe` has this hash:
 E45737511430E6175109E43E9774CBA23008837E74DD151A2CCD6769B0FB2146
 ```
 
-If your rebuild hash differs, check that you used Rust `1.98.1`, the `x86_64-pc-windows-msvc` target, and the exact build command above.
+That hash identifies the historical candidate built from `47275f5`. Current
+`main` includes later native-input and Reborn fence changes, so a current-source
+build is expected to have a different hash. Record your source commit and new
+hash together. See [BUILD_INFO.md](BUILD_INFO.md).
 
 ## 4. Plain release build
 
@@ -71,14 +74,20 @@ Output:
 ## 5. Tests
 
 ```powershell
-cargo test -p victory-gpu --lib --features diagnostics --quiet
-cargo test -p victory --quiet
+cargo test --locked -p victory-gpu --lib --features diagnostics --quiet -- --test-threads=1
+cargo test --locked -p victory --quiet
 ```
 
-At the committed candidate:
+At the historical committed executable:
 
 - `victory-gpu`: **549 passed, 0 failed**
 - `victory`: **31 + 2 passed, 0 failed**
+
+The Reborn source checkpoint has **557 GPU tests passed, 0 failed, 39 ignored**
+with one test thread, and **31 + 2 launcher tests passed**. An initial parallel
+GPU run failed the existing real-thread timeline test; the serial run passed.
+See [checkpoint validation and limits](docs/REBORN_CHECKPOINT.md). Hardware
+gameplay and release-profile validation remain pending.
 
 ## 6. Before you touch the untouched game dump
 

@@ -39,6 +39,8 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 #[cfg(windows)]
+mod gpu_sync;
+#[cfg(windows)]
 mod feedback;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -393,10 +393,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
-        }
+        crate::gpu_sync::wait(&a.fence, a.event, a.value)?;
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -1063,11 +1060,8 @@ fn card_clock_watch(clock: &'static CardClock) {
             }
             state.0
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
+        if let Err(error) = crate::gpu_sync::wait(&clock.fence, event, target) {
+            fail(format_args!("GPU clock fence {target} could not be waited for: {error}"));
         }
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4402,12 +4396,11 @@ fn late_helper() {
         };
         // The card first, without the submission lock: the submitting
         // thread prepares and sends meanwhile.
-        // SAFETY: our fence and event.
-        unsafe {
-            if host.fence.SetEventOnCompletion(target, event).is_ok() {
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(Some(target));
-                WaitForSingleObject(event, INFINITE);
+        {
+            #[cfg(feature = "diagnostics")]
+            let _card = crate::timeline::card_wait(Some(target));
+            if let Err(error) = crate::gpu_sync::wait(&host.fence, event, target) {
+                fail(format_args!("late GPU fence {target} could not be waited for: {error}"));
             }
         }
         {
@@ -4481,7 +4474,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let written = line.written.clone();
     let resource = format!("fence target {}, reason {why}, {} late entries", line.target, line.line.len());
     drop(line);
-    let completed = unsafe { host().map(|h| h.fence.GetCompletedValue()).unwrap_or(0) };
+    let completed = host().map(|h| h.completed()).unwrap_or(0);
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
@@ -4551,8 +4544,7 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
+                let completed = host.completed();
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -4579,14 +4571,8 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                if let Err(error) = crate::gpu_sync::wait(&host.fence, event, target) {
+                    fail(format_args!("relay GPU fence {target} could not be waited for: {error}"));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -5157,8 +5143,8 @@ impl Host {
 
     /// Highest fence value completed on the direct queue.
     pub(crate) fn completed(&self) -> u64 {
-        // SAFETY: plain fence query on a live fence.
-        unsafe { self.fence.GetCompletedValue() }
+        crate::gpu_sync::completed(&self.fence)
+            .unwrap_or_else(|error| fail(format_args!("GPU completion query failed: {error}")))
     }
 
     /// A new list, open for recording.
@@ -5905,10 +5891,9 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    crate::gpu_sync::wait(&fence, event, sent)?;
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5920,10 +5905,9 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                crate::gpu_sync::wait(&fence, event, sent)?;
                 Ok(after)
             })()
         };
@@ -6226,9 +6210,8 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    crate::gpu_sync::wait(&self.fence, self.event, *submitted)?;
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6499,19 +6482,15 @@ impl Host {
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
-                // SAFETY: the fence and event are ours, under the
-                // submission lock; `submitted` is the last value signalled.
-                unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                {
+                    working(false);
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    let result = crate::gpu_sync::wait(&self.fence, self.event, *submitted);
+                    stood(waiting);
+                    working(true);
+                    if let Err(e) = result {
+                        fail(format_args!("submissions sent ahead could not be waited for: {e}"));
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -7005,22 +6984,20 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signalled = self.queue.Signal(&self.fence, *submitted);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                if let Err(e) = signalled {
+                    fail(format_args!("host submission could not be signalled: {e}"));
+                }
+                working(false);
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                let waited = crate::gpu_sync::wait(&self.fence, self.event, *submitted);
+                stood(started);
+                working(true);
+                if let Err(e) = waited {
+                    fail(format_args!("host submission could not be waited for: {e}"));
                 }
             }
             // With timing on each group is one of `runs` (and the compare

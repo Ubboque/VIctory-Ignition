@@ -1,29 +1,27 @@
-# 🔥 Victory-Ignition
+# Victory Ignition Reborn
 
-**Less stuttering. Smarter streaming. Better performance.**
+**A continued rebuild of Victory-Ignition, focused on safe GPU resource management, smoother frame pacing and bounded memory use.**
 
-Victory-Ignition is an experimental, performance-focused fork of Victory-NVIDIA, designed to improve resource management, rendering efficiency and frame pacing on consumer-grade hardware.
+Victory Ignition Reborn is an experimental Windows compatibility-layer project built on Victory and Victory-NVIDIA. Development targets consumer hardware, with particular attention to the Intel i5-12400F, NVIDIA RTX 3060 12 GB and 16 GB RAM development machine.
 
-The project focuses on making the compatibility layer more efficient, particularly for systems with limited RAM and mid-range NVIDIA GPUs.
+**Status: active development.** The Reborn name marks the next development phase of the existing Ignition source line. The launcher is still named `victory.exe`. Stable gameplay, Project 10GB memory targets and the native-FPS milestones remain unverified.
 
-## 🚀 Key Features
+## Latest rebuild checkpoint
 
-- **Predictive Resource Streaming** — Uses position, direction and velocity to anticipate upcoming zones and prepare resources in the background.
-- **Dynamic Resource Unloading** — Reclaims resources from inactive areas when safe.
-- **Memory Optimisation** — Reduces unnecessary allocations, resource retention and memory pressure.
-- **Improved Loading System** — Prepares rendering resources during loading transitions.
-- **Asynchronous GPU Resource Management** — Reduces unnecessary blocking operations.
-- **Reduced CPU Lock Contention** — Improves parallel resource processing.
-- **Native GameInput Keyboard/Mouse** — Raw Input mouse movement and wheel axes, persistent mouse device and printable keyboard characters. Implemented in source; pending the next candidate exe.
-- **GPU-Accelerated Texture Detiling** — Offloads supported texture conversion workloads to the GPU.
-- **Shader and Pipeline Optimisation** — Improves compilation scheduling and cache utilisation.
-- **Detailed Performance Telemetry** — Helps identify CPU, GPU, memory and synchronisation bottlenecks.
+The first Reborn checkpoint hardens fence completion in the main GPU submission, late-submission, relay, copy-back and diagnostic replay paths:
 
-## 🧰 Build from source
+- Event-registration errors propagate instead of allowing settlement to continue.
+- Only a successful Windows event wait is accepted.
+- A fence reporting device removal cannot be treated as completed work.
+- The fence is checked again after wake-up, so a stale event cannot authorise resource reuse.
+- Submission failures stop through the existing GPU failure reporter before results are merged or lists recycled.
+- Eight regression tests cover completion, registration failure, wait failure, stale events, device removal and Windows wait statuses.
 
-Build the launcher before you touch the game dump. No game files are required to compile. Full step-by-step instructions are in [BUILD.md](BUILD.md).
+This is a source checkpoint. The previously uploaded executable does not contain these changes. Auxiliary GPU paths and measured gameplay validation remain open. See [checkpoint details and validation](docs/REBORN_CHECKPOINT.md).
 
-Prerequisites: Windows x64, Git, Rustup, and Visual Studio Build Tools with **Desktop development with C++**, MSVC v143 and the Windows 11 SDK. The repo pins Rust `1.98.1` in `rust-toolchain.toml`.
+## Build from source
+
+No game files are needed to compile. Use Windows x64 with Git, Rustup and Visual Studio Build Tools with **Desktop development with C++**, MSVC v143 and the Windows 11 SDK. The repository pins Rust `1.98.1`.
 
 ```powershell
 git clone https://github.com/Ubboque/VIctory-Ignition.git
@@ -31,209 +29,125 @@ cd VIctory-Ignition
 cargo build --locked --profile diag -p victory --features diagnostics
 ```
 
-Output:
-
-```powershell
-.\target\diag\victory.exe
-```
-
-Verify the hash:
+Output: `target\diag\victory.exe`.
 
 ```powershell
 Get-FileHash .\target\diag\victory.exe -Algorithm SHA256
 ```
 
-Committed candidate hash:
-
-```text
-E45737511430E6175109E43E9774CBA23008837E74DD151A2CCD6769B0FB2146
-```
-
-Tests:
-
-```powershell
-cargo test -p victory-gpu --lib --features diagnostics --quiet
-cargo test -p victory --quiet
-```
-
-For a plain release build:
+For a release build without diagnostics:
 
 ```powershell
 cargo build --locked --release -p victory
 ```
 
-Leave the untouched game dump and deployed rollback alone until you intentionally decide to test a candidate. See [BUILD.md](BUILD.md#6-before-you-touch-the-untouched-game-dump) for the safety steps.
+See [the complete build guide](BUILD.md) for prerequisites, output paths and candidate testing.
 
-## 🖥️ Primary Development Hardware
+## Run the checks
 
-| Component | Specification |
+```powershell
+cargo test --locked -p victory-gpu --lib --features diagnostics --quiet -- --test-threads=1
+cargo test --locked -p victory --quiet
+```
+
+The diagnostic timeline tests use process-wide instrumentation and real thread scheduling. This checkpoint records both the initial parallel-suite failure and the serial validation result in [the validation notes](docs/REBORN_CHECKPOINT.md). Tests do not establish gameplay performance or final memory gates.
+
+## Run your own build
+
+Use your own legally obtained title dump. When you choose to test a candidate, put the built `victory.exe` beside a test copy containing `game_scarlett_master.exe`, then run:
+
+```powershell
+.\victory.exe play
+```
+
+Double-clicking `victory.exe` opens the console launcher. Available commands:
+
+```powershell
+.\victory.exe --help
+```
+
+- **F1:** settings menu.
+- **F3:** performance and memory panel.
+- Settings, caches and logs live under `%LOCALAPPDATA%\victory`.
+- Keep the existing deployed rollback executable available when testing a new candidate.
+
+The first run may offer to download optional NVIDIA or AMD helper files from their vendors. Those files are separate from this project.
+
+## Source features and candidate status
+
+| Area | Current status |
 |---|---|
-| CPU | Intel Core i5-12400F |
-| GPU | NVIDIA GeForce RTX 3060 12GB |
-| RAM | 16GB DDR4 |
-| OS | Windows |
+| Predictive zone streaming and inactive-resource unloading | Implemented in the existing Ignition source; gameplay validation remains open |
+| Asynchronous residency and budget-triggered reclamation | Implemented; dense-city stability and pressure tests pending |
+| GPU texture detiling and shader/pipeline readiness | Implemented; supported workloads and visual regressions need validation |
+| Host/BAR backing pools, shared exact views and progressive mip residency | Implemented in the earlier candidate; long-session correctness and memory gates pending |
+| Readback generation tickets and descriptor lifetime fixes | Included in the earlier candidate; dense-city validation pending |
+| Native GameInput keyboard and Raw Input mouse | In source after the earlier executable; gameplay smoke testing pending |
+| Main submission, relay, copy-back and replay fence validation | Added in this Reborn source checkpoint; auxiliary paths remain open |
+| Memory audit ledger, duplicate-backing audit and A/B tooling | Existing investigation tools; measurements require matching scenes, settings and hardware |
 
-Development prioritises accessible consumer hardware rather than relying exclusively on high-end systems. The listed rig is the primary measurement machine, not the only target: an AMD CPU validation track is planned, and no Ryzen/EPYC result is claimed until it is measured on that hardware.
+Implemented code is not a guarantee of measured savings. Features inherited from Ignition have not all been independently revalidated in this checkpoint.
 
-## 📊 Performance Goals
+## Executable identity
 
-- Consistent 15 native FPS as an initial milestone.
-- Long-term target of 30 native FPS.
-- Reduced streaming-related freezes.
-- Improved 1% lows and P95 frame times.
-- Lower RAM and VRAM usage.
-- Responsive menus and seamless transitions.
-- Improved rendering accuracy.
+The historical diagnostic candidate at `artifacts/victory.exe` is from source commit `47275f5`:
 
-These are development targets, not guaranteed performance figures.
+```text
+SHA-256 E45737511430E6175109E43E9774CBA23008837E74DD151A2CCD6769B0FB2146
+```
 
-## 🛠️ Development Status
+It predates the native-input source changes and the Reborn fence checkpoint. Building current `main` produces a newer source build; do not use the historical hash to identify that build. [BUILD_INFO.md](BUILD_INFO.md) keeps the source and uploaded executable status separate.
 
-**Early development — experimental.**
+## Rebuild roadmap
 
-Ignition is actively being developed and is not currently considered a stable release.
-
-Initial shader compilation may temporarily affect performance and rendering quality. Improvements have been observed in resource streaming and synchronisation overhead, but further validation is required.
-
-## 📋 Roadmap
-
-### In source, pending next candidate exe
-
-These are implemented after the currently uploaded `artifacts/victory.exe`; they are not in that exe's hash yet.
-
-- [x] Native GameInput mouse using Raw Input, with vertical/horizontal wheel axes and a persistent idle device
-- [x] Native GameInput keyboard with scan codes, virtual keys and printable characters
-- [x] Focus/menu-safe mouse deltas and `VICTORY_NATIVE_MOUSE=0` legacy fallback
-
-### Tooling/docs applied locally
-
-These do not change the uploaded `artifacts/victory.exe`. They make future A/B runs and reports reproducible.
-
-- [x] **D3D12 delay-load** — `d3d12.dll` now loads after `main` sets the SDK version, so the exe picks up the Agility SDK folder instead of the old 1.614 default. Expected in-game effect: fewer Windows 10/SM 6.6 startup failures and black starts; no FPS claim.
-- [x] **Build identity in F3** — the panel names the exact commit/tag/build, so screenshots and crash reports can be matched to one exe. Expected in-game effect: none; faster diagnosis.
-- [x] **NVIDIA DLL signature check** — `get-nvidia-sdks.ps1` verifies Authenticode and rejects unsigned/tampered DLLs. Expected in-game effect: no visual/FPS change; fewer crashes from bad SDK downloads.
-- [x] **Fault-book parser tests** — fixes frame-count and hot-block maths for memory-fault logs. Expected in-game effect: none; more accurate stall attribution.
-- [x] **Low-spec audit script** — records CPU, GPU, RAM, pagefile, commit and paging samples. Expected in-game effect: none; reproducible OOM/VRAM evidence.
-- [x] **Issue/PR templates and memory investigation standard** — require logs, build hash, settings and evidence/confidence levels. Expected in-game effect: none; reports become actionable.
-
-### Included in this candidate build
-
-These changes are present in the source and in `artifacts/victory.exe`. They are implemented features, not a claim that the final stability or memory gates have passed.
-
-- [x] Predictive zone-based streaming
-- [x] Asynchronous resource residency
-- [x] GPU texture detiling
-- [x] Initial loading-readiness system
-- [x] Shader/pipeline readiness marker keyed to exe path, adapter, pipeline choices and `--set` extras
-- [x] No-argument `victory play` path and double-click console launcher
-- [x] Four-way graphics modes through `GRAPHICS_MODE`, `M` cycle, `T` AutoTune and `R` safe `Performance` restore
-- [x] Safe `Dog Shit` opt-in mode using supported rendering settings only
-- [x] Pooled host copies and mapped BAR windows from reusable 64 MiB heaps, with committed-resource fallback
-- [x] Shared backing blocks for exact title resource views
-- [x] Progressive mip residency and compact-mip eviction
-- [x] D3D12 residency priority classification: `Critical`, `Active` and `Transient`
-- [x] DXGI budget-change watcher feeding only the bounded reclaimer
-- [x] Committed-memory audit ledger, duplicate-backing audit, VA cross-check and demand-risk counters
-- [x] Card-copy hash-buffer accounting fix
-- [x] Readback destination generation tickets for stale-buffer protection
-- [x] Descriptor barrier lifetime fixes and hardened slot reset
-- [x] Card-copy GPU wait moved outside the `CARD_WORK` lock
-- [x] Memory A/B scripts and audit parser
-
-### Implemented fixes still requiring measured validation
-
-- [ ] Confirm no new stutters from the new residency-priority and budget paths
-- [ ] Confirm no freeze/regression from pooled host copies, BAR windows and shared exact-view backing
-- [ ] Confirm descriptor/readback lifetime fixes under dense-city gameplay
-- [ ] Confirm `card_back()` lock release improves contention without breaking fences or lifetimes
-- [ ] Prove committed RAM, shared GPU memory, CPU submission, GPU idle and frame-time gates
-
-### Upcoming fixes (planned, not yet applied)
-
-These are candidates from our stall traces and the external-repo audit. They are **not shipped** and are **not claimed as measured savings**. Each needs a preserved baseline, then a controlled A/B against the same scene and settings.
-
-| Fix | What it fixes | Expected in-game improvement |
+| Next work | Intended outcome | Validation needed |
 |---|---|---|
-| Bounded/incremental `buffer-view heap pass` | The measured 3,369 ms single-call freeze and 114 s total across 6,422 calls | Removes multi-second camera/gameplay hitches; target P99.9 ≤150 ms, then ≤50 ms |
-| Incremental span joins and moving card-copy compare off the submit path | `WHY_READ` / `WHY_MOST` settle stalls from the baseline | Smoother input and steadier frame pacing, not a higher fake FPS |
-| Strict fence-wait validation | Waits that ignore bad event registration, non-`WAIT_OBJECT_0` status and `u64::MAX` device loss | Prevents settling on unsent/lost fences and stale GPU results |
-| Placed-view descriptor padding normalisation | Raw D3D12 padding creating millions of distinct view shapes; external report: ~3.3 GB and doubled frame time after long play | Prevents long-session descriptor growth and late black/missing textures |
-| Ownerless descriptor-view cap | Unbounded ownerless placed views; external report: 4.2 M entries, ~16.7 GB after 70 min, halved frame rate | Keeps long dense-city sessions stable without discarding live views |
-| Pooled, persistently mapped texture readback buffers | Per-list committed buffer creation plus repeated Map/Unmap | Fewer CPU stalls on texture readback and less commit churn |
-| Upload-buffer block pooling | 300–441 upload buffers per 5 s of play and 355–693 ms of waits in the external trace | Fewer allocation/residency waits on the submitting thread |
-| Fullest-first pool block selection | First-fit leaving GB-scale texture blocks mostly empty | More sparse blocks become reclaimable; lower committed RAM after churn |
-| Separate small-texture placement pool | Mixed 4 KiB and 64 KiB placements in one block; external saw black walls from frame one | Prevents page-size mixing regressions while small placement stays enabled |
-| Shared zero-source texture buffer | Allocating, zero-filling, resident-waiting and uploading per-texture zero buffers | Faster texture creation and less upload/committed pressure |
-| Exact-view quarantine pool with GPU-retirement | Host-buffer reuse racing GPU work and exact-view churn | Fewer view-allocation stalls without stale-buffer corruption |
-| Pool growth outside the pool lock | `CreateHeap`/`MakeResident`/map waits while holding the pool mutex | Reduces thread pileups near the VRAM budget |
-| Fault-page recycling bundle | Early shader faults consuming the one-time page budget | Later shaders can still fault in; only port as the full bundle |
-| Plane-change skip and partial-mip recheck | Repeated unchanged plane fills; stale bytes lingering up to 30 frames | Lower submit-thread cost and fewer stale streamed-texture patches, with video visual tests |
-| AMD CPU validation track | CPU-specific SIMD/TSC/topology assumptions on Ryzen/EPYC | Fewer CPU-side stalls or CPU-specific crashes on AMD systems; no visual/FG shortcut |
-| Native input gameplay smoke and optional F1 sensitivity/invert | Raw Input mouse/keyboard is in source but not yet in a pushed exe | Correct mouse look and printable keys without changing frame rate |
+| Finish strict waits in auxiliary upload, residency, detile, indirect and texture paths | Prevent premature reuse or reads following failed GPU waits | Error-path tests and hardware smoke tests |
+| Bound the buffer-view heap pass and incremental span joins | Reduce long submit-thread stalls | Preserved baseline and the same scene/settings for A/B |
+| Normalise placed-view descriptor padding and bound ownerless views | Control descriptor growth without dropping live views | Long-session ownership and GPU-retirement evidence |
+| Pool texture readback and upload blocks; share zero-source buffers | Reduce allocation and mapping churn | Allocation/lifetime accounting and corruption checks |
+| Improve pool block selection, small-texture separation and growth locking | Reclaim sparse blocks and reduce lock contention | Committed-memory, residency and visual validation |
+| Add exact-view quarantine with GPU retirement | Reuse backing only after GPU completion | Fence/lifetime stress tests |
+| Validate fault-page recycling as a complete bundle | Keep later shaders able to fault in | Shader correctness and page-budget evidence |
+| Skip unchanged plane fills and recheck partial mips | Reduce repeated work and stale streamed content | Video and streamed-texture visual tests |
+| Validate native input and optional sensitivity/invert controls | Improve mouse-look and keyboard behaviour | Focus, menu, wheel and gameplay smoke tests |
+| Validate AMD Ryzen/EPYC CPU paths | Check SIMD fallback, TSC/topology and scheduling assumptions | Per-machine inventories and equivalent scenarios |
+| Complete loading, water/reflection and frame-generation validation | Improve visual correctness and transition stability | Repeatable rendering and gameplay evidence |
 
-Explicitly **not** planned as shortcuts: bitmap descriptor slots, `VICTORY_PLACED_FOLD`, full remap sync, FG/present timing changes, shader recolouring, frame-cap changes, settings-only workarounds, or any artificial working-set trimming.
+The earlier traces motivate these investigations; they are not current Reborn benchmark results. No settings-only workaround, artificial working-set trimming, shader recolouring or frame-cap change is presented as a rebuild fix.
 
-### AMD CPU support track
+## Performance targets
 
-Current source inspection shows AMD-aware instruction decoding (`SSE4a`/`extrq`/`insertq` paths), AVX/AVX2 feature gates around SIMD copy paths, and CPUID/TSC helpers. The planned work is validation plus targeted fixes, not a blind Intel-specific rewrite:
+- Initial milestone: **15 native FPS**, then **30 native FPS**.
+- Lower frame-time spikes and better tail latency.
+- Lower committed RAM and shared GPU memory without losing live resources.
+- Correct rendering, responsive input and stable long sessions.
+- Project 10GB and stability gates supported by repeatable measurements.
 
-- [ ] Run the same committed/pacing/freeze gates on AMD Ryzen and EPYC systems with `memory-investigation/` inventories.
-- [ ] Verify AVX2-gated `shadow`, `safecopy`, `indirect` and write-site paths fall back cleanly on CPUs without the feature.
-- [ ] Verify `RDTSC`/TSC calibration and CPUID topology on Zen generations, including SMT and multi-CCD scheduling.
-- [ ] Check whether affinity/core-parking behaviour changes submit-thread wait attribution or frame pacing.
-- [ ] Record per-CPU results separately; never compare raw memory numbers across machines without GPU/RAM/driver/settings context.
+These are targets. No new FPS, memory-saving or freeze-reduction claim is made by the fence checkpoint. Displayed/generated FPS must be reported separately from native FPS.
 
-No AMD CPU result is claimed yet. AMD GPUs remain a separate compatibility track.
+## Hardware and known limitations
 
-### Still open
+The primary development target is Windows x64, Intel Core i5-12400F, NVIDIA RTX 3060 12 GB and 16 GB DDR4. This identifies the development rig, not a validated minimum-memory requirement.
 
-- [ ] Further CPU submission optimisation
-- [ ] Reduced GPU fence contention
-- [ ] Seamless menu transitions
-- [ ] Complete loading-readiness validation
-- [ ] Improved water and reflection rendering
-- [ ] Improved frame-generation stability
-- [ ] Consistent 15 native FPS
-- [ ] Consistent 30 native FPS
-- [ ] Wider hardware compatibility testing, including AMD CPU validation
-- [ ] First stable release
+- Performance and memory use vary by scene; dense-city gates remain open.
+- Shader compilation and streaming may still cause hitches.
+- Lighting, water, reflections and streamed textures may show visual faults.
+- Frame-generation stability requires separate validation.
+- AMD CPU validation is planned; no Ryzen or EPYC result is claimed here.
+- Other GPU configurations require their own compatibility evidence.
+- The diagnostic suite has ignored hardware-dependent tests; a passing source suite is not full hardware coverage.
 
-## ⚠️ Known Issues
+## Report a problem
 
-- Performance varies significantly depending on scene complexity.
-- Initial shader and pipeline compilation can cause temporary rendering issues.
-- Some lighting, reflections and materials may render incorrectly.
-- Demanding workloads can still cause frame-time spikes.
-- Memory usage requires further optimisation.
-- AMD CPUs have not yet been validated with the full stability/memory gate set.
-- Frame-generation artefacts may occur.
+Include the exact source commit and executable SHA-256, Windows version, CPU, RAM, GPU/driver, settings and a repeatable scenario. Attach the play log from `%LOCALAPPDATA%\victory\logs` and the crash log, if present, from `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`.
 
-## 💡 Project Philosophy
+For memory findings, distinguish process commit/working set from dedicated/shared GPU memory, preserve raw evidence outside the repository and label measured values separately from estimates. Do not upload game files, large dumps, credentials or personal data.
 
-Ignition prioritises consistency over inflated FPS figures.
+## Credits and licence
 
-Higher average FPS means little if the experience is interrupted by frequent freezes, excessive memory usage or incomplete rendering.
+Built upon Victory, Victory-NVIDIA and their contributors. Ignition continues their compatibility-layer work and preserves the upstream licence and copyright notices. The upstream project README is retained in [docs/VICTORY-NVIDIA-README.md](docs/VICTORY-NVIDIA-README.md).
 
-The goal is to deliver a smoother, more efficient and more accessible compatibility layer through measurable engineering improvements.
+Independent experimental project; not affiliated with Microsoft, NVIDIA, Rockstar Games or Take-Two Interactive. No proprietary game files or assets are distributed. See [LICENSE](LICENSE) and [the asset policy](docs/asset-policy.md).
 
-## 🤝 Credits
-
-Built upon the work of the original Victory and Victory-NVIDIA developers and contributors.
-
-Ignition extends their work with additional performance, streaming and memory-management improvements.
-
-## 📜 Licence and Disclaimer
-
-Victory-Ignition is an independent experimental compatibility-layer project and is not affiliated with Microsoft, NVIDIA, Rockstar Games or Take-Two Interactive.
-
-This project is intended to contain only authorised compatibility-layer source code. No proprietary game files, leaked SDKs or copyrighted assets are distributed.
-
-All upstream licence requirements and copyright notices must be preserved.
-
----
-
-**Victory-Ignition — Built for efficiency. Driven by performance.**
-
--- Dogjetski Video
-
-https://www.youtube.com/watch?v=Wmue3W9r230
+Community video: [Dogjetski](https://www.youtube.com/watch?v=Wmue3W9r230).
