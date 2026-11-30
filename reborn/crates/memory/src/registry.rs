@@ -61,8 +61,13 @@ pub struct ResourceRecord {
     pub fences: Vec<Fence>,
     pub touched: Bytes,
     pub authoritative: Bytes,
-    /// Bytes of a separate full copy. Shared heap placement is not counted.
+    /// Bytes of a separate full CPU copy. Shared heap placement is not counted.
     pub duplicate: Bytes,
+    /// Physical backing for the CPU copy, materialised only on real CPU read
+    /// of GPU-authoritative contents.
+    pub cpu_mirror: Option<(BackingId, Generation)>,
+    pub uploads: u64,
+    pub readbacks: u64,
     pub idle_retained: Bytes,
 }
 
@@ -89,6 +94,9 @@ impl ResourceRecord {
             touched: 0,
             authoritative: 0,
             duplicate: 0,
+            cpu_mirror: None,
+            uploads: 0,
+            readbacks: 0,
             idle_retained: 0,
         }
     }
@@ -378,6 +386,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             view_record.touched = 0;
             view_record.authoritative = 0;
             view_record.duplicate = 0;
+            view_record.cpu_mirror = None;
+            view_record.uploads = 0;
+            view_record.readbacks = 0;
             view_record.idle_retained = 0;
             view_record.last_access = Some(frame);
             view_record.temperature = Temperature::Hot;
@@ -434,6 +445,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             view_record.touched = 0;
             view_record.authoritative = 0;
             view_record.duplicate = 0;
+            view_record.cpu_mirror = None;
+            view_record.uploads = 0;
+            view_record.readbacks = 0;
             view_record.idle_retained = 0;
             view_record.last_access = Some(frame);
             view_record.temperature = Temperature::Hot;
@@ -512,6 +526,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         record.touched = 0;
         record.authoritative = 0;
         record.duplicate = 0;
+        record.cpu_mirror = None;
+        record.uploads = 0;
+        record.readbacks = 0;
         record.idle_retained = 0;
         record.lifetime = Lifetime::NONE;
         let _ = record.dirty.take();
@@ -563,6 +580,122 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             .ok_or(MemoryError::UnknownResource(handle.id))?;
         Self::validate(handle, record)?;
         Ok(record.dirty.take())
+    }
+
+    /// Returns dirty ranges that must be uploaded before GPU authority is
+    /// accepted. Authority remains `Cpu` until `complete_upload()` runs, so a
+    /// failed upload cannot be mistaken for a coherent resource.
+    pub fn take_dirty_for_upload(
+        &self,
+        handle: ResourceHandle,
+    ) -> Result<Vec<Range64>, MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if record.authority != Authority::Cpu {
+            return Ok(Vec::new());
+        }
+        Ok(record.dirty.take())
+    }
+
+    /// Called only after the upload has completed. It never fabricates upload
+    /// success from an empty range list.
+    pub fn complete_upload(
+        &self,
+        handle: ResourceHandle,
+        frame: FrameId,
+    ) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if !record.dirty.snapshot().is_empty() {
+            return Err(MemoryError::DirtyPending);
+        }
+        record.authority = Authority::Coherent;
+        record.uploads = record.uploads.saturating_add(1);
+        record.last_access = Some(frame);
+        record.temperature = Temperature::Hot;
+        Ok(())
+    }
+
+    /// A real CPU read of GPU-authoritative contents materialises a separate
+    /// CPU mirror. Declares and speculative touches never do this.
+    pub fn cpu_read(
+        &self,
+        handle: ResourceHandle,
+        frame: FrameId,
+        range: Range64,
+    ) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if range.end > record.size {
+            return Err(MemoryError::OutOfRange);
+        }
+        record.last_access = Some(frame);
+        record.temperature = Temperature::Hot;
+        record.lifetime = record.lifetime.with_referenced();
+        if record.authority != Authority::Gpu {
+            return Ok(());
+        }
+        if record.backing_owner.is_some() {
+            return Err(MemoryError::NotBacked);
+        }
+        if record.cpu_mirror.is_none() {
+            let size = record.size;
+            let mut backing = self
+                .backing
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let (id, generation) = backing.reserve_or_reuse(size)?;
+            if let Err(error) = backing.commit(id, generation) {
+                let _ = backing.release(id, generation);
+                return Err(error);
+            }
+            record.cpu_mirror = Some((id, generation));
+            record.duplicate = size;
+        }
+        record.readbacks = record.readbacks.saturating_add(1);
+        record.authority = Authority::Coherent;
+        Ok(())
+    }
+
+    /// Releases a CPU mirror through the same bounded backing path. Duplicate
+    /// bytes return to zero; the primary backing is untouched.
+    pub fn release_cpu_mirror(&self, handle: ResourceHandle) -> Result<Bytes, MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        let Some((id, generation)) = record.cpu_mirror.take() else {
+            return Ok(0);
+        };
+        let reclaimed = self
+            .backing
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?
+            .release(id, generation)?;
+        record.duplicate = 0;
+        Ok(reclaimed)
     }
 
     pub fn mark_coherent(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
@@ -656,17 +789,32 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         handle: ResourceHandle,
         fence: Fence,
     ) -> Result<(), MemoryError> {
-        let mut shard = self
-            .shard(handle.id)
-            .write()
-            .map_err(|_| MemoryError::BusyReferences)?;
-        let record = shard
-            .get_mut(&handle.id)
-            .ok_or(MemoryError::UnknownResource(handle.id))?;
-        Self::validate(handle, record)?;
-        record.authority = Authority::Gpu;
-        record.fences.push(fence);
-        record.update_dependency_flags();
+        let owner_id = {
+            let mut shard = self
+                .shard(handle.id)
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let record = shard
+                .get_mut(&handle.id)
+                .ok_or(MemoryError::UnknownResource(handle.id))?;
+            Self::validate(handle, record)?;
+            if record.authority == Authority::Cpu && !record.dirty.snapshot().is_empty() {
+                return Err(MemoryError::DirtyPending);
+            }
+            record.authority = Authority::Gpu;
+            record.fences.push(fence);
+            record.update_dependency_flags();
+            record.backing_owner
+        };
+        if let Some(owner_id) = owner_id {
+            let mut owner_shard = self
+                .shard(owner_id)
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            if let Some(owner) = owner_shard.get_mut(&owner_id) {
+                owner.authority = Authority::Gpu;
+            }
+        }
         Ok(())
     }
 
@@ -762,11 +910,20 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             return Err(MemoryError::BusyReferences);
         }
         let (backing_id, backing_generation) = record.backing.ok_or(MemoryError::NotBacked)?;
-        let reclaimed = self
+        let mirror = record.cpu_mirror.take();
+        let mut backing = self
             .backing
             .write()
-            .map_err(|_| MemoryError::BusyReferences)?
-            .release(backing_id, backing_generation)?;
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let mirror_reclaimed = if let Some((id, generation)) = mirror {
+            backing.release(id, generation)?
+        } else {
+            0
+        };
+        let reclaimed = backing
+            .release(backing_id, backing_generation)?
+            .saturating_add(mirror_reclaimed);
+        drop(backing);
         record.backing_state = BackingState::Retiring;
         record.backing = None;
         record.backing_state = BackingState::Unbacked;
@@ -778,6 +935,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         record.touched = 0;
         record.authoritative = 0;
         record.duplicate = 0;
+        record.cpu_mirror = None;
+        record.uploads = 0;
+        record.readbacks = 0;
         record.idle_retained = 0;
         let _ = record.dirty.take();
         Ok(reclaimed)
@@ -992,5 +1152,109 @@ mod tests {
         assert_eq!(ledger.safely_reclaimable, 0);
         assert_eq!(ledger.unattributed, 1024);
         assert_eq!(ledger.largest_single_column(), 1024);
+    }
+
+    #[test]
+    fn cpu_mirror_is_materialised_only_after_gpu_authority_and_real_cpu_read() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let h = declare(&registry, 20, 1024);
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        registry.mark_dirty(h, Range64::new(0, 256)).unwrap();
+        assert!(matches!(
+            registry.submit_gpu_write(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(1))),
+            Err(MemoryError::DirtyPending)
+        ));
+        assert_eq!(
+            registry.take_dirty_for_upload(h).unwrap(),
+            vec![Range64::new(0, 256)]
+        );
+        registry.complete_upload(h, FrameId::new(2)).unwrap();
+        registry
+            .submit_gpu_write(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(1)))
+            .unwrap();
+        registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(1));
+        assert_eq!(registry.ledger(2048).duplicate, 0);
+
+        registry
+            .cpu_read(h, FrameId::new(3), Range64::new(0, 128))
+            .unwrap();
+        let ledger = registry.ledger(2048);
+        assert_eq!(ledger.committed, 2048);
+        assert_eq!(ledger.duplicate, 1024);
+        assert_eq!(ledger.unattributed, 0);
+        assert_eq!(registry.release_cpu_mirror(h).unwrap(), 1024);
+        assert_eq!(registry.ledger(1024).committed, 1024);
+        assert_eq!(registry.ledger(1024).duplicate, 0);
+    }
+
+    #[test]
+    fn alias_propagates_gpu_authority_and_stale_owner_cannot_publish_view() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let owner = declare(&registry, 21, 1024);
+        let view = declare(&registry, 22, 256);
+        registry.materialise(owner, FrameId::new(1)).unwrap();
+        registry
+            .publish_view(view, owner, 512, FrameId::new(1))
+            .unwrap();
+        registry
+            .submit_gpu_write(view, Fence::new(QueueId::COPY, FenceSerial::new(4)))
+            .unwrap();
+        let owner_authority = {
+            let shard = registry.shard(owner.id).read().unwrap();
+            shard.get(&owner.id).unwrap().authority
+        };
+        assert_eq!(owner_authority, Authority::Gpu);
+        registry.complete_fence(QueueId::COPY, FenceSerial::new(4));
+        registry.withdraw_view(view).unwrap();
+        registry.observe_frame(FrameId::new(200), &PressureController::default());
+        assert_eq!(registry.reclaim(owner).unwrap(), 1024);
+        assert!(matches!(
+            registry.publish_view(view, owner, 0, FrameId::new(2)),
+            Err(MemoryError::StaleHandle { .. })
+        ));
+    }
+
+    #[test]
+    fn concurrent_fence_completion_and_reclaim_stress() {
+        let registry = Arc::new(UnifiedRegistry::new(4, SyntheticBacking::default()));
+        let mut threads = Vec::new();
+        for worker in 0..6u64 {
+            let registry = Arc::clone(&registry);
+            threads.push(std::thread::spawn(move || {
+                let queue = QueueId::new(100 + worker);
+                for iteration in 0..80u64 {
+                    let id = 1000 + worker * 100 + iteration;
+                    let handle = declare(&registry, id, 512);
+                    registry.materialise(handle, FrameId::new(1)).unwrap();
+                    let serial = FenceSerial::new(iteration + 1);
+                    registry
+                        .submit_gpu_write(handle, Fence::new(queue, serial))
+                        .unwrap();
+                    registry.observe_frame(FrameId::new(1000), &PressureController::default());
+                    assert!(
+                        !registry
+                            .reclaim_candidates(&PressureController::default(), 1024)
+                            .contains(&handle)
+                    );
+                    registry.complete_fence(queue, serial);
+                    assert!(
+                        registry
+                            .reclaim_candidates(&PressureController::default(), 1024)
+                            .contains(&handle)
+                    );
+                    assert_eq!(registry.reclaim(handle).unwrap(), 512);
+                    assert!(matches!(
+                        registry.reclaim(handle),
+                        Err(MemoryError::StaleHandle { .. })
+                    ));
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let ledger = registry.ledger(0);
+        assert_eq!(ledger.committed, 0);
+        assert_eq!(ledger.duplicate, 0);
     }
 }

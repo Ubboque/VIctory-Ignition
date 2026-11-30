@@ -21,6 +21,7 @@ pub enum MemoryError {
         found: Generation,
     },
     CommitInProgress,
+    DirtyPending,
     NotBacked,
     BusyReferences,
     NotReclaimable,
@@ -55,6 +56,7 @@ impl fmt::Display for MemoryError {
                 )
             }
             Self::CommitInProgress => write!(f, "backing commit already claimed"),
+            Self::DirtyPending => write!(f, "CPU dirty ranges must be uploaded before GPU write"),
             Self::NotBacked => write!(f, "resource has no backing"),
             Self::BusyReferences => {
                 write!(f, "resource still has descriptors, commands, or fences")
