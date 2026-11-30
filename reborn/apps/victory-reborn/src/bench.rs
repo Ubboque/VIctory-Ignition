@@ -12,7 +12,7 @@ use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
 use victory_reborn_d3d12::{
     D3dBackingProvider, HeapKind, QueueKind, VideoMemorySample, create_buffer_heap,
-    create_command_queue, detect_device,
+    create_command_queue, detect_device, upload_and_verify,
 };
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
@@ -844,6 +844,70 @@ pub fn run_hw_queues() {
         ready,
         queues.len(),
         "every queue-local fence must become ready"
+    );
+}
+
+/// Standalone CPU-to-GPU upload probe with verified readback. It uses a real
+/// copy queue, an upload heap, a default-heap placed buffer, and a readback
+/// heap. No game, shader, swap chain, or presentation path is involved.
+pub fn run_hw_upload() {
+    const PAYLOAD_BYTES: usize = 64 * 1024;
+    const FENCE_VALUE: u64 = 1;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    println!("run_id=hw-upload-probe-v1");
+    println!("classification=measured-hardware");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=copy-queue-upload-and-readback; no game/deploy");
+    println!("payload_source=deterministic-pattern-not-game-asset");
+    println!("submitted_command_lists=1 class=fact");
+    println!("command_list_type=copy class=policy-input");
+    println!("upload_resources=probe-local; dropped-after-verify class=contract");
+    println!("queue_and_device_still_live_during_after_query=true class=fact");
+
+    let device = detect_device().expect("a real hardware D3D12 device");
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+
+    let before = device.query_video_memory().expect("baseline memory query");
+    print_video_memory_stage("before", &before);
+
+    let queue =
+        create_command_queue(&device.device, QueueKind::Copy).expect("a real copy command queue");
+    for line in queue.report_lines() {
+        println!("{line}");
+    }
+
+    let payload: Vec<u8> = (0..PAYLOAD_BYTES)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let probe = upload_and_verify(&device.device, &queue, &payload, FENCE_VALUE, WAIT_TIMEOUT)
+        .expect("a verified real D3D12 upload");
+    for line in probe.report_lines() {
+        println!("{line}");
+    }
+
+    let after = device
+        .query_video_memory()
+        .expect("after-upload memory query");
+    print_video_memory_stage("after_upload_resources_queue_live", &after);
+    println!(
+        "dedicated_current_usage_delta_queue_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(
+            before.dedicated.current_usage,
+            after.dedicated.current_usage
+        )
+    );
+    println!(
+        "shared_current_usage_delta_queue_live_bytes={} class=derived source=after_minus_before",
+        delta_bytes(before.shared.current_usage, after.shared.current_usage)
+    );
+    println!("release_to_baseline_claimed=false class=contract");
+
+    assert!(
+        probe.equality,
+        "readback bytes must match the uploaded payload"
     );
 }
 

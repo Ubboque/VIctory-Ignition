@@ -205,3 +205,15 @@ production behavior.
 - A fence wait result is reported as ready or timeout with the needed and
   observed values and wall time. A zero-millisecond result from `std::Instant`
   is still measured but may be below timer granularity; it is not frame time.
+- A real upload probe may submit exactly one command list and one queue-local
+  fence signal. Byte equality must be proven from mapped readback bytes only
+  after that fence completes; a deterministic synthetic payload is not a game
+  asset and proves no gameplay content deduplication.
+- DXGI deltas taken after probe-local resources are dropped but while the device
+  and queue remain live are process-scoped OS accounting values. A nonzero delta
+  must be reported as measured without claiming retained game VRAM, a leak, or
+  release to baseline.
+- Upload resources, command allocators, command lists, and readback buffers must
+  be probe-local with source-traced ownership and lifetimes. No descriptor,
+  pipeline, shader, texture, or swap-chain cache path may be implied by a buffer
+  upload checkpoint.

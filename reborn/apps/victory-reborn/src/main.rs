@@ -69,6 +69,10 @@ fn main() {
         bench::run_hw_queues();
         return;
     }
+    if args.iter().any(|arg| arg == "--hw-upload") {
+        bench::run_hw_upload();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

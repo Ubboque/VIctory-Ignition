@@ -956,3 +956,80 @@ Across all 4 runs:
 
 This checkpoint does not submit command lists, connect queues to registry
 fences, create a swap chain, or claim FPS, stutter, or gameplay improvement.
+
+## Checkpoint 19 — real CPU-to-GPU upload with verified readback
+
+### Implemented
+
+- `victory-reborn-d3d12::upload` creates an upload-heap buffer, a default-heap
+  placed destination, a readback buffer, a copy command allocator, and one copy
+  command list.
+- The command list records upload → destination, a `COPY_DEST` → `COPY_SOURCE`
+  barrier, destination → readback, and a `COPY_SOURCE` → `COMMON` barrier. One
+  copy command list is submitted to the queue-local copy queue, followed by one
+  queue-local fence signal and a bounded two-second wait.
+- Byte equality is asserted only from mapped readback bytes after the fence
+  completes. There is no shader work, texture path, swap chain, game process,
+  settings write, readiness touch, or deploy.
+- `victory-reborn --hw-upload` is opt-in. It submits a deterministic 64 KiB
+  pattern that is explicitly not a game asset.
+- Probe-local upload resources are dropped after verification. The queue and
+  device remain live for the after-query, so the probe explicitly reports
+  `release_to_baseline_claimed=false`.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 111 passed, 0 failed
+  (`core` 14, `d3d12` 12, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-upload` — 1 recorded run plus
+  3 repeated runs, 4 successes, 0 failures.
+
+### Measured hardware evidence
+
+Raw log: `local-kbm/phase10-hw-upload-validation-v1.log`, SHA-256
+`62990E649002E77E319E69610AA4277C0A8D13FF907BF44A5D8ACD96CF2904D7`.
+Stress log: `local-kbm/phase10-hw-upload-concurrent-stress-v1.log`, SHA-256
+`CE42A5FC2D7AA58097FB337343AA7BC1D1E6BACD8661F5C093A04E6ADB635EFA`.
+Bench log: `local-kbm/phase10-hw-upload-bench-v1.log`, SHA-256
+`771CEAA0A8D16A1FACB187D3C808008C37CBE38A683D1FD5BEB564C491427234`.
+Repeat log: `local-kbm/phase10-hw-upload-bench-v1-repeat.log`, SHA-256
+`50A417C71ABA427B2DEC79DDF2ACD3112ECE7E56BF88A773640F417666209DC2`.
+Release executable SHA-256:
+`2F08152CC894BFED6A3CDD4F7A7120902067508D676F17886D5D0C6BA42DDCC3`.
+
+Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+processors; NVIDIA GeForce RTX 3060 driver `32.0.16.2101` dated `2026-10-19`.
+Build configuration: Cargo release profile reported as `optimized + debuginfo`.
+Scenario: one process per run, one 64 KiB deterministic payload, one submitted
+copy command list, one queue-local fence, one readback comparison. Allocation
+stack capture is unavailable in this probe; ownership is source-traced to
+`upload_and_verify`, and no game, descriptor, pipeline, shader, or texture cache
+path is involved.
+
+Across all 4 runs:
+
+- The RTX 3060 adapter identity, LUID, node count, and feature level matched the
+  earlier device probe — measured hardware state.
+- One copy command list was submitted in each run, and the queue-local fence
+  value `1` was observed as `1` in `4/4` runs — measured.
+- Readback verified all `65,536` payload bytes and returned equality `true` in
+  `4/4` runs — measured byte comparison of a synthetic pattern.
+- Upload probe wall time was `1.847–9.056 ms` — measured `std::Instant`; this is
+  a standalone probe duration, not gameplay frame timing.
+- Process-scoped dedicated usage was `7,778,304` before the probe and
+  `8,830,976` after upload resources were dropped while the queue and device
+  remained live; the derived delta was `+1,052,672` in `4/4` runs.
+- Process-scoped shared usage was `7,938,048` before and `13,971,456` after;
+  the derived delta was `+6,033,408` in `4/4` runs. These are OS process
+  accounting values including a live queue/device and possible driver caching;
+  they are not proof of retained game VRAM or of a leak.
+- Resource sample after probe: C free `20.95 GB`, D free `684.23 GB`, free
+  physical RAM `6.74 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint does not connect uploads to `UnifiedRegistry` authority, create
+a swap chain, measure native gameplay frames, run hardware-aware AutoTune, or
+claim FPS, stutter, deduplication, or gameplay VRAM improvement.

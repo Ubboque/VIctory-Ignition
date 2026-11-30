@@ -8,8 +8,8 @@
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    ID3D12Device, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
@@ -39,7 +39,7 @@ fn align_up(value: u64, alignment: u64) -> Option<u64> {
     value.checked_add(alignment - remainder)
 }
 
-fn buffer_desc(bytes: u64) -> D3D12_RESOURCE_DESC {
+pub(crate) fn buffer_desc(bytes: u64) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: bytes.max(1),
@@ -142,9 +142,20 @@ pub struct RealHeap {
 }
 
 impl RealHeap {
-    /// Places a buffer at an aligned offset. No content equality is implied
-    /// when several buffers share this heap.
+    /// Places a buffer in the common state at an aligned offset. No content
+    /// equality is implied when several buffers share this heap.
     pub fn place_buffer(&self, offset: u64, bytes: u64) -> Result<PlacedBuffer, DeviceError> {
+        self.place_buffer_with_state(offset, bytes, D3D12_RESOURCE_STATE_COMMON)
+    }
+
+    /// Places a buffer with an explicit initial state. Upload probes use
+    /// `COPY_DEST`; ordinary registry backing uses the common state.
+    pub fn place_buffer_with_state(
+        &self,
+        offset: u64,
+        bytes: u64,
+        initial_state: D3D12_RESOURCE_STATES,
+    ) -> Result<PlacedBuffer, DeviceError> {
         if bytes == 0 || bytes > self.layout.stride {
             return Err(DeviceError::new(
                 "RealHeap::place_buffer",
@@ -172,7 +183,7 @@ impl RealHeap {
                 &self.heap,
                 offset,
                 &buffer_desc(bytes),
-                D3D12_RESOURCE_STATE_COMMON,
+                initial_state,
                 None,
                 &mut resource,
             )
