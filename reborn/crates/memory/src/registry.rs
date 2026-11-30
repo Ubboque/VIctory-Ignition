@@ -46,6 +46,9 @@ pub struct ResourceRecord {
     /// Exclusive asynchronous upload claim; blocks publication and GPU readers.
     pub transfer_claimed: bool,
     pub handle: ResourceHandle,
+    /// Set only by `reclaim`; one redeclare consumes this tombstone so a
+    /// second reuse without another reclaim fails closed.
+    pub reclaimed: bool,
     pub guest: Range64,
     pub class: ResourceClass,
     pub size: Bytes,
@@ -87,6 +90,7 @@ impl ResourceRecord {
             initialized_mips: 0,
             transfer_claimed: false,
             handle,
+            reclaimed: false,
             guest,
             class,
             size: guest.len(),
@@ -345,7 +349,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         // Reclaim is the authority that increments generation. A FIRST
         // generation record has never been through that path, so allowing it
         // here would turn a duplicate declare into an implicit reuse.
-        if record.handle.generation == Generation::FIRST
+        if !record.reclaimed
             || record.backing.is_some()
             || record.backing_state != BackingState::Unbacked
             || record.lifetime != Lifetime::NONE
@@ -354,6 +358,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             return Err(MemoryError::BusyReferences);
         }
         let handle = record.handle;
+        record.reclaimed = false;
         record.texture = texture;
         record.initialized_mips = 0;
         record.transfer_claimed = false;
@@ -1651,6 +1656,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         record.backing_offset = 0;
         record.view_refs = 0;
         record.handle.generation = record.handle.generation.next();
+        record.reclaimed = true;
         record.lifetime = Lifetime::NONE;
         record.authority = Authority::Coherent;
         record.touched = 0;
@@ -1775,6 +1781,14 @@ mod tests {
         assert_eq!(second.id, first.id);
         assert!(second.generation > first.generation);
         assert!(registry.record(second).unwrap().backing.is_none());
+        assert!(matches!(
+            registry.redeclare_reclaimed_with_id(
+                ResourceId::new(71),
+                Range64::new(0, 512),
+                ResourceClass::Buffer,
+            ),
+            Err(MemoryError::BusyReferences)
+        ));
         registry.materialise(second, FrameId::new(2)).unwrap();
         assert!(matches!(
             registry.reclaim(first),

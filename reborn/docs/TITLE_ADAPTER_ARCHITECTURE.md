@@ -119,9 +119,9 @@ submission, and the zero-state pad did not validate button mapping on hardware.
 
 ## Validation
 
-- Workspace: **195 tests passed** (`cargo test --workspace --all-targets`):
+- Workspace: **196 tests passed** (`cargo test --workspace --all-targets`):
   6 app, 16 core, 20 d3d12, 18 gpu, 46 memory, 2 platform, 60 runtime,
-  27 title-adapter.
+  28 title-adapter.
 - Adapter tests cover format gating, exact uploads, DXBC bounds/overlap,
   command state, full mip readiness, index capacity, batch/barrier validation,
   generation reuse and synthetic console translation.

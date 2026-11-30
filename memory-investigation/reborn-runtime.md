@@ -56,7 +56,7 @@ the larger synthetic upper bound, also not a title result.
 
 ## Tests and reproduction
 
-- `cargo test --workspace --all-targets`: 195 passed (27 title-adapter,
+- `cargo test --workspace --all-targets`: 196 passed (28 title-adapter,
   2 native platform, 60 runtime).
 - `cargo test -p victory-reborn-runtime` repeated 10 times: 60 passed each time.
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean.

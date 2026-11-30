@@ -32,6 +32,9 @@ pub struct TitleDraw {
     pub vertex: TitleResourceId,
     pub index: TitleResourceId,
     pub texture: TitleResourceId,
+    /// Explicit SRV slot for this draw. Two draws that sample different
+    /// textures must not silently share one binding slot.
+    pub texture_slot: u32,
     pub index_count: u32,
     pub mvp: [f32; 16],
     pub tint: [f32; 4],
@@ -53,6 +56,7 @@ pub enum TitleCommand {
         vertex: TitleResourceId,
         index: TitleResourceId,
         texture: TitleResourceId,
+        texture_slot: u32,
         index_count: u32,
         mvp: [f32; 16],
         tint: [f32; 4],
@@ -235,6 +239,11 @@ impl CommandTranslator {
     }
 
     fn validate_draw(&mut self, draw: &TitleDraw) -> Result<(), AdapterError> {
+        if draw.texture_slot >= 8 {
+            return Err(AdapterError::InvalidDescriptor(
+                "draw texture slot is outside the bounded adapter range",
+            ));
+        }
         self.live_desc(draw.vertex)?;
         let index_desc = self.live_desc(draw.index)?;
         let texture_desc = self.live_desc(draw.texture)?;
@@ -339,6 +348,7 @@ impl CommandTranslator {
                 vertex,
                 index,
                 texture,
+                texture_slot,
                 index_count,
                 mvp,
                 tint,
@@ -349,6 +359,7 @@ impl CommandTranslator {
                     vertex: *vertex,
                     index: *index,
                     texture: *texture,
+                    texture_slot: *texture_slot,
                     index_count: *index_count,
                     mvp: *mvp,
                     tint: *tint,
@@ -480,6 +491,7 @@ mod tests {
             vertex: VERTEX,
             index,
             texture: TEXTURE,
+            texture_slot: 0,
             index_count: 3,
             mvp: [0.0; 16],
             tint: [1.0; 4],
@@ -668,6 +680,7 @@ mod tests {
             vertex: VERTEX,
             index: INDEX,
             texture: TEXTURE,
+            texture_slot: 0,
             index_count: 3,
             mvp: [0.0; 16],
             tint: [1.0; 4],
@@ -753,6 +766,25 @@ mod tests {
         ));
         mark_draw_states(&mut translator);
         translator.translate(&draw(INDEX)).unwrap();
+    }
+
+    #[test]
+    fn texture_slots_are_explicit_and_bounded() {
+        let mut translator = CommandTranslator::new(4);
+        create_stream(&mut translator);
+        prepare_draw(&mut translator);
+        let mut command = draw(INDEX);
+        if let TitleCommand::Draw { texture_slot, .. } = &mut command {
+            *texture_slot = 8;
+        }
+        assert!(matches!(
+            translator.translate(&command),
+            Err(AdapterError::InvalidDescriptor(_))
+        ));
+        if let TitleCommand::Draw { texture_slot, .. } = &mut command {
+            *texture_slot = 1;
+        }
+        translator.translate(&command).unwrap();
     }
 
     #[test]

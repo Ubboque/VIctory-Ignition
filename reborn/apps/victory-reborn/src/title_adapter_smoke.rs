@@ -239,7 +239,7 @@ fn draw_from_command(table: &ResourceTable, draw: &TitleDraw) -> Result<StressDr
         vertex: vertex_entry.handle,
         index: index_entry.handle,
         texture: texture_entry.handle,
-        texture_slot: 0,
+        texture_slot: draw.texture_slot,
         first_mip: 0,
         index_count: draw.index_count,
         mvp: draw.mvp,
@@ -387,6 +387,7 @@ pub fn run(args: &[String]) -> Result<()> {
         vertex: VERTEX_ID,
         index: INDEX_ID,
         texture: TEXTURE_ID,
+        texture_slot: 0,
         index_count: INDEX_COUNT,
         mvp: identity(),
         tint: [1.0; 4],
@@ -394,6 +395,7 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let draw_bc1 = TitleDraw {
         texture: BC1_ID,
+        texture_slot: 1,
         ..draw_rgba
     };
     commands.push(TitleCommand::Barrier {
@@ -478,6 +480,7 @@ pub fn run(args: &[String]) -> Result<()> {
                             vertex,
                             index,
                             texture,
+                            texture_slot,
                             index_count,
                             mvp,
                             tint,
@@ -486,6 +489,7 @@ pub fn run(args: &[String]) -> Result<()> {
                             vertex: *vertex,
                             index: *index,
                             texture: *texture,
+                            texture_slot: *texture_slot,
                             index_count: *index_count,
                             mvp: *mvp,
                             tint: *tint,
@@ -504,15 +508,10 @@ pub fn run(args: &[String]) -> Result<()> {
                 drawn = true;
             }
             TranslatedCommand::DrawBatch { draws } => {
-                let mut draws = draws
+                let draws = draws
                     .iter()
                     .map(|draw| draw_from_command(&table, draw))
                     .collect::<Result<Vec<_>>>()?;
-                // Give each distinct texture in this batch its own SRV slot;
-                // the stress path deliberately binds one texture per slot.
-                for (slot, draw) in draws.iter_mut().enumerate() {
-                    draw.texture_slot = slot as u32;
-                }
                 renderer.draw_stress(&registry, &swap, &draws, Some([255, 0, 255, 255]))?;
                 stats = Some(renderer.last_stress());
                 drawn = true;
@@ -644,6 +643,7 @@ pub fn run(args: &[String]) -> Result<()> {
         vertex: VERTEX_ID,
         index: INDEX_ID,
         texture: BC1_ID,
+        texture_slot: 0,
         index_count: INDEX_COUNT,
         mvp: identity(),
         tint: [1.0; 4],
@@ -711,6 +711,7 @@ pub fn run(args: &[String]) -> Result<()> {
         vertex: VERTEX_ID,
         index: reused_index,
         texture: BC1_ID,
+        texture_slot: 0,
         index_count: INDEX_COUNT,
         mvp: identity(),
         tint: [1.0; 4],
@@ -722,13 +723,10 @@ pub fn run(args: &[String]) -> Result<()> {
     let TranslatedCommand::DrawBatch { draws } = &reused_batch else {
         return fail("reused-generation draw did not translate to a batch");
     };
-    let mut reused_draws = draws
+    let reused_draws = draws
         .iter()
         .map(|draw| draw_from_command(&table, draw))
         .collect::<Result<Vec<_>>>()?;
-    for (slot, draw) in reused_draws.iter_mut().enumerate() {
-        draw.texture_slot = slot as u32;
-    }
     renderer.draw_stress(&registry, &swap, &reused_draws, Some([255, 0, 255, 255]))?;
     let reused_stats = renderer.last_stress();
     if reused_stats.center_pixel != [255, 0, 255, 255] || reused_stats.non_black_pixels == 0 {
