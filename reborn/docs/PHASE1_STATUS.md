@@ -1380,3 +1380,101 @@ This checkpoint connects a standalone runtime path to registry-owned GPU work
 and records measured native probe timings, but it still has no game frame
 source, no swap chain in the frame loop, no Streamline/FSR proxy, no measured
 gate sample, and no gameplay FPS, VRAM, stutter, or displayed-FPS result.
+
+## Checkpoint 24 — fail-closed labeled gate observation
+
+### Implemented
+
+- `GateField<T>` carries a `NumberClass`, an optional value, and a source. Only
+  `Measured` and `Derived` fields with values are usable by the evaluator;
+  `Estimated`, `Inferred`, and `Unavailable` fields fail closed.
+- `GateObservation` labels all 13 final-gate fields. `evaluate_observation()`
+  returns `complete`, `missing_fields`, `failures`, and an optional `sample`.
+  An incomplete observation has no `GateSample` and cannot become a pass.
+- `FrameLoop::evaluate_gate_observation()` counts an incomplete observation as
+  unavailable, records `gate_incomplete_observations`, and never increments
+  evaluated samples or failures from missing fields.
+- The standalone runtime builds a partial observation from usable fields:
+  registry ledger committed bytes (measured), process-scoped DXGI shared usage
+  (measured), CPU frame-loop prepare maximum (derived from `std::Instant`),
+  native FPS (derived from measured frame walls), p99/p999 (derived from native
+  frame stats), 1000 ms frame count (derived), and mapped-readback corruption
+  (measured). GPU idle, displayed FPS, copy-back wall, refresh, and unbounded
+  growth remain explicitly unavailable.
+- A fully labeled test observation evaluates only when every field is usable;
+  replacing one field with an `Estimated` value is rejected with that field
+  listed as missing.
+
+### Validation performed
+
+- `cargo fmt --all --check` — exit code `0`.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean, exit code `0`.
+- `cargo test --workspace --all-targets` — 119 passed, 0 failed
+  (`core` 14, `d3d12` 17, `gpu` 16, `memory` 32, `runtime` 40, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-runtime` — 1 recorded success
+  plus 3 repeated successes, 4 successes, 0 failures.
+
+### Measured gate evidence
+
+Fmt log: `local-kbm/phase13-gated-runtime-fmt-v1.log`, SHA-256
+`DE978F24F8CE9B1CD0BB30168E9ED3064A492041FA8FF3326F288DB1DFBEBCFB`.
+Clippy log: `local-kbm/phase13-gated-runtime-clippy-v1.log`, SHA-256
+`DA8D2C5D29EA280F0946F7EDDA212A2625126B812D51B8BE2C32F93A62BDC0A0`.
+Validation log: `local-kbm/phase13-gated-runtime-validation-v1.log`, SHA-256
+`C52CA0D9990E86E46A6232774713C7AB95F83742125691796317F648D035FBFF`.
+Stress log: `local-kbm/phase13-gated-runtime-concurrent-stress-v1.log`, SHA-256
+`C31B486CC211F4D1146DB06616F42846E52FBD4127830118F047F621B0B3CDAE`.
+Bench log: `local-kbm/phase13-gated-runtime-bench-v1.log`, SHA-256
+`476E883C6FFC499B14117798E525802C32C2E7398DF85C39B9BC9393CBEE76A5`.
+Repeat log: `local-kbm/phase13-gated-runtime-bench-v1-repeat.log`, SHA-256
+`2ADE3302183E820A3119F1053AC16800F0CDA7D72FAA4ADFD86868CD442DA44F`.
+Release executable SHA-256:
+`385B29B74E94CB37723C84CB7F0EAACF1567179DA9472B41A468A459F313D59F`.
+
+Validation was performed at parent commit `b09276c` with the checkpoint source
+and documentation files modified in the working tree; no commit, push, deploy,
+settings change, readiness touch, or game launch occurred during validation.
+Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+processors; NVIDIA GeForce RTX 3060 driver `32.0.16.2101` dated `2026-10-19`.
+Build configuration: Cargo release profile reported as `optimized + debuginfo`.
+Scenario: one process per run, 32 native frame-loop iterations, one registry-owned
+real D3D12 copy frame per iteration, one partial labeled gate observation after
+the frame loop, and no swap chain, FG proxy, or game process. Allocation stack
+capture is unavailable; ownership is source-traced to the registry, provider,
+probe, frame loop, and COM handles.
+
+Across 4 successes:
+
+- The observation had `8/13` usable fields and `5` unavailable fields in every
+  run. Missing fields were exactly `gpu_idle_ms`, `displayed_fps`,
+  `copy_back_ms`, `refresh_ms`, and `unbounded_growth` — measured field-label
+  result.
+- `gate_observation_complete=false`, `gate_observation_sample_provided=false`,
+  and `gate_observation_gameplay_claim=false` in `4/4`; no pass was produced.
+- Frame-loop gate counters were `0` evaluated samples, `33` unavailable results
+  (32 per-frame `None` samples plus one incomplete observation), `1` incomplete
+  observation, and `0` failures per run — measured contract result.
+- Usable gate fields were committed `0` bytes (measured registry ledger), shared
+  GPU `15,036,416` bytes (measured process-scoped DXGI), CPU prepare `1 ms`
+  (derived ceiling from measured frame-loop time), native FPS `395–424` (derived
+  from measured frame walls), p99 `3–5 ms`, p999 `3–6 ms`, freezes `0` (derived
+  from the native 1000 ms count), and corruption `false` (measured mapped
+  readback equality). None is a gameplay gate result.
+- Native probe percentiles were p50 `2.320–2.485 ms`, p95 `2.802–3.121 ms`,
+  p99 `2.941–4.948 ms`, max `2.960–5.745 ms`; direct frame wall range was
+  `1.168–3.176 ms`. Classification: measured standalone `std::Instant`, not
+  gameplay frame pacing.
+- GPU wall range was `0.175–1.875 ms` and total per-frame wall range was
+  `0.789–2.626 ms`. Classification: measured standalone probe timing.
+- Process-scoped dedicated delta `0` and shared delta `+2,129,920` bytes while
+  queues, resources, and device remained live. Classification: derived deltas;
+  no release-to-baseline claim.
+- Resource sample after probing: C free `20.72 GB`, D free `684.02 GB`, free
+  physical RAM `6.64 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint proves that partial runtime evidence fails closed and that a
+complete observation can only evaluate when every field is explicitly labeled
+usable. It does not provide a complete game gate sample, a pass verdict, a
+gameplay FPS result, displayed-FPS measurement, or VRAM/stutter improvement.

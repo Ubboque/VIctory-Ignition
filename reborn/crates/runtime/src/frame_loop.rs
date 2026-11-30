@@ -13,7 +13,9 @@ use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId};
 
 use crate::autotune::AutoTunePlan;
 use crate::frame::FrameStats;
-use crate::gate::{self, GateFailure, GateSample, GateThresholds};
+use crate::gate::{
+    self, GateFailure, GateObservation, GateObservationResult, GateSample, GateThresholds,
+};
 use crate::present::{
     FramegenInput, PresentError, PresentPlan, PresentPlanner, PresentPolicy, PresentStats,
     PresentTiming,
@@ -94,6 +96,7 @@ pub struct FrameLoopStats {
     pub recorded_native_samples: u64,
     pub gate_evaluations: u64,
     pub gate_unavailable: u64,
+    pub gate_incomplete_observations: u64,
     pub gate_failures: u64,
 }
 
@@ -220,6 +223,29 @@ impl FrameLoop {
             .gate_failures
             .saturating_add(failures.len() as u64);
         GateStatus::Evaluated(failures)
+    }
+
+    /// Evaluates a fully labeled observation. An incomplete observation is
+    /// counted as unavailable and never produces a gate sample or a pass.
+    pub fn evaluate_gate_observation(
+        &mut self,
+        observation: GateObservation,
+    ) -> GateObservationResult {
+        let result = gate::evaluate_observation(self.thresholds, observation);
+        if result.complete {
+            self.loop_stats.gate_evaluations = self.loop_stats.gate_evaluations.saturating_add(1);
+            self.loop_stats.gate_failures = self
+                .loop_stats
+                .gate_failures
+                .saturating_add(result.failures.len() as u64);
+        } else {
+            self.loop_stats.gate_unavailable = self.loop_stats.gate_unavailable.saturating_add(1);
+            self.loop_stats.gate_incomplete_observations = self
+                .loop_stats
+                .gate_incomplete_observations
+                .saturating_add(1);
+        }
+        result
     }
 
     pub fn plan(&self) -> AutoTunePlan {
@@ -437,5 +463,20 @@ mod tests {
             dispatcher.evaluate_gate(Some(passing_gate_sample())),
             GateStatus::Evaluated(Vec::new())
         );
+    }
+
+    #[test]
+    fn incomplete_gate_observation_stays_unavailable_in_frame_loop() {
+        let (profile, plan) = profile_plan();
+        let mut dispatcher = FrameLoop::new(&profile, plan, 8).unwrap();
+        let result = dispatcher
+            .evaluate_gate_observation(GateObservation::all_unavailable("test: no sample"));
+        assert!(!result.complete);
+        assert!(result.sample.is_none());
+        let stats = dispatcher.stats();
+        assert_eq!(stats.gate_unavailable, 1);
+        assert_eq!(stats.gate_incomplete_observations, 1);
+        assert_eq!(stats.gate_evaluations, 0);
+        assert_eq!(stats.gate_failures, 0);
     }
 }

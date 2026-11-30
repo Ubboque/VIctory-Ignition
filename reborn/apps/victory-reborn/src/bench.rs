@@ -22,6 +22,7 @@ use victory_reborn_gpu::{
 use victory_reborn_memory::{BackingProvider, PooledBacking, PressureController, UnifiedRegistry};
 use victory_reborn_runtime::autotune::{plan_for_preset, recommend_preset, recommended_plan};
 use victory_reborn_runtime::frame_loop::{FrameLoop, FrameLoopInput, GateStatus};
+use victory_reborn_runtime::gate::{GateField, GateObservation};
 use victory_reborn_runtime::launcher::{LaunchBlock, LaunchVerdict, LauncherModel};
 use victory_reborn_runtime::present::{
     FramegenInput, PresentPlanner, PresentPolicy, PresentTiming,
@@ -1261,6 +1262,7 @@ pub fn run_hw_runtime() {
     println!("fg_capability=false class=unavailable source=no-streamline-or-fsr-proxy");
     println!("streamline_fsr_attached=false class=fact");
     println!("displayed_fps_measured=unavailable class=unavailable");
+    println!("gate_observation_rule=measured-or-derived-only; unavailable-fails-closed");
     println!("gameplay_fps_claim=false class=contract");
 
     let device = detect_device().expect("a real hardware D3D12 device");
@@ -1355,9 +1357,11 @@ pub fn run_hw_runtime() {
 
     let mut real_frames = Vec::with_capacity(FRAMES as usize);
     let mut frame_wall_ms = Vec::with_capacity(FRAMES as usize);
+    let mut cpu_prepare_ms = Vec::with_capacity(FRAMES as usize);
     for frame in 1..=FRAMES {
         let started = Instant::now();
         let serial = frame.saturating_add(1);
+        let cpu_started = Instant::now();
         let outcome = frame_loop
             .run_native_frame(FrameLoopInput {
                 frame: FrameId::new(frame),
@@ -1385,6 +1389,8 @@ pub fn run_hw_runtime() {
         assert_eq!(outcome.present.native_frame, FrameId::new(frame));
         assert_eq!(outcome.present.present_fence, outcome.batch.fence);
         assert!(outcome.present.timing.present_to_record_us.is_none());
+        let frame_cpu_prepare_ms = ms(cpu_started.elapsed());
+        cpu_prepare_ms.push(frame_cpu_prepare_ms);
 
         let real = submit_registry_gpu_frame(
             &device.device,
@@ -1425,7 +1431,7 @@ pub fn run_hw_runtime() {
     let loop_stats = frame_loop.stats();
     let submission = frame_loop.submission_stats();
     let present = frame_loop.present_stats();
-    let frames = frame_loop.frame_stats();
+    let frames = frame_loop.frame_stats().clone();
     let min_wall = frame_wall_ms.iter().copied().fold(f64::INFINITY, f64::min);
     let max_wall = frame_wall_ms.iter().copied().fold(0.0_f64, f64::max);
     let equality_count = real_frames.iter().filter(|frame| frame.equality).count();
@@ -1456,6 +1462,13 @@ pub fn run_hw_runtime() {
         .iter()
         .map(|frame| frame.total_wall_ms)
         .fold(0.0_f64, f64::max);
+    let max_cpu_prepare = cpu_prepare_ms.iter().copied().fold(0.0_f64, f64::max);
+    let sum_wall_ms: f64 = frame_wall_ms.iter().sum();
+    let derived_native_fps = if sum_wall_ms > 0.0 {
+        (FRAMES as f64 * 1000.0 / sum_wall_ms).round() as u32
+    } else {
+        0
+    };
 
     println!(
         "runtime_native_frames_run={} class=measured source=frame-loop-stats",
@@ -1504,11 +1517,6 @@ pub fn run_hw_runtime() {
     );
     println!("runtime_actual_displayed_frames=unavailable class=unavailable");
     println!(
-        "runtime_gate_evaluations={} unavailable={} failures={} class=measured source=frame-loop-gate",
-        loop_stats.gate_evaluations, loop_stats.gate_unavailable, loop_stats.gate_failures
-    );
-    println!("runtime_gate_result=unavailable class=contract");
-    println!(
         "runtime_gpu_equality={}/{} observed_fences={}/{} stale_reclaims_rejected={}/{} class=measured source=mapped-readback-and-generation-revalidation",
         equality_count, FRAMES, observed_count, FRAMES, stale_rejected, FRAMES
     );
@@ -1550,6 +1558,46 @@ pub fn run_hw_runtime() {
     );
     println!("release_to_baseline_claimed=false class=contract");
 
+    let observation = GateObservation {
+        committed: GateField::measured(ledger.committed, "registry-ledger"),
+        shared_gpu: GateField::measured(
+            after.shared.current_usage,
+            "dxgi-process-scoped-runtime-live",
+        ),
+        cpu_prepare_ms: GateField::derived(
+            max_cpu_prepare.ceil() as u64,
+            "std-instant-frame-loop-cpu-ceil",
+        ),
+        gpu_idle_ms: GateField::unavailable("no-gpu-timestamp-query"),
+        native_fps: GateField::derived(derived_native_fps, "previous-frame-wall-derived"),
+        displayed_fps: GateField::unavailable("no-streamline-or-fsr-proxy"),
+        p99_ms: GateField::derived(frames.p99().ceil() as u64, "native-frame-stats-ceil"),
+        p999_ms: GateField::derived(frames.p99_9().ceil() as u64, "native-frame-stats-ceil"),
+        copy_back_ms: GateField::unavailable("readback-wall-not-separated"),
+        refresh_ms: GateField::unavailable("no-swap-chain-in-runtime-loop"),
+        freezes: GateField::derived(frames.count_at_least(4), "native-1000ms-frame-count"),
+        corruption: GateField::measured(
+            equality_count != FRAMES as usize,
+            "mapped-readback-equality",
+        ),
+        unbounded_growth: GateField::unavailable("short-probe-no-growth-window"),
+    };
+    for line in observation.report_lines() {
+        println!("{line}");
+    }
+    let gate_result = frame_loop.evaluate_gate_observation(observation.clone());
+    for line in gate_result.report_lines() {
+        println!("{line}");
+    }
+    let gate_stats = frame_loop.stats();
+    println!(
+        "runtime_gate_evaluations={} unavailable={} incomplete={} failures={} class=measured source=frame-loop-gate",
+        gate_stats.gate_evaluations,
+        gate_stats.gate_unavailable,
+        gate_stats.gate_incomplete_observations,
+        gate_stats.gate_failures
+    );
+
     assert_eq!(loop_stats.run_native_frames, FRAMES);
     assert_eq!(loop_stats.recorded_native_samples, FRAMES);
     assert_eq!(loop_stats.rejected_native_frames, 0);
@@ -1560,9 +1608,22 @@ pub fn run_hw_runtime() {
     assert_eq!(loop_stats.settled_batches, FRAMES);
     assert_eq!(loop_stats.rejected_settlements, 0);
     assert_eq!(present.native_presents, FRAMES);
-    assert_eq!(loop_stats.gate_evaluations, 0);
-    assert_eq!(loop_stats.gate_unavailable, FRAMES);
-    assert_eq!(loop_stats.gate_failures, 0);
+    assert_eq!(gate_stats.gate_evaluations, 0);
+    assert_eq!(gate_stats.gate_unavailable, FRAMES.saturating_add(1));
+    assert_eq!(gate_stats.gate_incomplete_observations, 1);
+    assert_eq!(gate_stats.gate_failures, 0);
+    assert!(!gate_result.complete);
+    assert!(gate_result.sample.is_none());
+    assert_eq!(
+        gate_result.missing_fields,
+        vec![
+            "gpu_idle_ms",
+            "displayed_fps",
+            "copy_back_ms",
+            "refresh_ms",
+            "unbounded_growth"
+        ]
+    );
     assert_eq!(equality_count, FRAMES as usize);
     assert_eq!(observed_count, FRAMES as usize);
     assert_eq!(stale_rejected, FRAMES as usize);

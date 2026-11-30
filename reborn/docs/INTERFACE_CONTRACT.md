@@ -270,3 +270,14 @@ production behavior.
 - Gate sampling in an integrated runtime must call the pure evaluator with an
   explicit `None` until a measured sample exists; `Unavailable` is reported and
   counted, never converted into a pass.
+- A labeled gate observation must carry an evidence class and source for every
+  final-gate field. Only `Measured` or `Derived` fields with values are usable;
+  `Estimated`, `Inferred`, and `Unavailable` fields fail closed.
+- `evaluate_observation()` may produce a `GateSample` only when all fields are
+  usable. An incomplete observation has no sample, no pass, and no evaluator
+  failure count derived from missing data.
+- Derived gate fields must be traceable to labeled measurements, such as FPS
+  from measured frame walls or percentiles from native frame samples. A policy
+  threshold or default is never a derived gate measurement.
+- `FrameLoop::evaluate_gate_observation()` counts incomplete observations as
+  unavailable and reports them separately from evaluated samples and failures.

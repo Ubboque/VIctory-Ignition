@@ -159,11 +159,14 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 9 — rendering and final gate
 
-- **State:** standalone runtime checkpoint complete; real game rendering path
-  and measured gate sample absent.
+- **State:** standalone runtime and fail-closed labeled gate observation
+  complete; real game rendering path and complete measured gate sample absent.
 - `FrameLoop`, `SubmissionQueue`, present policy, hardware-informed AutoTune,
   registry-owned real D3D12 frames, measured standalone previous-frame wall
   input, and fail-closed gate sampling now run in one opt-in probe.
+- A labeled observation carries all 13 final-gate fields with evidence classes.
+  An incomplete observation produces no `GateSample` and no pass; only
+  `Measured` or `Derived` fields with values can be evaluated.
 - No swap chain is part of that loop, no Streamline/FSR proxy exists, and every
   presented/FG count remains derived policy rather than displayed-frame
   measurement.
@@ -173,8 +176,8 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 
 ### Phase 10 — real D3D12 boundary
 
-- **State:** Checkpoints 14–23 complete; standalone runtime integration exists,
-  but the game runtime remains unconnected.
+- **State:** Checkpoints 14–24 complete; standalone runtime and fail-closed
+  gate observation exist, but the game runtime remains unconnected.
 - A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
   reads DXGI adapter capacities, identity, LUID, node count, and creation wall
   time.
@@ -213,6 +216,9 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   measured wall time, policy-only present/FG counts, and fail-closed gate
   sampling. No swap chain, game frame source, FG proxy, or measured gate sample
   exists.
+- An eleventh opt-in checkpoint adds a fully labeled 13-field gate observation.
+  Eight fields are usable from probe evidence and five remain unavailable, so
+  the observation produces no sample and no pass in `4/4` runs.
 - Registry content equality without verified readback still fails closed; the
   standalone upload readback proves only its synthetic payload.
 - No game authorship, shader/pipeline path, Streamline/FSR proxy, or game path
@@ -742,6 +748,59 @@ Standalone runtime integration validation:
   `B935842B58322349BDE5718554156E4D6C9E1ECB0C31A2D2F7249BD5FCA9AAEF`), and
   `phase12-hw-runtime-bench-v1-repeat.log` (SHA-256
   `95BF63DFCC7190386B9FFEA3502A47B82E7207B7FD8CBAC9E499D19BECF0E07A`).
+
+Fail-closed gate observation validation:
+
+- Validation was performed at parent commit `b09276c` with the checkpoint files
+  modified in the working tree; no push, deploy, settings change, readiness
+  touch, or game launch occurred. Classification: measured git state.
+- `cargo fmt --all --check` — exit code `0`.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean, exit code `0`.
+- `cargo test --workspace --all-targets` — `119 passed, 0 failed`
+  (`core` 14, `d3d12` 17, `gpu` 16, `memory` 32, `runtime` 40, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --hw-runtime` — `4/4` successes,
+  `0 failures`. Classification: measured standalone hardware runtime.
+- In `4/4`: the labeled observation had `8/13` usable fields and five
+  unavailable fields (`gpu_idle_ms`, `displayed_fps`, `copy_back_ms`,
+  `refresh_ms`, `unbounded_growth`); complete was `false`, no sample was
+  produced, and no pass was reported.
+- Frame-loop gate counters were `0` evaluations, `33` unavailable results,
+  `1` incomplete observation, and `0` failures per run. Classification: measured
+  fail-closed contract.
+- Usable fields were registry committed `0` bytes (measured), process-scoped
+  shared GPU `15,036,416` bytes (measured), CPU prepare `1 ms` (derived),
+  native FPS `395–424` (derived), p99 `3–5 ms`, p999 `3–6 ms`, freezes `0`
+  (derived), and corruption `false` (measured from mapped readback). Classification:
+  standalone probe fields, not gameplay gate measurements.
+- Native probe p50 was `2.320–2.485 ms`, p95 `2.802–3.121 ms`,
+  p99 `2.941–4.948 ms`, max `2.960–5.745 ms`; frame wall range was
+  `1.168–3.176 ms`. Classification: measured standalone `std::Instant`, not
+  gameplay frame pacing.
+- Process-scoped dedicated delta `0` and shared delta `+2,129,920` bytes while
+  queues, resources, and device remained live. Classification: derived deltas;
+  no release-to-baseline claim.
+- Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+  processors; RTX 3060 driver `32.0.16.2101` dated `2026-10-19`; Cargo release
+  profile reported as `optimized + debuginfo`. Allocation stack capture is
+  unavailable; ownership is source-traced to the registry, provider, probe,
+  frame loop, and COM handles.
+- Release executable SHA-256:
+  `385B29B74E94CB37723C84CB7F0EAACF1567179DA9472B41A468A459F313D59F`.
+- Raw evidence: `local-kbm/phase13-gated-runtime-fmt-v1.log` (SHA-256
+  `DE978F24F8CE9B1CD0BB30168E9ED3064A492041FA8FF3326F288DB1DFBEBCFB`),
+  `phase13-gated-runtime-clippy-v1.log` (SHA-256
+  `DA8D2C5D29EA280F0946F7EDDA212A2625126B812D51B8BE2C32F93A62BDC0A0`),
+  `phase13-gated-runtime-validation-v1.log` (SHA-256
+  `C52CA0D9990E86E46A6232774713C7AB95F83742125691796317F648D035FBFF`),
+  `phase13-gated-runtime-concurrent-stress-v1.log` (SHA-256
+  `C31B486CC211F4D1146DB06616F42846E52FBD4127830118F047F621B0B3CDAE`),
+  `phase13-gated-runtime-bench-v1.log` (SHA-256
+  `476E883C6FFC499B14117798E525802C32C2E7398DF85C39B9BC9393CBEE76A5`), and
+  `phase13-gated-runtime-bench-v1-repeat.log` (SHA-256
+  `2ADE3302183E820A3119F1053AC16800F0CDA7D72FAA4ADFD86868CD442DA44F`).
 
 ## Measured improvements
 

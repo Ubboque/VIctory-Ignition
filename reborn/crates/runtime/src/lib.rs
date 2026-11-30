@@ -17,6 +17,9 @@ pub use autotune::{
 pub use frame_loop::{
     FrameLoop, FrameLoopError, FrameLoopInput, FrameLoopOutcome, FrameLoopStats, GateStatus,
 };
+pub use gate::{
+    GateFailure, GateField, GateObservation, GateObservationResult, GateSample, GateThresholds,
+};
 pub use launcher::{LaunchBlock, LaunchVerdict, LauncherModel, LauncherStats};
 pub use present::{
     FramegenInput, PresentError, PresentPlan, PresentPlanner, PresentPolicy, PresentStats,
