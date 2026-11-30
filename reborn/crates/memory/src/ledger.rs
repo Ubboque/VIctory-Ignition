@@ -19,6 +19,9 @@ pub struct MemoryLedger {
     pub idle_retained: Bytes,
     pub safely_reclaimable: Bytes,
     pub reclaimed: Bytes,
+    pub reusable_blocks: usize,
+    pub reused_blocks: u64,
+    pub empty_heaps: usize,
     /// Explicitly identified duplicate bytes. Kept separate from savings.
     pub overlap_guard: Bytes,
     /// OS committed minus tracked committed; never assumed to be zero.

@@ -7,3 +7,5 @@ pub mod descriptor;
 pub mod device;
 pub mod residency;
 pub mod sync;
+
+pub use residency::{ResidencyBudget, ResidencyError, ResidencyStats, ResidencyTracker};

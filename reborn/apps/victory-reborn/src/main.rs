@@ -1,3 +1,5 @@
+mod bench;
+
 use victory_reborn_core::{config::Preset, hw::HardwareProfile};
 use victory_reborn_gpu::{descriptor::DescriptorTable, sync::SyncPlan};
 use victory_reborn_memory::{PressureController, SyntheticBacking, UnifiedRegistry};
@@ -8,7 +10,11 @@ use victory_reborn_core::{FenceSerial, FrameId, ResourceId, id::Range64, state::
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--version") {
-        println!("victory-reborn phase0");
+        println!("victory-reborn phase1");
+        return;
+    }
+    if args.iter().any(|arg| arg == "--bench-phase1") {
+        bench::run_phase1();
         return;
     }
 

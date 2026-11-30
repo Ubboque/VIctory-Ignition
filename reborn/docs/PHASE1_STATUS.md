@@ -72,3 +72,66 @@ to a real D3D12 heap or an instrumented synthetic workload.
 These are measured source-level results only. No committed-RAM reduction, GPU
 memory reduction, FPS change, or workload improvement is claimed. No game was
 launched and no deployed executable was changed.
+
+## Checkpoint 3 — synthetic allocation/residency/reclamation benchmark
+
+### Implemented
+
+- `victory-reborn --bench-phase1` runs a deterministic synthetic workload:
+  declare → demand commit → residency claims → alias views → dirty upload →
+  CPU mirror → queue-scoped fences → cold pass → reclaim → block reuse →
+  empty-heap reclaim.
+- `ResidencyTracker` enforces explicit `ResidencyBudget` claims and rejects
+  duplicate or over-budget residency without querying DXGI.
+- `MemoryLedger` now reports `reusable_blocks`, `reused_blocks`, and
+  `empty_heaps` as allocator diagnostics, separate from owned bytes.
+- CPU mirror creation now goes through `materialise()` on a temporary internal
+  resource and transfers the backing to the owner record. This preserves the
+  contract rule that `materialise()` is the only registry entry point that
+  commits backing. Concurrency is claimed with `mirror_claiming`, so repeated
+  CPU reads cannot create two mirrors.
+- `declare_with_id()` advances `next_resource`, preventing internal mirror
+  allocation from colliding with explicitly declared IDs.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 45 passed, 0 failed
+  (`core` 10, `gpu` 5, `memory` 24, `runtime` 6, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-phase1` — 3 repeated runs,
+  identical allocator counters, 0 failures.
+
+### Measured synthetic results
+
+Raw log: `local-kbm/phase1-synthetic-bench.log`, SHA-256
+`988AAF0D07A063DC44A9D97143C587789B100FC096D22A9B9F24DA0718CC4645`.
+Repeat log: `local-kbm/phase1-synthetic-bench-repeat.log`.
+
+For 240 declared resources requesting `45,830,592` bytes:
+
+- declared committed bytes: `0` — measured.
+- after materialisation: committed `75,497,472`, committed_occupied
+  `45,830,592`, heap capacity `75,497,472`, slack `29,668,880` — measured.
+  Slack is size-class overhead, not savings and not reclaimability evidence.
+- 32 alias views: committed unchanged at `75,497,472`, duplicate `0` —
+  measured.
+- CPU mirror: duplicate `256` while committed delta `0` — measured. The
+  duplicate is a separate copy; zero delta only means the pool's already
+  committed size class covered it. This is not deduplication proof.
+- residency claims: 240 resources, `45,830,592` tracked bytes using a
+  synthetic `local_used` proxy — measured synthetic, not DXGI/VRAM.
+- reclaim: 240 candidates, `45,830,592` requested bytes reclaimed, committed
+  after reclaim `0`, 241 reusable blocks — measured.
+- reuse: 239 blocks reused, committed returned to `75,497,472` — measured.
+- empty-heap reclaim: `75,497,472` heap bytes returned, final heap capacity
+  `0`, final committed `0` — measured.
+- release-build CPU wall time: materialise `0.120–0.148 ms`, reclaim
+  `0.160–0.256 ms`, reuse `0.178–0.395 ms` — measured synthetic, not a
+  gameplay CPU-submission gate result.
+
+`os_committed` was unavailable, so ledger `unattributed` is not claimed as
+zero attribution from a real process measurement. No D3D12 device, DXGI query,
+game workload, GPU memory, FPS, or stutter result is claimed.

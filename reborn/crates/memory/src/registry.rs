@@ -66,6 +66,10 @@ pub struct ResourceRecord {
     /// Physical backing for the CPU copy, materialised only on real CPU read
     /// of GPU-authoritative contents.
     pub cpu_mirror: Option<(BackingId, Generation)>,
+    /// A real CPU read has claimed a separate mirror allocation. The claim is
+    /// held only while `materialise()` creates it, so concurrent reads cannot
+    /// create two mirrors for one GPU-authoritative owner.
+    pub mirror_claiming: bool,
     pub uploads: u64,
     pub readbacks: u64,
     pub idle_retained: Bytes,
@@ -95,6 +99,7 @@ impl ResourceRecord {
             authoritative: 0,
             duplicate: 0,
             cpu_mirror: None,
+            mirror_claiming: false,
             uploads: 0,
             readbacks: 0,
             idle_retained: 0,
@@ -106,6 +111,7 @@ impl ResourceRecord {
             || self.command_refs > 0
             || self.view_refs > 0
             || self.backing_owner.is_some()
+            || self.mirror_claiming
             || !self.fences.is_empty()
     }
 
@@ -113,7 +119,8 @@ impl ResourceRecord {
         self.lifetime.referenced = self.descriptor_refs > 0
             || self.command_refs > 0
             || self.view_refs > 0
-            || self.backing_owner.is_some();
+            || self.backing_owner.is_some()
+            || self.mirror_claiming;
         self.lifetime.in_flight = !self.fences.is_empty();
         if self.lifetime.referenced || self.lifetime.in_flight {
             self.lifetime.reclaimable = false;
@@ -193,6 +200,8 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         if guest.is_empty() {
             return Err(MemoryError::ZeroSize);
         }
+        self.next_resource
+            .fetch_max(id.get().saturating_add(1), Ordering::Relaxed);
         let handle = ResourceHandle {
             id,
             generation: Generation::FIRST,
@@ -387,6 +396,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             view_record.authoritative = 0;
             view_record.duplicate = 0;
             view_record.cpu_mirror = None;
+            view_record.mirror_claiming = false;
             view_record.uploads = 0;
             view_record.readbacks = 0;
             view_record.idle_retained = 0;
@@ -446,6 +456,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             view_record.authoritative = 0;
             view_record.duplicate = 0;
             view_record.cpu_mirror = None;
+            view_record.mirror_claiming = false;
             view_record.uploads = 0;
             view_record.readbacks = 0;
             view_record.idle_retained = 0;
@@ -527,6 +538,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         record.authoritative = 0;
         record.duplicate = 0;
         record.cpu_mirror = None;
+        record.mirror_claiming = false;
         record.uploads = 0;
         record.readbacks = 0;
         record.idle_retained = 0;
@@ -628,6 +640,34 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         Ok(())
     }
 
+    /// Creates a temporary internal resource and commits it through
+    /// `materialise()`, then transfers its backing to the owner record. This
+    /// keeps `materialise()` as the only registry entry point that commits
+    /// backing bytes.
+    fn materialise_internal_mirror(
+        &self,
+        size: Bytes,
+        frame: FrameId,
+    ) -> Result<(BackingId, Generation), MemoryError> {
+        let id = ResourceId::new(self.next_resource.fetch_add(1, Ordering::Relaxed));
+        let handle = self.declare_with_id(id, Range64::new(0, size), ResourceClass::Buffer)?;
+        self.materialise(handle, frame)?;
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if record.backing_state != BackingState::Backed || record.has_dependencies() {
+            return Err(MemoryError::BusyReferences);
+        }
+        let backing = record.backing.ok_or(MemoryError::NotBacked)?;
+        shard.remove(&handle.id);
+        Ok(backing)
+    }
+
     /// A real CPU read of GPU-authoritative contents materialises a separate
     /// CPU mirror. Declares and speculative touches never do this.
     pub fn cpu_read(
@@ -636,43 +676,61 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         frame: FrameId,
         range: Range64,
     ) -> Result<(), MemoryError> {
+        let size = {
+            let mut shard = self
+                .shard(handle.id)
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let record = shard
+                .get_mut(&handle.id)
+                .ok_or(MemoryError::UnknownResource(handle.id))?;
+            Self::validate(handle, record)?;
+            if range.end > record.size {
+                return Err(MemoryError::OutOfRange);
+            }
+            record.last_access = Some(frame);
+            record.temperature = Temperature::Hot;
+            record.lifetime = record.lifetime.with_referenced();
+            if record.authority != Authority::Gpu {
+                record.readbacks = record.readbacks.saturating_add(1);
+                record.authority = Authority::Coherent;
+                return Ok(());
+            }
+            if record.backing_owner.is_some() {
+                return Err(MemoryError::NotBacked);
+            }
+            if record.cpu_mirror.is_some() {
+                record.readbacks = record.readbacks.saturating_add(1);
+                record.authority = Authority::Coherent;
+                return Ok(());
+            }
+            if record.mirror_claiming {
+                return Err(MemoryError::BusyReferences);
+            }
+            record.mirror_claiming = true;
+            record.size
+        };
+
+        let mirror = self.materialise_internal_mirror(size, frame);
         let mut shard = self
             .shard(handle.id)
             .write()
             .map_err(|_| MemoryError::BusyReferences)?;
-        let record = shard
-            .get_mut(&handle.id)
-            .ok_or(MemoryError::UnknownResource(handle.id))?;
-        Self::validate(handle, record)?;
-        if range.end > record.size {
-            return Err(MemoryError::OutOfRange);
-        }
-        record.last_access = Some(frame);
-        record.temperature = Temperature::Hot;
-        record.lifetime = record.lifetime.with_referenced();
-        if record.authority != Authority::Gpu {
-            return Ok(());
-        }
-        if record.backing_owner.is_some() {
-            return Err(MemoryError::NotBacked);
-        }
-        if record.cpu_mirror.is_none() {
-            let size = record.size;
-            let mut backing = self
-                .backing
-                .write()
-                .map_err(|_| MemoryError::BusyReferences)?;
-            let (id, generation) = backing.reserve_or_reuse(size)?;
-            if let Err(error) = backing.commit(id, generation) {
-                let _ = backing.release(id, generation);
-                return Err(error);
+        let Some(record) = shard.get_mut(&handle.id) else {
+            return Err(MemoryError::UnknownResource(handle.id));
+        };
+        record.mirror_claiming = false;
+        match mirror {
+            Ok(backing) => {
+                Self::validate(handle, record)?;
+                record.cpu_mirror = Some(backing);
+                record.duplicate = size;
+                record.readbacks = record.readbacks.saturating_add(1);
+                record.authority = Authority::Coherent;
+                Ok(())
             }
-            record.cpu_mirror = Some((id, generation));
-            record.duplicate = size;
+            Err(error) => Err(error),
         }
-        record.readbacks = record.readbacks.saturating_add(1);
-        record.authority = Authority::Coherent;
-        Ok(())
     }
 
     /// Releases a CPU mirror through the same bounded backing path. Duplicate
@@ -936,6 +994,7 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         record.authoritative = 0;
         record.duplicate = 0;
         record.cpu_mirror = None;
+        record.mirror_claiming = false;
         record.uploads = 0;
         record.readbacks = 0;
         record.idle_retained = 0;
@@ -988,6 +1047,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         ledger.heap_capacity = stats.heap_capacity;
         ledger.committed_slack = stats.committed_slack;
         ledger.reclaimed = stats.reclaimed;
+        ledger.reusable_blocks = stats.reusable_blocks;
+        ledger.reused_blocks = stats.reused_blocks;
+        ledger.empty_heaps = stats.empty_heaps;
         ledger.overlap_guard = ledger.duplicate;
         ledger.reconcile(os_committed);
         ledger
@@ -1185,6 +1247,37 @@ mod tests {
         assert_eq!(registry.release_cpu_mirror(h).unwrap(), 1024);
         assert_eq!(registry.ledger(1024).committed, 1024);
         assert_eq!(registry.ledger(1024).duplicate, 0);
+    }
+
+    #[test]
+    fn concurrent_cpu_reads_create_one_mirror() {
+        let registry = Arc::new(UnifiedRegistry::new(4, SyntheticBacking::default()));
+        let h = declare(&registry, 30, 2048);
+        registry.materialise(h, FrameId::new(1)).unwrap();
+        registry
+            .submit_gpu_write(h, Fence::new(QueueId::GRAPHICS, FenceSerial::new(1)))
+            .unwrap();
+        registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(1));
+
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let registry = Arc::clone(&registry);
+            threads.push(std::thread::spawn(move || {
+                let result = registry.cpu_read(h, FrameId::new(2), Range64::new(0, 64));
+                assert!(result.is_ok() || matches!(result, Err(MemoryError::BusyReferences)));
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let ledger = registry.ledger(0);
+        assert_eq!(ledger.committed, 4096);
+        assert_eq!(ledger.duplicate, 2048);
+        assert_eq!(registry.release_cpu_mirror(h).unwrap(), 2048);
+        let ledger = registry.ledger(0);
+        assert_eq!(ledger.committed, 2048);
+        assert_eq!(ledger.duplicate, 0);
     }
 
     #[test]
