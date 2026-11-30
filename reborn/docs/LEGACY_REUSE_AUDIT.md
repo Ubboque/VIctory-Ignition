@@ -172,7 +172,7 @@ Results:
 - Strict Clippy: clean with `-D warnings` across all targets and features.
 - Execution smoke: 62 instructions, seven HLE calls, two threads, two
   guest-selected texture slots, exit code 42; native readback fingerprints
-  differ (73 versus 185 unique colours) with identical tint.
+  differ (83 versus 185 unique colours) with identical tint.
 - Console fixture: 16 instructions, three console decodes, semantic exit
   status zero, clean return.
 - Throughput: 2,000,003 instructions in 127.716 ms release = **15,659,818

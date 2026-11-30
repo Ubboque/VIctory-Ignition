@@ -801,8 +801,9 @@ pub fn run(args: &[String]) -> Result<()> {
 
 /// Executes every executable-authored draw record through one native renderer
 /// and readback path. The guest record selects slot, index count, tint and
-/// source thread; the generated triangle geometry and two generated textures
-/// are only the bounded fixture resources. There is no manual draw replay: a
+/// source thread; the generated triangle geometry and sixteen generated
+/// textures are only the bounded fixture resources. There is no manual draw
+/// replay: a
 /// command's slot is the renderer's actual SRV slot, and the sampling shader
 /// makes that selection visible in readback.
 pub(crate) fn render_guest_commands(
@@ -811,8 +812,20 @@ pub(crate) fn render_guest_commands(
     if commands.is_empty() || commands.len() > 2 {
         return fail("guest renderer accepts one or two authored commands");
     }
-    let (vertices, indices) = geometry();
-    let mips = [texture_mips(), texture_mips_solid([32, 96, 255])];
+    let (vertices, mut indices) = geometry();
+    // The guest schema permits 1..=64 indices. The fixture geometry is one
+    // triangle; repeat its three indices so every permitted count is drawable.
+    while indices.len() < 64 * 4 {
+        for index in 0..INDEX_COUNT {
+            indices.extend_from_slice(&index.to_le_bytes());
+        }
+    }
+    let mut texture_chains = Vec::with_capacity(16);
+    texture_chains.push(texture_mips());
+    for slot in 1..16u32 {
+        let color = [32 + slot as u8 * 10, 96, 255 - slot as u8 * 8];
+        texture_chains.push(texture_mips_solid(color));
+    }
     let shape = Texture2d {
         width: 8,
         height: 8,
@@ -825,7 +838,7 @@ pub(crate) fn render_guest_commands(
     let window = create_probe_window(width, height)?;
     let queue = create_command_queue(&device.device, QueueKind::Graphics)?;
     let swap = create_swap_chain(&window, &queue, width, height, 2)?;
-    let mut renderer = SceneRenderer::new_stress(&device.device, queue, &swap, GUEST_SHADER, 2)?;
+    let mut renderer = SceneRenderer::new_stress(&device.device, queue, &swap, GUEST_SHADER, 16)?;
     renderer.set_present_sync(1)?;
     renderer.set_present_enabled(true);
     let registry = UnifiedRegistry::new(8, D3dBackingProvider::new(&device.device));
@@ -840,10 +853,9 @@ pub(crate) fn render_guest_commands(
         Range64::new(0, indices.len() as u64),
         ResourceClass::Buffer,
     )?;
-    let textures = [
-        registry.declare_texture_with_id(ResourceId::new(9_003), shape)?,
-        registry.declare_texture_with_id(ResourceId::new(9_004), shape)?,
-    ];
+    let textures = (0..16)
+        .map(|slot| registry.declare_texture_with_id(ResourceId::new(9_003 + slot), shape))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let frame = FrameId::new(1);
     upload_batch(
         &mut transfers,
@@ -865,7 +877,7 @@ pub(crate) fn render_guest_commands(
     )?;
     // One immutable texture subresource per batch: COPY transfer claims are
     // exclusive per physical owner even when the mips share a resource.
-    for (texture, mips) in textures.iter().copied().zip(mips) {
+    for (texture, mips) in textures.iter().copied().zip(texture_chains) {
         for (mip, bytes) in mips.into_iter().enumerate() {
             upload_batch(
                 &mut transfers,
@@ -881,8 +893,8 @@ pub(crate) fn render_guest_commands(
     }
     let mut stats = Vec::with_capacity(commands.len());
     for command in commands {
-        if command.index_count != INDEX_COUNT {
-            return fail("executable draw must index the generated triangle");
+        if command.index_count == 0 || command.index_count > 64 {
+            return fail("executable draw index count is outside the renderer fixture");
         }
         let texture = *textures
             .get(command.texture_slot as usize)

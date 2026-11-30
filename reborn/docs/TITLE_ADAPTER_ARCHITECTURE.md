@@ -128,7 +128,7 @@ submission, and the zero-state pad did not validate button mapping on hardware.
 - Execution smoke: 62 guest instructions, seven HLE calls, two guest threads,
   two executable-authored graphics records, exit code 42, and two native
   readbacks with 16,320 non-black pixels each. The guest-selected slots 1 and 0
-  produce distinct whole-frame fingerprints (73 versus 185 unique colours) at
+  produce distinct whole-frame fingerprints (83 versus 185 unique colours) at
   identical tint. See [execution backend](EXECUTION_BACKEND.md) and the
   [legacy reuse audit](LEGACY_REUSE_AUDIT.md).
 - Adapter tests cover format gating, exact uploads, DXBC bounds/overlap,

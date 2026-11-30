@@ -122,8 +122,10 @@ no GPU resource. The app smoke takes **both** guest-authored records and
 submits each as a real native draw through the existing `SceneRenderer`.
 
 The renderer's descriptor table is selected from the guest record's texture
-slot; the slot is not a decorative field. With identical tint on both records,
-slot 1 (solid texture) produced 73 unique colours and slot 0 (patterned texture)
+slot; the slot is not a decorative field. It creates all sixteen slots so any
+schema-valid slot 0..15 binds, and repeats the triangle indices so any
+schema-valid index count 1..64 draws. With identical tint on both records,
+slot 1 (solid texture) produced 83 unique colours and slot 0 (patterned texture)
 produced 185 unique colours in the same 16,320-pixel coverage. The centre pixel
 is the same magenta marker in both readbacks, so the verification uses the
 whole-frame fingerprint rather than that single pixel. The renderer still owns
@@ -151,7 +153,7 @@ execution_hle calls=7
 execution_memory main_marker=0x1122334455667788 thread_markers=[(2,0xCAFE)]
 execution_graphics record 0: slot=1 tint=[1.0,0.5,0.25,1.0] thread=1
 execution_graphics record 1: slot=0 tint=[1.0,0.5,0.25,1.0] thread=2
-execution_render record 0: unique_colors=73 non_black=16320 center=[255,0,255,255]
+execution_render record 0: unique_colors=83 non_black=16320 center=[255,0,255,255]
 execution_render record 1: unique_colors=185 non_black=16320 center=[255,0,255,255]
 ```
 
