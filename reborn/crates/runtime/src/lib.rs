@@ -6,6 +6,7 @@ pub mod frame;
 pub mod frame_loop;
 pub mod gate;
 pub mod launcher;
+pub mod measurement;
 pub mod present;
 pub mod present_boundary;
 pub mod scheduler;

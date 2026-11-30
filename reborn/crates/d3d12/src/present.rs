@@ -121,6 +121,7 @@ pub struct PresentFrameReceipt {
     pub fence_observed: u64,
     pub present_wall_ms: f64,
     pub frame_cpu_wall_ms: f64,
+    pub gpu_timestamps: Option<crate::QueueTimestampSample>,
 }
 
 impl PresentFrameReceipt {
@@ -163,6 +164,9 @@ impl PresentFrameReceipt {
 /// resources remain swap-chain-owned. Displayed/FG proxy intents never enter
 /// this session, so they cannot signal the graphics queue or become presents.
 pub struct StandalonePresentSession {
+    producing_queue: Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue>,
+    timing: Option<crate::timing::TimestampProbe>,
+    timing_error: Option<DeviceError>,
     // Retained to keep the RTV descriptors valid for the reusable command list.
     _rtv_heap: ID3D12DescriptorHeap,
     allocator: ID3D12CommandAllocator,
@@ -224,7 +228,14 @@ impl StandalonePresentSession {
         unsafe { list.Close() }
             .map_err(|error| DeviceError::new("CloseCommandList(initial)", error))?;
 
+        let (timing, timing_error) = match crate::timing::TimestampProbe::new(device) {
+            Ok(probe) => (Some(probe), None),
+            Err(error) => (None, Some(error)),
+        };
         Ok(Self {
+            producing_queue: None,
+            timing,
+            timing_error,
             _rtv_heap: rtv_heap,
             allocator,
             list,
@@ -251,6 +262,16 @@ impl StandalonePresentSession {
             return Err(DeviceError::new(
                 "StandalonePresentSession::present_one",
                 "presentation requires a graphics/direct queue",
+            ));
+        }
+        if self
+            .producing_queue
+            .as_ref()
+            .is_some_and(|previous| previous.as_raw() != queue.queue().as_raw())
+        {
+            return Err(DeviceError::new(
+                "StandalonePresentSession::present_one",
+                "session cannot change its producing graphics queue",
             ));
         }
         if let Some(last) = self.last_native_frame
@@ -294,6 +315,9 @@ impl StandalonePresentSession {
                 + usize::try_from(index).unwrap_or(usize::MAX) * self.rtv_increment,
         };
         unsafe {
+            if let Some(timing) = &self.timing {
+                timing.begin(&self.list);
+            }
             self.list.ResourceBarrier(&[transition(
                 &back_buffer,
                 D3D12_RESOURCE_STATE_PRESENT,
@@ -306,6 +330,9 @@ impl StandalonePresentSession {
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_PRESENT,
             )]);
+            if let Some(timing) = &self.timing {
+                timing.end(&self.list);
+            }
             self.list
                 .Close()
                 .map_err(|error| DeviceError::new("CloseCommandList(present)", error))?;
@@ -331,9 +358,25 @@ impl StandalonePresentSession {
             .map_err(|error| DeviceError::new("IDXGISwapChain::Present", error))?;
         let present_wall_ms = ms(present_started.elapsed());
 
+        // After Present: no diagnostic map or additional wait is inserted in
+        // the fence-to-Present interval. Failure leaves timing unavailable.
+        let gpu_timestamps = match self
+            .timing
+            .as_ref()
+            .map(|timing| timing.read_after(queue, request.fence_value))
+        {
+            Some(Ok(sample)) => Some(sample),
+            Some(Err(error)) => {
+                self.timing_error = Some(error);
+                None
+            }
+            None => None,
+        };
+
         self.present_calls = self.present_calls.saturating_add(1);
         self.last_native_frame = Some(request.native_frame);
         self.last_fence_value = Some(request.fence_value);
+        self.producing_queue = Some(queue.queue().clone());
         Ok(PresentFrameReceipt {
             native_frame: request.native_frame,
             back_buffer_index: index,
@@ -341,11 +384,12 @@ impl StandalonePresentSession {
             fence_observed: observed_value(wait),
             present_wall_ms,
             frame_cpu_wall_ms: ms(frame_started.elapsed()),
+            gpu_timestamps,
         })
     }
 
     pub fn report_lines(&self) -> Vec<String> {
-        vec![
+        let mut lines = vec![
             format!(
                 "session_present_calls={} class=measured source=successful-present-calls",
                 self.present_calls
@@ -357,7 +401,14 @@ impl StandalonePresentSession {
             "session_back_buffer_ownership=swap-chain-owned class=contract".to_string(),
             "session_fence_domain=graphics-only class=contract".to_string(),
             "session_displayed_fg_presents=unavailable class=unavailable".to_string(),
-        ]
+        ];
+        if let Some(error) = &self.timing_error {
+            lines.push(format!(
+                "session_gpu_timing_error={error} class=measured source=d3d12-timestamp-api"
+            ));
+        }
+        lines.push("session_timestamp_backing=probe-local-query-pair-and-16-byte-readback-not-registry-owned class=contract".to_string());
+        lines
     }
 }
 
@@ -617,6 +668,7 @@ mod tests {
             fence_observed: 1007,
             present_wall_ms: 0.2,
             frame_cpu_wall_ms: 0.8,
+            gpu_timestamps: None,
         };
         let lines = receipt.report_lines();
         assert_eq!(lines.len(), 10);

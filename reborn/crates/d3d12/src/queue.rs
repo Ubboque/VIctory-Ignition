@@ -67,18 +67,22 @@ impl RealCommandQueue {
 
     /// Signals this queue's own fence. No other queue's fence is touched.
     pub fn signal(&self, value: u64) -> Result<u64, DeviceError> {
+        validate_fence_value(value)?;
         unsafe { self.queue.Signal(&self.fence, value) }
             .map_err(|error| DeviceError::new("ID3D12CommandQueue::Signal", error))?;
         Ok(value)
     }
 
     pub fn completed_value(&self) -> Result<u64, DeviceError> {
-        Ok(unsafe { self.fence.GetCompletedValue() })
+        let value = unsafe { self.fence.GetCompletedValue() };
+        validate_fence_value(value)?;
+        Ok(value)
     }
 
     /// Bounded wait for a queue-local fence value. This is an explicit probe
     /// operation; registry methods never wait while holding a lock.
     pub fn wait_for(&self, value: u64, timeout: Duration) -> Result<WaitResult, DeviceError> {
+        validate_fence_value(value)?;
         let started = Instant::now();
         loop {
             let observed = self.completed_value()?;
@@ -162,6 +166,17 @@ fn wall_ms(elapsed: Duration) -> f64 {
     elapsed.as_secs_f64() * 1000.0
 }
 
+fn validate_fence_value(value: u64) -> Result<(), DeviceError> {
+    if value == u64::MAX {
+        Err(DeviceError::new(
+            "queue fence",
+            "device-removal sentinel cannot be a completion or target",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Creates one real command queue and one real fence owned by that queue.
 pub fn create_command_queue(
     device: &ID3D12Device,
@@ -186,6 +201,13 @@ pub fn create_command_queue(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_loss_is_never_a_ready_fence() {
+        assert!(validate_fence_value(u64::MAX).is_err());
+        assert!(validate_fence_value(0).is_ok());
+        assert!(validate_fence_value(u64::MAX - 1).is_ok());
+    }
 
     #[test]
     fn queue_kinds_have_distinct_labels_and_types() {

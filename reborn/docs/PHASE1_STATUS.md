@@ -2006,3 +2006,24 @@ GPU idle and displayed FPS remain missing. Standalone queue timing and display
 observation may be collected next, but cannot silently redefine device-wide
 idle or the existing game/FG-proxy gate. Confidence: high for source semantics
 and recorded API outcomes; no confidence claim about gameplay performance.
+
+## Checkpoint 30 — queue timestamp instrumentation and pure runtime observers
+
+Continues CP29 `45bc516fb2e41ad8d6946e634574df1f15812e9d` locally on
+`rebuild-from-scratch`, verified in the specified Reborn working directory.
+Added real query/readback instrumentation to the existing standalone graphics
+session and bounded pure runtime timing/display collectors. Timestamp mapping
+occurs after Present and after the existing producing fence; no new wait or
+submission is added. Device loss is rejected before completion, and present
+sessions cannot switch graphics queues before allocator reuse.
+
+132 tests passed, fmt/clippy/whitespace passed. Three independent standalone
+present runs and one runtime-only control succeeded. Present runs each captured
+32 valid timestamp samples and 31 same-queue gaps; equality/fence/generation
+checks passed 32/32. GPU-idle and game/FG displayed-FPS gates remain unavailable:
+queue gaps and hidden display counters cannot satisfy those fields. This is a
+validated instrumentation checkpoint, not completion of the remaining gate
+measurements or Project 10GB. See [the complete CP30 machine/evidence report](CP30_MEASUREMENT_STATUS.md)
+for source paths, lifetimes, raw logs, hashes, measured/derived values, confidence
+and outstanding requirements. No push, game launch, deploy, legacy change or
+existing-release-executable replacement occurred.

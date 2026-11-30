@@ -316,3 +316,32 @@ production behavior.
   refresh, and gameplay FPS stay unavailable until a real game proxy is
   measured. Successful standalone `Present` calls are measured probe calls, not
   displayed-frame or gameplay evidence.
+
+## 9. Standalone timestamp and display observers (CP30)
+
+- `TimestampProbe` owns one reusable pair of direct-queue timestamp queries and
+  a 16-byte logical readback buffer. These are source-traced probe objects, not
+  registry backing, authoritative title data, deduplication or a memory saving.
+- Query resolution is recorded in the existing native graphics command list.
+  The producing graphics fence must complete before mapping. Timestamp mapping
+  takes place after Present; no extra submit or blocking wait is introduced.
+- A present session retains its producing command queue identity and rejects a
+  different graphics queue before allocator reuse. Device-removal fence
+  sentinels are errors, never successful completion or valid signal targets.
+- `QueueTimingWindow` is a bounded pure reducer. It compares only consecutive
+  native frames and increasing fences from the same queue/frequency. Missing,
+  stale, reversed or discontinuous observations break comparison continuity.
+- GPU timestamp deltas measure bracketed command-list execution. Inter-list
+  deltas measure a queue timestamp gap, not device-wide GPU idle or proven CPU
+  starvation. Other queues, scheduler latency and stopped idle clocks remain
+  outside that observation. `gpu_idle_ms` stays unavailable for that evidence.
+- `DisplayWindow` accepts only an explicitly visible standalone source with
+  consecutive nonzero present IDs, advancing aligned refresh/QPC samples and a
+  consistent QPC frequency. Errors, repeated/skipped IDs, rollover, hidden
+  windows and disjoint samples invalidate the current window.
+- Even a valid standalone display rate is not the game/FG-proxy gate source.
+  The existing displayed-FPS gate stays unavailable until that source exists.
+  No native/display frame or gate ownership is transferred to either observer.
+- These additions do not relax any earlier ownership, lock-order, reclamation,
+  no-game, or evidence-class requirements. The remaining full GPU-idle and
+  game/FG-display measurement requirements are explicitly unfinished.

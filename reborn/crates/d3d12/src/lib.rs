@@ -15,6 +15,7 @@ pub mod integration;
 pub mod present;
 pub mod queue;
 pub mod swapchain;
+pub mod timing;
 pub mod upload;
 
 pub use backing::{D3dBackingProvider, report_stats_lines as report_backing_stats_lines};
@@ -36,4 +37,5 @@ pub use swapchain::{
     FrameStatisticsSample, ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window,
     create_swap_chain,
 };
+pub use timing::QueueTimestampSample;
 pub use upload::{UploadProbe, upload_and_verify};

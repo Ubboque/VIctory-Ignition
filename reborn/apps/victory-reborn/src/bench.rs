@@ -24,6 +24,9 @@ use victory_reborn_runtime::autotune::{plan_for_preset, recommend_preset, recomm
 use victory_reborn_runtime::frame_loop::{FrameLoop, FrameLoopInput, GateStatus};
 use victory_reborn_runtime::gate::{GateField, GateObservation};
 use victory_reborn_runtime::launcher::{LaunchBlock, LaunchVerdict, LauncherModel};
+use victory_reborn_runtime::measurement::{
+    DisplaySample, DisplayWindow, QueueTimingSample, QueueTimingWindow,
+};
 use victory_reborn_runtime::present::{
     FramegenInput, PresentPlanner, PresentPolicy, PresentTiming,
 };
@@ -1820,6 +1823,8 @@ pub fn run_hw_runtime_present() {
         println!("runtime_{line}");
     }
     let mut display_boundary = DisplayBoundary::new();
+    let mut gpu_timing = QueueTimingWindow::new(QueueId::GRAPHICS);
+    let mut displayed_timing = DisplayWindow::default();
     let mut frame_stats_samples: Vec<(
         Instant,
         Result<FrameStatisticsSample, victory_reborn_d3d12::DeviceError>,
@@ -1943,7 +1948,35 @@ pub fn run_hw_runtime_present() {
         assert_eq!(copy_after, copy_before);
         assert_eq!(graphics_after, graphics_serial);
 
-        frame_stats_samples.push((Instant::now(), swap_chain.frame_statistics()));
+        let timestamps = receipt.gpu_timestamps.map(|sample| QueueTimingSample {
+            frame: FrameId::new(frame),
+            fence: Fence::new(QueueId::GRAPHICS, FenceSerial::new(receipt.fence_value)),
+            begin: sample.begin,
+            end: sample.end,
+            frequency_hz: sample.frequency_hz,
+        });
+        if let Err(reason) = gpu_timing.observe(timestamps) {
+            println!(
+                "runtime_gpu_timestamp_unavailable_frame={frame} reason={reason} class=unavailable"
+            );
+        }
+        if let Some(sample) = receipt.gpu_timestamps {
+            println!(
+                "runtime_gpu_timestamp_frame={frame} queue=graphics fence={} begin={} end={} frequency_hz={} class=measured source=d3d12-timestamp-query-after-queue-fence",
+                receipt.fence_value, sample.begin, sample.end, sample.frequency_hz
+            );
+        }
+        let statistics = swap_chain.frame_statistics();
+        let display_sample = statistics.as_ref().ok().map(|sample| DisplaySample {
+            present_id: sample.present_count,
+            present_refresh: sample.present_refresh_count,
+            sync_refresh: sample.sync_refresh_count,
+            sync_qpc: sample.sync_qpc_time,
+            qpc_frequency_hz: sample.qpc_frequency_hz,
+        });
+        // This entry point owns a hidden probe window, never a game/FG proxy.
+        let _display_unavailable = displayed_timing.observe(display_sample, false);
+        frame_stats_samples.push((Instant::now(), statistics));
 
         let wall_ms = ms(started.elapsed());
         frame_wall_ms.push(wall_ms);
@@ -1963,6 +1996,20 @@ pub fn run_hw_runtime_present() {
         .iter()
         .filter(|(_, stats)| stats.is_ok())
         .count();
+    for line in gpu_timing.report_lines() {
+        println!("runtime_{line}");
+    }
+    println!(
+        "runtime_display_observer_unavailable_samples={} class=measured source=hidden-window-display-observer",
+        displayed_timing.unavailable
+    );
+    println!(
+        "runtime_standalone_display_fps={} class=unavailable source=hidden-window-no-display-evidence",
+        displayed_timing
+            .standalone_fps()
+            .map(|fps| fps.to_string())
+            .unwrap_or_else(|| "unavailable".to_string())
+    );
     let first_stats = frame_stats_samples
         .iter()
         .find_map(|(at, stats)| stats.as_ref().ok().map(|stats| (*at, *stats)));
@@ -2220,9 +2267,9 @@ pub fn run_hw_runtime_present() {
             max_cpu_prepare.ceil() as u64,
             "std-instant-frame-loop-cpu-ceil",
         ),
-        gpu_idle_ms: GateField::unavailable("no-gpu-timestamp-query"),
+        gpu_idle_ms: gpu_timing.gpu_idle_gate(),
         native_fps: GateField::derived(derived_native_fps, "previous-frame-wall-derived"),
-        displayed_fps: GateField::unavailable(displayed_fps_source),
+        displayed_fps: displayed_timing.displayed_fps_gate(),
         p99_ms: GateField::derived(frames.p99().ceil() as u64, "native-frame-stats-ceil"),
         p999_ms: GateField::derived(frames.p99_9().ceil() as u64, "native-frame-stats-ceil"),
         copy_back_ms: GateField::derived(

@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FRAME_STATISTICS, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGISwapChain3,
 };
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
 };
@@ -165,11 +166,16 @@ pub struct FrameStatisticsSample {
     pub sync_refresh_count: u32,
     pub sync_qpc_time: i64,
     pub sync_gpu_time: i64,
+    pub qpc_frequency_hz: i64,
 }
 
 impl FrameStatisticsSample {
     pub fn report_lines(&self) -> Vec<String> {
         vec![
+            format!(
+                "dxgi_frame_stats_qpc_frequency_hz={} class=measured source=query-performance-frequency",
+                self.qpc_frequency_hz
+            ),
             format!(
                 "dxgi_frame_stats_present_count={} class=measured source=dxgi_swap_chain_get_frame_statistics",
                 self.present_count
@@ -221,6 +227,10 @@ impl SwapChainProbe {
     /// exposes the raw measurement.
     pub fn frame_statistics(&self) -> Result<FrameStatisticsSample, DeviceError> {
         let mut stats = DXGI_FRAME_STATISTICS::default();
+        let mut qpc_frequency_hz = 0;
+        // SAFETY: a valid out-parameter for the system counter frequency.
+        unsafe { QueryPerformanceFrequency(&mut qpc_frequency_hz) }
+            .map_err(|error| DeviceError::new("QueryPerformanceFrequency", error))?;
         // SAFETY: `stats` is a valid out-parameter and the swap chain is live.
         unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }
             .map_err(|error| DeviceError::new("IDXGISwapChain::GetFrameStatistics", error))?;
@@ -230,6 +240,7 @@ impl SwapChainProbe {
             sync_refresh_count: stats.SyncRefreshCount,
             sync_qpc_time: stats.SyncQPCTime,
             sync_gpu_time: stats.SyncGPUTime,
+            qpc_frequency_hz,
         })
     }
 
