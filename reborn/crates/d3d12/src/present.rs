@@ -100,6 +100,267 @@ impl PresentProbe {
     }
 }
 
+/// One correlated native present request. `fence_value` belongs to the
+/// graphics queue, never to the submission queue that produced the native
+/// FrameLoop fence. `native_frame` only correlates the present with a
+/// previously accepted native frame; it is not a game frame claim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentFrameRequest {
+    pub native_frame: u64,
+    pub fence_value: u64,
+    pub clear_color: [f32; 4],
+    pub timeout: Duration,
+}
+
+/// Measured result of one standalone clear/present call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentFrameReceipt {
+    pub native_frame: u64,
+    pub back_buffer_index: u32,
+    pub fence_value: u64,
+    pub fence_observed: u64,
+    pub present_wall_ms: f64,
+    pub frame_cpu_wall_ms: f64,
+}
+
+impl PresentFrameReceipt {
+    pub fn report_lines(&self) -> Vec<String> {
+        vec![
+            format!(
+                "present_native_frame={} class=contract source=caller-frame-correlation",
+                self.native_frame
+            ),
+            format!(
+                "present_back_buffer_index={} class=measured source=getcurrentbackbufferindex",
+                self.back_buffer_index
+            ),
+            format!(
+                "present_fence_value={} class=measured source=graphics_queue_signal",
+                self.fence_value
+            ),
+            format!(
+                "present_fence_observed={} class=measured source=get_completed_value",
+                self.fence_observed
+            ),
+            "present_fence_queue=graphics class=contract".to_string(),
+            format!(
+                "present_single_wall_ms={:.3} class=measured source=std_instant",
+                self.present_wall_ms
+            ),
+            format!(
+                "present_single_frame_cpu_wall_ms={:.3} class=measured source=std_instant",
+                self.frame_cpu_wall_ms
+            ),
+            "present_call_returned=true class=measured source=present-hresult-ok".to_string(),
+            "present_actual_displayed_frames=unavailable class=unavailable".to_string(),
+            "present_gameplay_fps_claim=false class=contract".to_string(),
+        ]
+    }
+}
+
+/// Reusable standalone RTV heap, allocator, and command list for one native
+/// present at a time. It holds no swap-chain back-buffer ownership: those
+/// resources remain swap-chain-owned. Displayed/FG proxy intents never enter
+/// this session, so they cannot signal the graphics queue or become presents.
+pub struct StandalonePresentSession {
+    // Retained to keep the RTV descriptors valid for the reusable command list.
+    _rtv_heap: ID3D12DescriptorHeap,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    command_list: ID3D12CommandList,
+    rtv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    rtv_increment: usize,
+    buffer_count: u32,
+    present_calls: u64,
+    last_native_frame: Option<u64>,
+    last_fence_value: Option<u64>,
+}
+
+impl StandalonePresentSession {
+    /// Creates the per-back-buffer RTVs and one reusable direct command list.
+    /// No work is submitted and no present is called.
+    pub fn new(device: &ID3D12Device, swap_chain: &SwapChainProbe) -> Result<Self, DeviceError> {
+        let buffer_count = swap_chain.report().buffer_count;
+        if buffer_count == 0 {
+            return Err(DeviceError::new(
+                "StandalonePresentSession::new",
+                "swap chain reported zero back buffers",
+            ));
+        }
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: buffer_count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(|error| DeviceError::new("CreateDescriptorHeap(RTV)", error))?;
+        let increment =
+            unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) }
+                as usize;
+        let start = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        for index in 0..buffer_count {
+            let resource: ID3D12Resource = unsafe { swap_chain.swap_chain().GetBuffer(index) }
+                .map_err(|error| DeviceError::new("IDXGISwapChain::GetBuffer(rtv)", error))?;
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + usize::try_from(index).unwrap_or(usize::MAX) * increment,
+            };
+            unsafe { device.CreateRenderTargetView(&resource, None, handle) };
+        }
+
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .map_err(|error| DeviceError::new("CreateCommandAllocator(direct)", error))?;
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }
+        .map_err(|error| DeviceError::new("CreateCommandList(direct)", error))?;
+        let command_list: ID3D12CommandList = list
+            .cast()
+            .map_err(|error| DeviceError::new("cast direct command list", error))?;
+        // A newly created command list starts open. Close it once so the first
+        // allocator reset is not attempted while the list still references it.
+        unsafe { list.Close() }
+            .map_err(|error| DeviceError::new("CloseCommandList(initial)", error))?;
+
+        Ok(Self {
+            _rtv_heap: rtv_heap,
+            allocator,
+            list,
+            command_list,
+            rtv_start: start,
+            rtv_increment: increment,
+            buffer_count,
+            present_calls: 0,
+            last_native_frame: None,
+            last_fence_value: None,
+        })
+    }
+
+    /// Clears the current back buffer, signals and observes only `queue`'s own
+    /// fence, then calls `Present` exactly once. Frame and fence values must
+    /// advance; stale or repeated requests fail before touching the GPU.
+    pub fn present_one(
+        &mut self,
+        swap_chain: &SwapChainProbe,
+        queue: &RealCommandQueue,
+        request: PresentFrameRequest,
+    ) -> Result<PresentFrameReceipt, DeviceError> {
+        if queue.kind() != QueueKind::Graphics {
+            return Err(DeviceError::new(
+                "StandalonePresentSession::present_one",
+                "presentation requires a graphics/direct queue",
+            ));
+        }
+        if let Some(last) = self.last_native_frame
+            && request.native_frame <= last
+        {
+            return Err(DeviceError::new(
+                "StandalonePresentSession::present_one",
+                "native frame correlation must strictly advance",
+            ));
+        }
+        if let Some(last) = self.last_fence_value
+            && request.fence_value <= last
+        {
+            return Err(DeviceError::new(
+                "StandalonePresentSession::present_one",
+                "graphics fence value must strictly advance",
+            ));
+        }
+
+        let frame_started = Instant::now();
+        unsafe {
+            self.allocator
+                .Reset()
+                .map_err(|error| DeviceError::new("ResetCommandAllocator", error))?;
+            self.list
+                .Reset(&self.allocator, None)
+                .map_err(|error| DeviceError::new("ResetCommandList", error))?;
+        }
+
+        let index = unsafe { swap_chain.swap_chain().GetCurrentBackBufferIndex() };
+        if index >= self.buffer_count {
+            return Err(DeviceError::new(
+                "GetCurrentBackBufferIndex",
+                "index outside the swap-chain buffer count",
+            ));
+        }
+        let back_buffer: ID3D12Resource = unsafe { swap_chain.swap_chain().GetBuffer(index) }
+            .map_err(|error| DeviceError::new("IDXGISwapChain::GetBuffer(frame)", error))?;
+        let rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.rtv_start.ptr
+                + usize::try_from(index).unwrap_or(usize::MAX) * self.rtv_increment,
+        };
+        unsafe {
+            self.list.ResourceBarrier(&[transition(
+                &back_buffer,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            self.list
+                .ClearRenderTargetView(rtv, &request.clear_color, None);
+            self.list.ResourceBarrier(&[transition(
+                &back_buffer,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+            self.list
+                .Close()
+                .map_err(|error| DeviceError::new("CloseCommandList(present)", error))?;
+        }
+
+        unsafe {
+            queue
+                .queue()
+                .ExecuteCommandLists(&[Some(self.command_list.clone())])
+        };
+        queue.signal(request.fence_value)?;
+        let wait = queue.wait_for(request.fence_value, request.timeout)?;
+        if !wait.is_ready() {
+            return Err(DeviceError::new(
+                "present fence wait",
+                "graphics fence did not complete within the probe timeout",
+            ));
+        }
+
+        let present_started = Instant::now();
+        unsafe { swap_chain.swap_chain().Present(1, DXGI_PRESENT(0)) }
+            .ok()
+            .map_err(|error| DeviceError::new("IDXGISwapChain::Present", error))?;
+        let present_wall_ms = ms(present_started.elapsed());
+
+        self.present_calls = self.present_calls.saturating_add(1);
+        self.last_native_frame = Some(request.native_frame);
+        self.last_fence_value = Some(request.fence_value);
+        Ok(PresentFrameReceipt {
+            native_frame: request.native_frame,
+            back_buffer_index: index,
+            fence_value: request.fence_value,
+            fence_observed: observed_value(wait),
+            present_wall_ms,
+            frame_cpu_wall_ms: ms(frame_started.elapsed()),
+        })
+    }
+
+    pub fn report_lines(&self) -> Vec<String> {
+        vec![
+            format!(
+                "session_present_calls={} class=measured source=successful-present-calls",
+                self.present_calls
+            ),
+            format!(
+                "session_back_buffer_count={} class=measured source=dxgi-swap-chain-desc1",
+                self.buffer_count
+            ),
+            "session_back_buffer_ownership=swap-chain-owned class=contract".to_string(),
+            "session_fence_domain=graphics-only class=contract".to_string(),
+            "session_displayed_fg_presents=unavailable class=unavailable".to_string(),
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Summary {
     min: f64,
@@ -345,5 +606,35 @@ mod tests {
         assert_eq!(summary.mean, 2.5);
         assert_eq!(summary.max, 4.0);
         assert!(summary.p95 >= 1.0 && summary.p95 <= 4.0);
+    }
+
+    #[test]
+    fn single_present_receipt_keeps_display_claims_unavailable() {
+        let receipt = PresentFrameReceipt {
+            native_frame: 7,
+            back_buffer_index: 1,
+            fence_value: 1007,
+            fence_observed: 1007,
+            present_wall_ms: 0.2,
+            frame_cpu_wall_ms: 0.8,
+        };
+        let lines = receipt.report_lines();
+        assert_eq!(lines.len(), 10);
+        assert!(lines[0].contains("present_native_frame=7 class=contract"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("present_fence_queue=graphics class=contract"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("present_actual_displayed_frames=unavailable"))
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains("present_gameplay_fps_claim=true"))
+        );
     }
 }

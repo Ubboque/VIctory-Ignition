@@ -7,6 +7,7 @@ pub mod frame_loop;
 pub mod gate;
 pub mod launcher;
 pub mod present;
+pub mod present_boundary;
 pub mod scheduler;
 pub mod submission;
 
@@ -24,6 +25,9 @@ pub use launcher::{LaunchBlock, LaunchVerdict, LauncherModel, LauncherStats};
 pub use present::{
     FramegenInput, PresentError, PresentPlan, PresentPlanner, PresentPolicy, PresentStats,
     PresentTiming,
+};
+pub use present_boundary::{
+    DisplayBoundary, DisplayBoundaryStats, DisplayIntent, DisplayKind, PresentBoundaryError,
 };
 pub use submission::{
     SubmissionBatch, SubmissionError, SubmissionLimits, SubmissionQueue, SubmissionStats,

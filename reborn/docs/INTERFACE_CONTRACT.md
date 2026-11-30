@@ -281,3 +281,20 @@ production behavior.
   threshold or default is never a derived gate measurement.
 - `FrameLoop::evaluate_gate_observation()` counts incomplete observations as
   unavailable and reports them separately from evaluated samples and failures.
+- A native/display boundary may expand one accepted `PresentPlan` into one
+  native intent and bounded policy-only proxy intents. Proxy intents must reuse
+  the native submission fence, never open a `SubmissionQueue` frame, never
+  signal a fence, and never enter native frame statistics.
+- Stale or repeated native frame IDs, mismatched FG frame/fence identity, and
+  zero display counts must be rejected before any display intent is published.
+- A real standalone present adapter may create a hidden swap chain and call
+  `Present` at most once per native intent. It must signal and observe only its
+  own graphics-queue fence; graphics signals must not advance copy or compute
+  fences, and submission fences must not advance the graphics fence.
+- Swap-chain back buffers remain swap-chain-owned. A probe may hold COM
+  references for RTVs and measurement, but must label that ownership explicitly
+  and must not commit those bytes through the registry.
+- Actual displayed frames, Streamline/FSR attachment, FG capability, display
+  refresh, and gameplay FPS stay unavailable until a real game proxy is
+  measured. Successful standalone `Present` calls are measured probe calls, not
+  displayed-frame or gameplay evidence.

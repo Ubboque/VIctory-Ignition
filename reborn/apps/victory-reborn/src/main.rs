@@ -89,6 +89,10 @@ fn main() {
         bench::run_hw_runtime();
         return;
     }
+    if args.iter().any(|arg| arg == "--hw-runtime-present") {
+        bench::run_hw_runtime_present();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

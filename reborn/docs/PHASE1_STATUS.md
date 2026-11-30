@@ -1478,3 +1478,122 @@ This checkpoint proves that partial runtime evidence fails closed and that a
 complete observation can only evaluate when every field is explicitly labeled
 usable. It does not provide a complete game gate sample, a pass verdict, a
 gameplay FPS result, displayed-FPS measurement, or VRAM/stutter improvement.
+
+## Checkpoint 25 — standalone native/display present boundary
+
+### Implemented
+
+- `runtime::present_boundary::{DisplayBoundary, DisplayIntent, DisplayKind}`
+  converts one accepted native `PresentPlan` into exactly one native display
+  intent plus policy-only FG proxy intents. Every proxy intent reuses the native
+  submission fence and cannot open a submission frame, signal a fence, or enter
+  native frame statistics.
+- Stale or repeated native frame IDs, zero display counts, and FG input fence
+  or frame mismatches are rejected before an intent is published. Rejections are
+  counted separately from accepted native and proxy intents.
+- `d3d12::StandalonePresentSession` owns a reusable RTV heap, allocator, and
+  direct command list for one real hidden-window present at a time. It clears
+  the current swap-chain back buffer, signals and observes only the graphics
+  queue's own fence, calls `Present` once, and returns a classified receipt.
+  Back-buffer resources stay swap-chain-owned; displayed/FG presents stay
+  unavailable.
+- `victory-reborn --hw-runtime-present` correlates each FrameLoop native frame
+  and registry-owned copy-frame submission with one standalone graphics-queue
+  present. It checks that proxy intents do not change submission counters and
+  that the graphics present fence does not advance the copy fence, or vice
+  versa.
+- The gate observation remains fail-closed. GPU idle, displayed FPS, copy-back
+  wall, display refresh, and unbounded growth are still explicitly unavailable;
+  no gate sample or pass is produced.
+
+### Validation performed
+
+- `cargo fmt --all --check` — exit code `0`.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean, exit code `0`.
+- `cargo test --workspace --all-targets` — 125 passed, 0 failed
+  (`core` 14, `d3d12` 18, `gpu` 16, `memory` 32, `runtime` 45, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `victory-reborn.exe --hw-runtime-present` — 1 recorded success and 3 repeated
+  successes, 4 successes, 0 failures, recorded exit codes `0`.
+
+### Measured present-boundary evidence
+
+Fmt log: `local-kbm/phase14-hw-runtime-present-fmt-v1.log`, SHA-256
+`DE978F24F8CE9B1CD0BB30168E9ED3064A492041FA8FF3326F288DB1DFBEBCFB`.
+Clippy log: `local-kbm/phase14-hw-runtime-present-clippy-v1.log`, SHA-256
+`FA65FAB30A594FA838EF41E4900F0457E22CB545677535CD65C9BB8175E11125`.
+Validation log: `local-kbm/phase14-hw-runtime-present-validation-v1.log`, SHA-256
+`1907E44E274FAC33539D707BE389BF4CD2214F63B5CCDEB1A461DA792EC9A8E8`.
+Stress log: `local-kbm/phase14-hw-runtime-present-concurrent-stress-v1.log`,
+SHA-256
+`7102CC39E795BFECE5A80DE5B473F429B92B925A6FA22A31B652792F41D336C8`.
+Initial raw bench log: `local-kbm/phase14-hw-runtime-present-bench-v1.log`,
+SHA-256 `2E4062F530850F11BBB0B1CE982360C7779E664343FD5A1146619EED8D87211B`.
+Recorded bench log with exit code:
+`local-kbm/phase14-hw-runtime-present-bench-v2.log`, SHA-256
+`640457746DD3479C7E16EF49FF400BD6ED198293ABD2B61CB396A292CC0156B6`.
+Repeat log: `local-kbm/phase14-hw-runtime-present-bench-v1-repeat.log`, SHA-256
+`D1C9FDA7D4807D6BB0BEDA264D19583F6CBA5A5F327128F64F58D76106F4BD89`.
+Release executable SHA-256:
+`BE37916BAD23131EF169A50B62A881331390DAE79422322ADA363FB76CF6A5E6`.
+
+Validation was performed at parent commit `6cea19d` with the checkpoint source
+and documentation files modified in the working tree; no commit, push, deploy,
+settings change, readiness touch, or game launch occurred during validation.
+Environment: Windows 11 Home `10.0.26200`; Intel i5-12400F with 12 logical
+processors; NVIDIA GeForce RTX 3060 driver `32.0.16.2101` dated `2026-10-19`.
+Build configuration: Cargo release profile reported as `optimized + debuginfo`.
+Scenario: one process per run, 32 native frame-loop iterations, one
+registry-owned real D3D12 copy frame per iteration, one hidden 1440 × 1440
+flip-discard swap chain with 2 back buffers, one graphics-queue clear/present
+per native frame, and no game process. Physical cores, system RAM, FG capability,
+actual displayed frames, and allocation stacks are unavailable; ownership is
+source-traced to the registry, provider, probe, frame loop, swap chain, and COM
+handles.
+
+Across 4 successes:
+
+- Frame loop ran `32` native frames with `32` submissions, `32` settlements, `0`
+  rejections, and `0` in-flight batches. Classification: measured in-process
+  counters from a standalone probe.
+- Registry GPU work had `32/32` mapped-readback byte equalities, `32/32`
+  observed copy fences, `32/32` stale reclaim rejections, and `131,072` reclaimed
+  bytes. Classification: measured probe bookkeeping, not OS release or game VRAM
+  savings.
+- The display boundary produced `32` native intents, `32` proxy intents, `0`
+  rejected frames, `0` fence mismatches, and `0` proxy submissions.
+  Classification: measured contract counters; proxy intents are policy-only and
+  not generated FG frames.
+- The probe made `32` successful standalone `Present` calls on the graphics
+  queue. Copy and graphics fence domains stayed isolated in `4/4` runs.
+  Classification: measured DXGI/D3D12 calls and queue-local completed values.
+- `streamline_fsr_attached=false`, `fg_kind=policy-proxy-only`,
+  `actual_displayed_frames=unavailable`, `displayed_fps_measured=unavailable`,
+  and `gameplay_fps_claim=false` in `4/4`. Classification: contract and
+  unavailable fields, not measured playback results.
+- Native previous-frame-wall percentiles were p50 `33.325–33.330 ms`, p95
+  `33.365–33.403 ms`, p99 `33.387–33.531 ms`, max `33.389–33.586 ms`; direct
+  frame wall range was `8.556–33.586 ms`. Standalone single-present wall range
+  was `5.746–30.305 ms`. Classification: measured `std::Instant`, not gameplay
+  pacing, stutter, displayed FPS, or FG timing.
+- AutoTune produced `performance`, series-s, `1080 × 1440`, performance upscale,
+  FSR policy, native cap `30`, and displayed target `60`. Classification: derived
+  policy from measured logical-thread, adapter-name, and adapter-capacity
+  inputs; not a measured rate.
+- Gate observation had `8/13` usable fields and `5` unavailable fields in every
+  run: `gpu_idle_ms`, `displayed_fps`, `copy_back_ms`, `refresh_ms`, and
+  `unbounded_growth`. Frame-loop counters were `0` evaluated samples, `33`
+  unavailable results, `1` incomplete observation, and `0` failures. No gate
+  sample or pass was produced. Classification: measured fail-closed contract.
+- Process-scoped dedicated delta was `+35,651,584` bytes and shared delta
+  `+4,202,496` bytes while queues, resources, swap chain, and command objects
+  remained live. Classification: derived deltas; no release-to-baseline, leak,
+  gameplay VRAM, or game-asset claim.
+- Resource sample after probing: C free `20.72 GB`, D free `684.01 GB`, free
+  physical RAM `6.54 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint connects registry-owned GPU work, native submission, a policy-only
+FG proxy boundary, and a real standalone DXGI present path. It still has no game
+frame source, no Streamline/FSR proxy, no complete gate sample, and no gameplay
+FPS, VRAM, stutter, or displayed-FPS result.

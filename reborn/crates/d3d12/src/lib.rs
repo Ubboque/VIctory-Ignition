@@ -27,7 +27,10 @@ pub use integration::{
     RegistryGpuFrame, RegistryGpuFrameRequest, RegistryGpuProbe, submit_registry_gpu_frame,
     submit_registry_gpu_write,
 };
-pub use present::{PresentProbe, present_clear_frames};
+pub use present::{
+    PresentFrameReceipt, PresentFrameRequest, PresentProbe, StandalonePresentSession,
+    present_clear_frames,
+};
 pub use queue::{QueueKind, RealCommandQueue, WaitResult, create_command_queue};
 pub use swapchain::{
     ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window, create_swap_chain,
