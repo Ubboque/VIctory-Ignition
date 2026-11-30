@@ -487,3 +487,66 @@ Repeat log: `local-kbm/phase6-autotune-bench-v1-repeat.log`, SHA-256
 No settings, environment variables, readiness markers, deployed files, or game
 processes were touched. Original launcher `play.rs` rules were source facts used
 as inferred design input; no original runtime behavior was measured here.
+
+## Checkpoint 11 — bounded synthetic frame-loop dispatcher
+
+### Implemented
+
+- `runtime::frame_loop::{FrameLoop, FrameLoopInput, FrameLoopOutcome, GateStatus}`
+  orders one native frame at a time: AutoTune plan, FG preflight, submission
+  preflight, native submission, FG input publication, present, native-only
+  frame statistics, and explicit head-of-flight fence settlement.
+- `SubmissionQueue::preflight_items()` and `PresentPlanner::preflight_submitted()`
+  reject oversized item lists or unavailable FG input slots before a submission
+  frame opens, so a rejected frame cannot poison the queue.
+- Displayed/FG frames remain present-only. They never open a `SubmissionQueue`
+  frame or enter `FrameStats`.
+- `FrameLoop::evaluate_gate(None)` returns `Unavailable`. The dispatcher never
+  supplies a sample, threshold, or default to make a gate pass.
+- `victory-reborn --bench-frame-loop` runs `16` synthetic native frames with a
+  bounded two-frame in-flight window, settles every fence in order, and reports
+  the gate as unavailable.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 88 passed, 0 failed
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 31, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-frame-loop` — 1 recorded run
+  plus 3 repeated runs, identical contract counters, 0 failures.
+
+### Measured synthetic results
+
+Run identity is `frame-loop-synthetic-v1`. Raw log:
+`local-kbm/phase7-frame-loop-validation-v1.log`, SHA-256
+`0B4861A6A50209201F9932629005D7E1BEB0B165DF0252A355A13006BE403FDE`.
+Stress log: `local-kbm/phase7-frame-loop-concurrent-stress-v1.log`, SHA-256
+`959B8BDFB3F661AD88B96923B541206F1866E428BB22890F2BB5DB16E0EF566F`.
+Bench log: `local-kbm/phase7-frame-loop-bench-v1.log`, SHA-256
+`68BD001FC4F9E400CE8BBBD128F916DFC258BA2DC1A8A72BF6A2922B879BDEF1`.
+Repeat log: `local-kbm/phase7-frame-loop-bench-v1-repeat.log`, SHA-256
+`53A711D64C1D6A05AD40FE42D9F83C6A265DB3FE49C1E43424F307502D088212`.
+
+- dispatcher loop wall time: `0.007–0.009 ms` across 4 runs — measured synthetic
+  CPU loop time.
+- native frames run and settled: `16` / `16`; rejected frames: `0`; rejected
+  settlements: `0` — measured synthetic counters.
+- submissions submitted and completed: `16` / `16`; final in-flight: `0`;
+  observed peak in-flight: `2` — measured synthetic counters and policy bound.
+- present counters: `16` native presents, `16` FG presents, `32` displayed
+  frames counted, `0` displayed frames submitted — measured synthetic contract
+  check.
+- native frame samples: `16`; injected sample p50 `16.750 ms`, p99 `17.500 ms`,
+  max `17.500 ms` — measured synthetic statistics from caller-injected values,
+  not hardware frame timing.
+- gate status: `Unavailable` with `0` evaluations and `0` gate failures — measured
+  fail-closed behavior; no gate pass is claimed.
+- worker budget: shader `4`, stream `3`, reclaim `1`, total `8` — derived from
+  `RebuildConfig` and `HardwareProfile`, not a measured thread count.
+
+This checkpoint does not create a D3D12 device, query DXGI, call Streamline,
+touch a swap chain, apply settings, or launch the game. No gameplay FPS, VRAM,
+stutter, or readiness result is claimed.

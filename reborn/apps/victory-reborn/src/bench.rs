@@ -14,6 +14,7 @@ use victory_reborn_gpu::{
 };
 use victory_reborn_memory::{PooledBacking, PressureController, UnifiedRegistry};
 use victory_reborn_runtime::autotune::{plan_for_preset, recommend_preset, recommended_plan};
+use victory_reborn_runtime::frame_loop::{FrameLoop, FrameLoopInput, GateStatus};
 use victory_reborn_runtime::present::{
     FramegenInput, PresentPlanner, PresentPolicy, PresentTiming,
 };
@@ -288,6 +289,144 @@ pub fn run_adapter() {
     assert_eq!(after.residency.resident_resources, 0);
     assert_eq!(after.occupied_descriptors, 0);
     assert_eq!(after.ledger.heap_capacity, 0);
+}
+
+/// Exercises the bounded synthetic frame-loop dispatcher. It connects the
+/// existing submission, present/FG, AutoTune, native frame stats, and pure gate
+/// contracts without applying settings or measuring a real device.
+pub fn run_frame_loop() {
+    println!("run_id=frame-loop-synthetic-v1");
+    println!("classification=measured-synthetic");
+    println!("scope=in-process dispatcher; no DXGI/D3D12/Streamline/swap chain; no game workload");
+    println!("timing_source=bench-injected-synthetic; not hardware frame timing");
+    println!("gate_sample=unavailable; no gate result fabricated");
+
+    let profile = HardwareProfile::primary_target();
+    let plan = recommended_plan(&profile, true);
+    let mut dispatcher = FrameLoop::new(&profile, plan, 64).unwrap();
+    let total_frames = 16u64;
+    let mut batches = Vec::with_capacity(total_frames as usize);
+
+    let loop_at = Instant::now();
+    for frame in 1..=total_frames {
+        let outcome = dispatcher
+            .run_native_frame(FrameLoopInput {
+                frame: FrameId::new(frame),
+                fence_queue: QueueId::GRAPHICS,
+                fence_serial: FenceSerial::new(frame),
+                items: vec![SubmitItem {
+                    resource: ResourceId::new(8000 + frame),
+                    queue: QueueId::GRAPHICS,
+                    bytes: 4096,
+                }],
+                native_ms: 16.0 + (frame % 4) as f64 * 0.5,
+                present_timing: PresentTiming {
+                    present_to_record_us: Some(120 + frame),
+                    present_to_submit_us: Some(240 + frame),
+                    tail_us: Some(80 + frame),
+                    card_wait_us: Some(8),
+                },
+            })
+            .unwrap();
+        assert!(outcome.present.framegen_active());
+        assert_eq!(outcome.present.displayed_frames, 2);
+        batches.push(outcome.batch);
+
+        if dispatcher.submission_stats().in_flight >= dispatcher.submission_limits().max_in_flight {
+            let head_frame = dispatcher.in_flight_frames()[0];
+            let head = batches
+                .iter()
+                .find(|batch| batch.frame == head_frame)
+                .expect("in-flight batch is recorded")
+                .clone();
+            dispatcher.settle_head(head.fence).unwrap();
+        }
+    }
+    while dispatcher.submission_stats().in_flight > 0 {
+        let head_frame = dispatcher.in_flight_frames()[0];
+        let head = batches
+            .iter()
+            .find(|batch| batch.frame == head_frame)
+            .expect("in-flight batch is recorded")
+            .clone();
+        dispatcher.settle_head(head.fence).unwrap();
+    }
+    let loop_ms = ms(loop_at.elapsed());
+
+    assert_eq!(dispatcher.evaluate_gate(None), GateStatus::Unavailable);
+    let stats = dispatcher.stats();
+    let submit = dispatcher.submission_stats();
+    let present = dispatcher.present_stats();
+    let frames = dispatcher.frame_stats();
+    let worker = dispatcher.worker_budget();
+    let expected_displayed = total_frames * 2;
+
+    println!(
+        "frame_loop_run native_frames={} loop_ms={:.3} history_samples={}",
+        total_frames,
+        loop_ms,
+        frames.len()
+    );
+    println!(
+        "frame_loop_stats run={} rejected={} settled={} rejected_settlements={} recorded_samples={}",
+        stats.run_native_frames,
+        stats.rejected_native_frames,
+        stats.settled_batches,
+        stats.rejected_settlements,
+        stats.recorded_native_samples
+    );
+    println!(
+        "submission_stats submitted={} completed={} rejected={} peak_in_flight={} in_flight_after={}",
+        submit.submitted_batches,
+        submit.completed_batches,
+        submit.rejected_submissions,
+        dispatcher.peak_in_flight(),
+        submit.in_flight
+    );
+    println!(
+        "present_stats native={} displayed={} fg={} rejected_inputs={} pending={}",
+        present.native_presents,
+        present.displayed_frames,
+        present.fg_presents,
+        present.rejected_inputs,
+        present.pending_inputs
+    );
+    println!(
+        "native_frame_stats p50_ms={:.3} p99_ms={:.3} max_ms={:.3}",
+        frames.p50(),
+        frames.p99(),
+        frames.max()
+    );
+    println!(
+        "gate_status=unavailable evaluations={} gate_failures={} settings_applied=false",
+        stats.gate_evaluations, stats.gate_failures
+    );
+    println!(
+        "worker_budget shader={} stream={} reclaim={} total={}",
+        worker.shader,
+        worker.stream,
+        worker.reclaim,
+        worker.total()
+    );
+
+    assert_eq!(stats.run_native_frames, total_frames);
+    assert_eq!(stats.rejected_native_frames, 0);
+    assert_eq!(stats.settled_batches, total_frames);
+    assert_eq!(stats.rejected_settlements, 0);
+    assert_eq!(stats.recorded_native_samples, total_frames);
+    assert_eq!(stats.gate_evaluations, 0);
+    assert_eq!(stats.gate_unavailable, 1);
+    assert_eq!(stats.gate_failures, 0);
+    assert_eq!(submit.submitted_batches, total_frames);
+    assert_eq!(submit.completed_batches, total_frames);
+    assert_eq!(submit.rejected_submissions, 0);
+    assert_eq!(submit.in_flight, 0);
+    assert_eq!(present.native_presents, total_frames);
+    assert_eq!(present.displayed_frames, expected_displayed);
+    assert_eq!(present.fg_presents, total_frames);
+    assert_eq!(present.rejected_inputs, 0);
+    assert_eq!(present.pending_inputs, 0);
+    assert_eq!(frames.len(), total_frames as usize);
 }
 
 /// Exercises the four-mode AutoTune policy model. This prints source-derived

@@ -58,6 +58,14 @@ impl FrameStats {
         self.last_frame
     }
 
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
     pub fn percentile(&self, fraction: f64) -> f64 {
         if !(0.0..=1.0).contains(&fraction) || self.samples.is_empty() {
             return 0.0;

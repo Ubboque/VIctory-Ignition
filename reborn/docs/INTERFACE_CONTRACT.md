@@ -120,6 +120,14 @@ redefine ownership in one crate.
 - Gate evaluation consumes supplied measurements only. It never infers a
   measurement or marks a run as passing from defaults. `Unavailable` is not a
   pass; it is a missing measurement.
+- `FrameLoop` is the synthetic ordering layer for AutoTune plan, native
+  submission, FG input publication, present, native-only frame statistics, and
+  explicit head-of-flight settlement. It owns no threads and performs no waits.
+- A frame-loop preflight rejects oversized item lists or an unavailable FG input
+  slot before opening a submission frame, so rejection cannot leave an open
+  native frame behind.
+- A frame loop reports `Unavailable` when no gate sample is supplied; it never
+  fabricates a sample to produce a gate result.
 - A run identity must state commit, working tree, executable hash, settings,
   hardware, driver, workload, and gate configuration. Derived, estimated,
   inferred, and measured numbers are labeled separately.

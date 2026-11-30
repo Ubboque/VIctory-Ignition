@@ -37,6 +37,10 @@ fn main() {
         bench::run_autotune();
         return;
     }
+    if args.iter().any(|arg| arg == "--bench-frame-loop") {
+        bench::run_frame_loop();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

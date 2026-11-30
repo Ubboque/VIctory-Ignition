@@ -135,6 +135,24 @@ impl PresentPlanner {
         self.policy
     }
 
+    /// Validates a prospective FG input without mutating planner state. The
+    /// frame-loop dispatcher calls this before opening a submission frame so a
+    /// rejected input cannot leave a half-published native frame behind.
+    pub fn preflight_submitted(&self, frame: FrameId) -> Result<(), PresentError> {
+        if !self.policy.fg_enabled {
+            return Err(PresentError::FramegenDisabled);
+        }
+        if let Some(last) = self.last_input
+            && frame <= last
+        {
+            return Err(PresentError::OutOfOrderInput(frame));
+        }
+        if self.pending.len() >= self.policy.max_pending_fg_inputs {
+            return Err(PresentError::PendingFull);
+        }
+        Ok(())
+    }
+
     /// Publishes a FG input after its native submission. The fence must be the
     /// one produced by that submission, so a present cannot use an unsubmitted
     /// or stale list.
@@ -319,5 +337,22 @@ mod tests {
             planner.present_native(FrameId::new(4), fence(4), PresentTiming::default()),
             Err(PresentError::StaleFrame)
         );
+    }
+
+    #[test]
+    fn preflight_does_not_mutate_pending_state() {
+        let mut policy = PresentPolicy::bounded_for_target();
+        policy.max_pending_fg_inputs = 1;
+        let mut planner = PresentPlanner::new(policy).unwrap();
+        assert_eq!(planner.preflight_submitted(FrameId::new(1)), Ok(()));
+        assert_eq!(planner.stats().pending_inputs, 0);
+        assert_eq!(planner.stats().rejected_inputs, 0);
+        planner.note_submitted(input(1, 1)).unwrap();
+        assert_eq!(
+            planner.preflight_submitted(FrameId::new(2)),
+            Err(PresentError::PendingFull)
+        );
+        assert_eq!(planner.stats().pending_inputs, 1);
+        assert_eq!(planner.stats().rejected_inputs, 0);
     }
 }

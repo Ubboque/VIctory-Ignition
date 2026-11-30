@@ -126,11 +126,27 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   `0.018–0.021 ms` across 4 runs. Classification: measured synthetic CPU loop;
   plan values are source-derived policy, not FPS or memory measurements.
 
-### Phases 7–9 — rendering, launcher and final gate
+### Phase 7 — bounded synthetic frame-loop dispatcher
+
+- **State:** synthetic contract checkpoint complete; no device, swap chain, or
+  game loop.
+- `FrameLoop` orders AutoTune, preflight, native submission, FG publication,
+  present, native-only frame stats, and explicit head-of-flight settlement.
+- Oversized item lists or unavailable FG input slots are rejected before a
+  submission frame opens; displayed frames never enter submission or native
+  frame statistics.
+- Gate evaluation is `Unavailable` unless a caller supplies measurements; no
+  pass is synthesized from policy values.
+- Synthetic benchmark: `16` native frames, `16` FG presents, `32` displayed
+  frames counted, `0` displayed frames submitted, `16` settled fences,
+  `0` rejections, loop wall time `0.007–0.009 ms` across `4` runs.
+  Classification: measured synthetic counters, not hardware timing or FPS.
+
+### Phases 8–9 — rendering, launcher and final gate
 
 - **State:** not started in the independent rebuild.
-- The existing core config, frame statistics, gate contract, scheduler, and
-  sync plan are present but not connected to a real frame loop.
+- The existing core config, gate contract, and sync plan are present but not
+  connected to a real rendering path or measured gate sample.
 - Native 30 FPS / displayed 60 FPS and Project 10GB remain targets, not
   achievements. No FPS, stutter, VRAM, or gameplay measurement is claimed.
 
@@ -243,6 +259,29 @@ AutoTune checkpoint validation:
   `phase6-autotune-bench-v1-repeat.log` (SHA-256
   `2DEF85F1BB48335CAF20685B39757F48BA60BC3CA000CA032D85961F12D8B984`).
 
+Frame-loop checkpoint validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `88 passed, 0 failed`
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 31, app 0). Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --bench-frame-loop` — 1 recorded run
+  and 3 repeated runs, `0 failures`. `16` native frames, `16` FG presents,
+  `32` displayed frames counted, `0` displayed frames submitted, `16` settled
+  fences, loop wall time `0.007–0.009 ms`. Classification: measured synthetic
+  counters; injected frame samples are not hardware timing and gate is
+  `Unavailable`.
+- Raw evidence: `local-kbm/phase7-frame-loop-validation-v1.log` (SHA-256
+  `0B4861A6A50209201F9932629005D7E1BEB0B165DF0252A355A13006BE403FDE`),
+  `phase7-frame-loop-concurrent-stress-v1.log` (SHA-256
+  `959B8BDFB3F661AD88B96923B541206F1866E428BB22890F2BB5DB16E0EF566F`),
+  `phase7-frame-loop-bench-v1.log` (SHA-256
+  `68BD001FC4F9E400CE8BBBD128F916DFC258BA2DC1A8A72BF6A2922B879BDEF1`), and
+  `phase7-frame-loop-bench-v1-repeat.log` (SHA-256
+  `53A711D64C1D6A05AD40FE42D9F83C6A265DB3FE49C1E43424F307502D088212`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -259,6 +298,9 @@ AutoTune checkpoint validation:
 - AutoTune emits four explicit mode plans with `0` settings changes.
   Classification: measured synthetic planner output; plan values are inferred
   from source policy, not gameplay measurements.
+- Synthetic frame loop counts `32` displayed frames from `16` native frames
+  without submitting any displayed frame, settles all fences, and reports the
+  gate as unavailable. Classification: measured synthetic contract check.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -269,21 +311,21 @@ AutoTune checkpoint validation:
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
-3. Synthetic submission, present, and AutoTune policies exist, but no real
-   frame loop connects scheduler, gate, DXGI, Streamline, or a swap chain.
+3. Synthetic submission, present, AutoTune, and frame-loop policies exist, but
+   no real rendering path connects the gate, DXGI, Streamline, or a swap chain.
    Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample: C free `23.52 GB`, D free `684.51 GB`, free physical
-   RAM `7.67 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
+5. Latest resource sample: C free `21.00 GB`, D free `684.49 GB`, free physical
+   RAM `6.91 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
    Classification: measured. Confidence: high.
 
 ## Next steps
 
-1. Continue with the safest independent subsystem work: connect synthetic
-   submission, present, and AutoTune policy to a bounded frame-loop dispatcher.
-2. Then wire the existing pure gate evaluator to that synthetic frame loop
-   without inventing unavailable measurements.
+1. Continue with the safest independent subsystem work: add a synthetic launcher
+   state model that consumes AutoTune plans and frame-loop stats without writing
+   settings, launching the game, or fabricating gate samples.
+2. Keep the pure gate contract fail-closed until real measured samples exist.
 3. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
    tests, repeated concurrency stress, and a raw benchmark log outside the
    source tree.

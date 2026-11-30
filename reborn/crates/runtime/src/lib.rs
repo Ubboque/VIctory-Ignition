@@ -3,6 +3,7 @@
 
 pub mod autotune;
 pub mod frame;
+pub mod frame_loop;
 pub mod gate;
 pub mod present;
 pub mod scheduler;
@@ -11,6 +12,9 @@ pub mod submission;
 pub use autotune::{
     AutoTunePlan, ConsoleProfile, FramegenKind, UpscaleQuality, plan_for_preset, recommend_preset,
     recommended_plan,
+};
+pub use frame_loop::{
+    FrameLoop, FrameLoopError, FrameLoopInput, FrameLoopOutcome, FrameLoopStats, GateStatus,
 };
 pub use present::{
     FramegenInput, PresentError, PresentPlan, PresentPlanner, PresentPolicy, PresentStats,

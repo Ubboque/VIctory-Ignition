@@ -115,6 +115,23 @@ impl SubmissionQueue {
         self.limits
     }
 
+    /// Validates a prospective frame's items without mutating queue state. The
+    /// frame-loop dispatcher uses this before `begin_frame` so an oversized
+    /// frame cannot leave an open frame behind.
+    pub fn preflight_items(&self, items: &[SubmitItem]) -> Result<(), SubmissionError> {
+        if items.len() > self.limits.max_items_per_frame {
+            return Err(SubmissionError::TooManyItems);
+        }
+        let mut total: Bytes = 0;
+        for item in items {
+            total = total.saturating_add(item.bytes);
+            if total > self.limits.max_bytes_per_frame {
+                return Err(SubmissionError::TooManyBytes);
+            }
+        }
+        Ok(())
+    }
+
     /// Opens one native frame. Displayed/FG frames never call this method.
     pub fn begin_frame(&mut self, frame: FrameId) -> Result<(), SubmissionError> {
         if self.open.is_some() {
@@ -336,5 +353,21 @@ mod tests {
         assert_eq!(queue.complete(first.fence).unwrap(), first);
         assert_eq!(queue.complete(second.fence).unwrap(), second);
         assert_eq!(queue.stats().completed_batches, 2);
+    }
+
+    #[test]
+    fn preflight_rejects_oversized_frames_without_mutating_state() {
+        let queue = SubmissionQueue::new(limits()).unwrap();
+        assert_eq!(
+            queue.preflight_items(&[item(1, 129)]),
+            Err(SubmissionError::TooManyBytes)
+        );
+        assert_eq!(
+            queue.preflight_items(&[item(1, 32), item(2, 32), item(3, 1)]),
+            Err(SubmissionError::TooManyItems)
+        );
+        assert_eq!(queue.preflight_items(&[item(1, 128)]), Ok(()));
+        assert_eq!(queue.stats().in_flight, 0);
+        assert_eq!(queue.stats().rejected_submissions, 0);
     }
 }
