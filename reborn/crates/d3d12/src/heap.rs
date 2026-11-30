@@ -213,8 +213,8 @@ impl RealHeap {
 /// A real placed buffer. The heap field is deliberately kept alive here so a
 /// resource cannot outlive the heap that backs it.
 pub struct PlacedBuffer {
-    _heap: ID3D12Heap,
     pub resource: ID3D12Resource,
+    pub(crate) _heap: ID3D12Heap,
     pub bytes: u64,
     pub offset: u64,
 }

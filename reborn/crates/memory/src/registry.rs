@@ -43,6 +43,8 @@ pub struct ResourceRecord {
     pub texture: Option<victory_reborn_core::resource::Texture2d>,
     /// Valid content on the backing owner, never physical sparse residency.
     pub initialized_mips: u32,
+    /// Exclusive asynchronous upload claim; blocks publication and GPU readers.
+    pub transfer_claimed: bool,
     pub handle: ResourceHandle,
     pub guest: Range64,
     pub class: ResourceClass,
@@ -83,6 +85,7 @@ impl ResourceRecord {
         Self {
             texture: None,
             initialized_mips: 0,
+            transfer_claimed: false,
             handle,
             guest,
             class,
@@ -117,6 +120,7 @@ impl ResourceRecord {
             || self.view_refs > 0
             || self.backing_owner.is_some()
             || self.mirror_claiming
+            || self.transfer_claimed
             || !self.fences.is_empty()
     }
 
@@ -125,7 +129,8 @@ impl ResourceRecord {
             || self.command_refs > 0
             || self.view_refs > 0
             || self.backing_owner.is_some()
-            || self.mirror_claiming;
+            || self.mirror_claiming
+            || self.transfer_claimed;
         self.lifetime.in_flight = !self.fences.is_empty();
         if self.lifetime.referenced || self.lifetime.in_flight {
             self.lifetime.reclaimable = false;
@@ -340,6 +345,65 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         }
     }
 
+    /// Upload readiness for immutable vertex buffers, resolving live owner state
+    /// for shared views. Merely committing backing does not initialize data.
+    pub fn verified_buffer_uploads(&self, handle: ResourceHandle) -> Result<u64, MemoryError> {
+        let view = self.record(handle)?;
+        if view.texture.is_some() || view.backing.is_none() {
+            return Err(MemoryError::NotBacked);
+        }
+        if view.transfer_claimed {
+            return Err(MemoryError::BusyReferences);
+        }
+        if let Some(owner_id) = view.backing_owner {
+            let shard = self
+                .shard(owner_id)
+                .read()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let owner = shard
+                .get(&owner_id)
+                .ok_or(MemoryError::UnknownResource(owner_id))?;
+            if owner.backing != view.backing
+                || owner.transfer_claimed
+                || owner.backing_state != BackingState::Backed
+            {
+                return Err(MemoryError::BusyReferences);
+            }
+            Ok(owner.uploads)
+        } else {
+            Ok(view.uploads)
+        }
+    }
+
+    /// Draw readiness for a texture or buffer, resolving a shared view's live
+    /// owner. An asynchronous upload claim blocks every reader, including one
+    /// holding a view, until verification releases it.
+    pub fn reader_ready(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let view = self.record(handle)?;
+        if view.transfer_claimed {
+            return Err(MemoryError::BusyReferences);
+        }
+        if view.backing.is_none() || view.backing_state != BackingState::Backed {
+            return Err(MemoryError::NotBacked);
+        }
+        if let Some(owner_id) = view.backing_owner {
+            let shard = self
+                .shard(owner_id)
+                .read()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let owner = shard
+                .get(&owner_id)
+                .ok_or(MemoryError::UnknownResource(owner_id))?;
+            if owner.backing != view.backing
+                || owner.transfer_claimed
+                || owner.backing_state != BackingState::Backed
+            {
+                return Err(MemoryError::BusyReferences);
+            }
+        }
+        Ok(())
+    }
+
     /// A meaningful access updates recency and authority but never commits
     /// backing by itself. `materialise` is the explicit commit decision.
     pub fn touch(
@@ -480,6 +544,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
     fn owner_backing(
         owner_record: &ResourceRecord,
     ) -> Result<(BackingId, Generation), MemoryError> {
+        if owner_record.transfer_claimed {
+            return Err(MemoryError::BusyReferences);
+        }
         if owner_record.backing_state != BackingState::Backed {
             return Err(MemoryError::NotBacked);
         }
@@ -1061,6 +1128,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
                 .get_mut(&handle.id)
                 .ok_or(MemoryError::UnknownResource(handle.id))?;
             Self::validate(handle, record)?;
+            if record.transfer_claimed {
+                return Err(MemoryError::BusyReferences);
+            }
             if range.end > record.size {
                 return Err(MemoryError::OutOfRange);
             }
@@ -1168,6 +1238,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             .get_mut(&handle.id)
             .ok_or(MemoryError::UnknownResource(handle.id))?;
         Self::validate(handle, record)?;
+        if record.transfer_claimed {
+            return Err(MemoryError::BusyReferences);
+        }
         record.descriptor_refs = record.descriptor_refs.saturating_add(1);
         record.update_dependency_flags();
         Ok(())
@@ -1196,6 +1269,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             .get_mut(&handle.id)
             .ok_or(MemoryError::UnknownResource(handle.id))?;
         Self::validate(handle, record)?;
+        if record.transfer_claimed {
+            return Err(MemoryError::BusyReferences);
+        }
         record.command_refs = record.command_refs.saturating_add(1);
         record.update_dependency_flags();
         Ok(())
@@ -1215,6 +1291,45 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         Ok(())
     }
 
+    /// Claims an owner exclusively for an asynchronous upload. Existing views
+    /// are conservatively rejected: their read fences are separate records.
+    /// This performs no wait and no allocation.
+    pub fn claim_transfer(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if record.has_dependencies() || record.cpu_mirror.is_some() {
+            return Err(MemoryError::BusyReferences);
+        }
+        record.transfer_claimed = true;
+        record.update_dependency_flags();
+        Ok(())
+    }
+
+    /// Releases an upload claim after verification, or cancels it before GPU
+    /// submission. A producing fence that is still outstanding blocks release.
+    pub fn release_transfer(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        if !record.transfer_claimed || !record.fences.is_empty() {
+            return Err(MemoryError::BusyReferences);
+        }
+        record.transfer_claimed = false;
+        record.maybe_reclaimable();
+        Ok(())
+    }
+
     /// Pins a read-only GPU use to its producing queue without changing content
     /// authority. The caller completes the fence only after an external wait.
     pub fn submit_gpu_read(&self, handle: ResourceHandle, fence: Fence) -> Result<(), MemoryError> {
@@ -1226,6 +1341,9 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
             .get_mut(&handle.id)
             .ok_or(MemoryError::UnknownResource(handle.id))?;
         Self::validate(handle, record)?;
+        if record.transfer_claimed {
+            return Err(MemoryError::BusyReferences);
+        }
         if record.backing_state != BackingState::Backed {
             return Err(MemoryError::NotBacked);
         }
@@ -2168,5 +2286,171 @@ mod tests {
             Err(MemoryError::DirtyPending)
         );
         assert!(registry.record(h).unwrap().fences.is_empty());
+    }
+
+    #[test]
+    fn transfer_claim_blocks_readers_views_and_reclaim_until_own_fence_and_release() {
+        for shards in [1, 8] {
+            let registry = UnifiedRegistry::new(shards, SyntheticBacking::default());
+            let owner = declare(&registry, 700, 4096);
+            let view = declare(&registry, 701, 4096);
+            registry.claim_transfer(owner).unwrap();
+            registry.materialise(owner, FrameId::FIRST).unwrap();
+            assert_eq!(
+                registry.claim_transfer(owner),
+                Err(MemoryError::BusyReferences)
+            );
+            assert_eq!(
+                registry.bind_command(owner),
+                Err(MemoryError::BusyReferences)
+            );
+            assert_eq!(
+                registry.bind_descriptor(owner),
+                Err(MemoryError::BusyReferences)
+            );
+            assert_eq!(
+                registry.publish_view(view, owner, 0, FrameId::FIRST),
+                Err(MemoryError::BusyReferences)
+            );
+            let copy = Fence::new(QueueId::COPY, FenceSerial::new(7));
+            registry.submit_gpu_write(owner, copy).unwrap();
+            assert_eq!(
+                registry.submit_gpu_read(owner, Fence::new(QueueId::GRAPHICS, FenceSerial::new(9))),
+                Err(MemoryError::BusyReferences)
+            );
+            registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(100));
+            assert_eq!(
+                registry.release_transfer(owner),
+                Err(MemoryError::BusyReferences)
+            );
+            registry.complete_fence(QueueId::COPY, copy.serial);
+            registry.complete_upload(owner, FrameId::FIRST).unwrap();
+            registry.observe_frame(FrameId::new(200), &PressureController::default());
+            assert!(
+                registry
+                    .claim_reclaim(&PressureController::default(), 8)
+                    .is_empty()
+            );
+            registry.release_transfer(owner).unwrap();
+            registry
+                .publish_view(view, owner, 0, FrameId::new(200))
+                .unwrap();
+            assert_eq!(
+                registry.claim_transfer(owner),
+                Err(MemoryError::BusyReferences)
+            );
+            assert_eq!(
+                registry.claim_transfer(view),
+                Err(MemoryError::BusyReferences)
+            );
+            registry.withdraw_view(view).unwrap();
+            registry.claim_transfer(owner).unwrap();
+            registry.release_transfer(owner).unwrap();
+            assert_eq!(
+                registry.release_transfer(owner),
+                Err(MemoryError::BusyReferences)
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_transfer_claim_and_draw_binding_cannot_both_succeed() {
+        use std::sync::{Arc, Barrier};
+        for _ in 0..32 {
+            let registry = Arc::new(UnifiedRegistry::new(8, SyntheticBacking::default()));
+            let handle = declare(&registry, 710, 4096);
+            let barrier = Arc::new(Barrier::new(2));
+            let workers: Vec<_> = [false, true]
+                .into_iter()
+                .map(|upload| {
+                    let registry = Arc::clone(&registry);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let accepted = if upload {
+                            registry.claim_transfer(handle)
+                        } else {
+                            registry.bind_command(handle)
+                        }
+                        .is_ok();
+                        barrier.wait();
+                        if accepted {
+                            if upload {
+                                registry.release_transfer(handle).unwrap();
+                            } else {
+                                registry.unbind_command(handle).unwrap();
+                            }
+                        }
+                        accepted
+                    })
+                })
+                .collect();
+            assert_eq!(
+                workers
+                    .into_iter()
+                    .map(|w| usize::from(w.join().unwrap()))
+                    .sum::<usize>(),
+                1
+            );
+            assert!(!registry.record(handle).unwrap().transfer_claimed);
+        }
+    }
+
+    #[test]
+    fn committed_buffer_and_shared_view_require_verified_owner_content() {
+        let registry = UnifiedRegistry::new(8, SyntheticBacking::default());
+        let owner = declare(&registry, 720, 4096);
+        let view = declare(&registry, 721, 4096);
+        registry.materialise(owner, FrameId::FIRST).unwrap();
+        assert_eq!(registry.verified_buffer_uploads(owner).unwrap(), 0);
+        registry
+            .publish_view(view, owner, 0, FrameId::FIRST)
+            .unwrap();
+        assert_eq!(registry.verified_buffer_uploads(view).unwrap(), 0);
+        registry.complete_upload(owner, FrameId::FIRST).unwrap();
+        assert_eq!(registry.verified_buffer_uploads(view).unwrap(), 1);
+        registry.withdraw_view(view).unwrap();
+        registry.claim_transfer(owner).unwrap();
+        assert!(registry.verified_buffer_uploads(owner).is_err());
+        assert_eq!(
+            registry.cpu_read(owner, FrameId::FIRST, Range64::new(0, 4)),
+            Err(MemoryError::BusyReferences)
+        );
+        registry.release_transfer(owner).unwrap();
+    }
+
+    #[test]
+    fn reader_and_upload_readiness_fail_closed_during_transfer_claim() {
+        for shards in [1, 8] {
+            let registry = UnifiedRegistry::new(shards, SyntheticBacking::default());
+            let owner = declare(&registry, 730, 4096);
+            let view = declare(&registry, 731, 4096);
+            registry.materialise(owner, FrameId::FIRST).unwrap();
+            registry.complete_upload(owner, FrameId::FIRST).unwrap();
+            registry
+                .publish_view(view, owner, 0, FrameId::FIRST)
+                .unwrap();
+            assert_eq!(registry.reader_ready(owner), Ok(()));
+            assert_eq!(registry.reader_ready(view), Ok(()));
+            assert_eq!(registry.verified_buffer_uploads(view), Ok(1));
+            // A live view pins its owner, so refinement must wait for the
+            // application to withdraw the view rather than upload underneath it.
+            assert_eq!(
+                registry.claim_transfer(owner),
+                Err(MemoryError::BusyReferences)
+            );
+            registry.withdraw_view(view).unwrap();
+            registry.claim_transfer(owner).unwrap();
+            assert_eq!(
+                registry.reader_ready(owner),
+                Err(MemoryError::BusyReferences)
+            );
+            assert_eq!(
+                registry.verified_buffer_uploads(owner),
+                Err(MemoryError::BusyReferences)
+            );
+            registry.release_transfer(owner).unwrap();
+            assert_eq!(registry.reader_ready(owner), Ok(()));
+        }
     }
 }

@@ -36,7 +36,7 @@ cargo test --workspace --all-targets
 cargo run -p victory-reborn
 ```
 
-## Current checkpoint: CP32 textured native renderer
+## Current checkpoint: CP33 bounded asynchronous streaming
 
 Reborn now has an opt-in generated-scene application that drives actual mesh
 uploads, resource bindings, native shaders, drawing and presentation through
@@ -56,6 +56,13 @@ every frame. Each 128x128 mesh has 98,304 vertices (2.25 MiB); `--grid 256` uses
 8–256. Sixteen zone bindings rotate through eight immutable mesh assets.
 No game files or deployed executable are used. Default tests create no device.
 
+Add `--uncapped` to request `Present(0)` and `--no-present` to remove the
+presentation call for a CPU/GPU-only uncapped loop. The hidden window remains
+compositor-paced even with `Present(0)`; only the no-present path is uncapped.
+Neither is a displayed/gameplay FPS measurement. `scene_frame_breakdown`
+separates CPU preparation, copy waits, CPU bind/record/submit, GPU fence
+execution, Present, readback and post-frame work.
+
 The renderer retains one pipeline and bounded staging/readback buffers across
 frames. Native HLSL is compiled once per renderer instance; it is not Xbox
 shader translation. Current bindings are full-size, zero-offset vertex buffers.
@@ -63,13 +70,18 @@ RGBA8 textures now have registry-owned shape and initialized-mip metadata,
 real per-mip uploads/readback, generation-checked SRVs and point sampling.
 Textures refine from coarse to fine while sharing known immutable assets.
 The complete mip chain is physically allocated; progressive initialization
-does not imply sparse physical residency. Transfers remain synchronous.
-`--render-scene` retains the flat-render regression path.
+does not imply sparse physical residency. CP33 moves uploads to a two-slot COPY
+queue with eight-item batches, verified readback, required first-use waits only,
+post-Present refinement and next-zone prefetch. `--render-scene` retains the
+flat-render regression path.
 
-Asset views reuse a known immutable asset; general GPU content deduplication
-still requires proof and is not claimed as a saving. Frame generation remains
-unattached, and unavailable measurements do not produce a passing gate.
+Frame-loop diagnostics are buffered and written after the last frame: a
+synchronous redirected-console write was measured blocking for 45–155 ms and
+was masquerading as scene work in the spike data. Asset views reuse a known
+immutable asset; general GPU content deduplication still requires proof and is
+not claimed as a saving. Frame generation remains unattached, and unavailable
+measurements do not produce a passing gate.
 
-See [the CP32 runtime status](docs/CP32_TEXTURE_STATUS.md) and
-[the machine/evidence report](../memory-investigation/reborn-textures-cp32.md)
+See [the CP33 runtime status](docs/CP33_ASYNC_STATUS.md) and
+[the machine/evidence report](../memory-investigation/reborn-cp33.md)
 for validation, exact workload scope and outstanding Project 10GB work.

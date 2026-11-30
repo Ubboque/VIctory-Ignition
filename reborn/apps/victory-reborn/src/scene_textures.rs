@@ -1,7 +1,11 @@
 //! Generated immutable material assets. Stores handles and counters, never a
 //! second backing/authority registry or permanent CPU copies of textures.
+use crate::scene::TEXTURE_BASE;
 use victory_reborn_core::{FrameId, ResourceId, resource::Texture2d};
-use victory_reborn_d3d12::{D3dBackingProvider, scene::SceneRenderer};
+use victory_reborn_d3d12::{
+    D3dBackingProvider,
+    transfer::{TransferQueue, TransferRequest},
+};
 use victory_reborn_memory::{ResourceHandle, UnifiedRegistry};
 type Registry = UnifiedRegistry<D3dBackingProvider>;
 pub const SHAPE: Texture2d = Texture2d {
@@ -34,6 +38,13 @@ pub fn texel(zone: usize, mip: u32, x: u32, y: u32) -> [u8; 4] {
     pixel
 }
 
+/// A shared view is permanent until withdrawal and pins its owner against
+/// asynchronous refinement. Publish one only after every mip is verified, so
+/// the canonical asset is immutable for the whole life of the view.
+fn shareable(mask: u32) -> bool {
+    mask & SHAPE.all_mips() == SHAPE.all_mips()
+}
+
 fn pixels(zone: usize, mip: u32) -> Vec<u8> {
     let (width, height) = SHAPE.dimensions(mip).expect("valid generated mip");
     let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
@@ -56,7 +67,8 @@ impl TextureAssets {
     pub fn new(registry: &Registry, zones: usize) -> Result<Self, Box<dyn std::error::Error>> {
         let handles = (0..zones)
             .map(|index| {
-                registry.declare_texture_with_id(ResourceId::new(60_000 + index as u64), SHAPE)
+                registry
+                    .declare_texture_with_id(ResourceId::new(TEXTURE_BASE + index as u64), SHAPE)
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
@@ -67,22 +79,23 @@ impl TextureAssets {
         })
     }
 
-    pub fn advance(
+    pub fn prepare(
         &mut self,
         registry: &Registry,
-        renderer: &mut SceneRenderer,
+        transfers: &TransferQueue,
         index: usize,
         frame: FrameId,
         resident_cap: u64,
         available: u64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Option<TransferRequest>, Box<dyn std::error::Error>> {
         let handle = self.handles[index];
         if registry.record(handle)?.backing.is_none() {
             let mate = self.handles[index ^ 1];
             let record = registry.record(mate)?;
             if record.backing.is_some()
                 && record.backing_owner.is_none()
-                && registry.texture_mips(mate)? != 0
+                && !record.transfer_claimed
+                && shareable(registry.texture_mips(mate)?)
             {
                 registry.publish_view(handle, mate, 0, frame)?;
                 self.views += 1;
@@ -103,21 +116,21 @@ impl TextureAssets {
         } else {
             0
         };
+        if transfers.pending(owner) {
+            return Ok(None);
+        }
         if let Some(mip) = (0..SHAPE.mip_levels)
             .rev()
             .find(|mip| mask & (1 << mip) == 0)
         {
-            renderer.upload_texture_mip(registry, owner, frame, mip, &pixels(index, mip))?;
-            self.uploads += 1;
-            println!(
-                "texture_mip_uploaded_frame={} resource={} mip={} logical_bytes={} class=measured source=verified-gpu-texture-upload",
-                frame.get(),
-                owner.id.get(),
-                mip,
-                pixels_len(mip)
-            );
+            return Ok(Some(TransferRequest {
+                handle: owner,
+                frame,
+                mip: Some(mip),
+                bytes: pixels(index, mip),
+            }));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn first_mip(
@@ -146,6 +159,7 @@ impl TextureAssets {
     }
 }
 
+#[cfg(test)]
 fn pixels_len(mip: u32) -> usize {
     let (w, h) = SHAPE.dimensions(mip).expect("valid mip");
     w as usize * h as usize * 4
@@ -162,5 +176,13 @@ mod tests {
             assert_ne!(pixels(0, mip), pixels(2, mip));
         }
         assert_ne!(texel(0, 0, 0, 0), texel(0, 0, 4, 0));
+    }
+
+    #[test]
+    fn only_a_complete_mip_chain_is_shareable() {
+        assert!(!shareable(0));
+        assert!(!shareable(1 << 7));
+        assert!(!shareable(SHAPE.all_mips() & !(1 << 3)));
+        assert!(shareable(SHAPE.all_mips()));
     }
 }

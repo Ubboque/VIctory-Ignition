@@ -29,6 +29,13 @@ enum PhysicalResource {
     },
 }
 
+/// Retains both a placed resource and its heap through an in-flight operation.
+/// Registry claims still decide identity, readiness and reclamation.
+pub(crate) struct BackingLease {
+    pub resource: ID3D12Resource,
+    _heap: ID3D12Heap,
+}
+
 pub(crate) fn texture_desc(texture: Texture2d) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -117,6 +124,26 @@ impl D3dBackingProvider {
             .values()
             .filter(|reservation| reservation.allocated.is_some())
             .count()
+    }
+
+    pub(crate) fn lease(
+        &self,
+        id: BackingId,
+        generation: Generation,
+    ) -> Result<BackingLease, MemoryError> {
+        let allocated = self
+            .validate(id, generation)?
+            .allocated
+            .as_ref()
+            .ok_or(MemoryError::NotBacked)?;
+        let (resource, heap) = match &allocated.resource {
+            PhysicalResource::Buffer(buffer) => (&buffer.resource, &buffer._heap),
+            PhysicalResource::Texture { resource, _heap } => (resource, _heap),
+        };
+        Ok(BackingLease {
+            resource: resource.clone(),
+            _heap: heap.clone(),
+        })
     }
 
     pub fn report_lines(&self) -> Vec<String> {

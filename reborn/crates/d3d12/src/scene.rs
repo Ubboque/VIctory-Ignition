@@ -3,7 +3,10 @@
 //! No title shader translation or frame generation is implied by native HLSL.
 
 use crate::{D3dBackingProvider, DeviceError, QueueKind, RealCommandQueue, SwapChainProbe};
-use std::{mem::ManuallyDrop, time::Duration};
+use std::{
+    mem::ManuallyDrop,
+    time::{Duration, Instant},
+};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64};
 use victory_reborn_memory::{ResourceHandle, UnifiedRegistry};
 use windows::Win32::Foundation::RECT;
@@ -18,6 +21,20 @@ mod texture;
 const WAIT: Duration = Duration::from_secs(10);
 pub const VERTEX_STRIDE: u32 = 24;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrawTimings {
+    pub bind_ms: f64,
+    pub record_ms: f64,
+    /// CPU close/ExecuteCommandLists/signal wall.
+    pub submit_ms: f64,
+    /// Blocking wait for the frame's GPU fence.
+    pub gpu_execute_ms: f64,
+    /// submit_ms + gpu_execute_ms, including command-list close.
+    pub execute_ms: f64,
+    pub present_ms: f64,
+    pub readback_ms: f64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TexturedDraw {
     pub geometry: ResourceHandle,
@@ -31,7 +48,7 @@ fn error(e: impl std::fmt::Display) -> DeviceError {
     DeviceError::new("scene renderer", e)
 }
 
-fn buffer(
+pub(crate) fn buffer(
     device: &ID3D12Device,
     bytes: u64,
     kind: D3D12_HEAP_TYPE,
@@ -56,7 +73,7 @@ fn buffer(
     resource.ok_or_else(|| error("null staging buffer"))
 }
 
-fn barrier(
+pub(crate) fn barrier(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
@@ -126,14 +143,16 @@ struct Objects {
     rtv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
     rtv_step: usize,
     buffers: Vec<ID3D12Resource>,
-    upload: ID3D12Resource,
-    verify: ID3D12Resource,
+    upload: Option<ID3D12Resource>,
+    verify: Option<ID3D12Resource>,
     pixel: ID3D12Resource,
     geometry: Option<ID3D12Resource>,
+    geometry_lease: Option<crate::backing::BackingLease>,
 }
 
 struct TextureBinding {
     resource: ID3D12Resource,
+    _lease: crate::backing::BackingLease,
     handle: ResourceHandle,
     generation: victory_reborn_core::Generation,
 }
@@ -145,6 +164,9 @@ pub struct SceneRenderer {
     height: u32,
     serial: u64,
     in_flight: bool,
+    present_sync: u32,
+    present_enabled: bool,
+    last_timings: DrawTimings,
 }
 
 impl Drop for SceneRenderer {
@@ -167,14 +189,37 @@ impl SceneRenderer {
         capacity: u64,
         source: &str,
     ) -> Result<Self, DeviceError> {
-        if queue.kind() != QueueKind::Graphics || capacity == 0 || capacity > 64 << 20 {
+        Self::create(device, queue, swap, Some(capacity), source)
+    }
+
+    /// The integrated copy queue owns staging; do not retain a redundant
+    /// graphics upload/readback pair on this path.
+    pub fn new_streamed(
+        device: &ID3D12Device,
+        queue: RealCommandQueue,
+        swap: &SwapChainProbe,
+        source: &str,
+    ) -> Result<Self, DeviceError> {
+        Self::create(device, queue, swap, None, source)
+    }
+
+    fn create(
+        device: &ID3D12Device,
+        queue: RealCommandQueue,
+        swap: &SwapChainProbe,
+        staging: Option<u64>,
+        source: &str,
+    ) -> Result<Self, DeviceError> {
+        if queue.kind() != QueueKind::Graphics
+            || staging.is_some_and(|capacity| capacity == 0 || capacity > 64 << 20)
+        {
             return Err(error(
                 "graphics queue and a 1..64 MiB transfer capacity required",
             ));
         }
         let vertex = compile(source, s!("vs_main"), s!("vs_5_1"))?;
         let pixel_shader = compile(source, s!("ps_main"), s!("ps_5_1"))?;
-        let capacity = capacity.max(1 << 20);
+        let capacity = staging.map(|bytes| bytes.max(1 << 20)).unwrap_or(0);
         // SAFETY: all descriptors and bytecode remain valid through creation.
         unsafe {
             let mut signature = None;
@@ -364,18 +409,26 @@ impl SceneRenderer {
                     rtv_start,
                     rtv_step,
                     buffers,
-                    upload: buffer(
-                        device,
-                        capacity,
-                        D3D12_HEAP_TYPE_UPLOAD,
-                        D3D12_RESOURCE_STATE_GENERIC_READ,
-                    )?,
-                    verify: buffer(
-                        device,
-                        capacity,
-                        D3D12_HEAP_TYPE_READBACK,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )?,
+                    upload: if staging.is_some() {
+                        Some(buffer(
+                            device,
+                            capacity,
+                            D3D12_HEAP_TYPE_UPLOAD,
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
+                        )?)
+                    } else {
+                        None
+                    },
+                    verify: if staging.is_some() {
+                        Some(buffer(
+                            device,
+                            capacity,
+                            D3D12_HEAP_TYPE_READBACK,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?)
+                    } else {
+                        None
+                    },
                     pixel: buffer(
                         device,
                         256,
@@ -383,18 +436,45 @@ impl SceneRenderer {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )?,
                     geometry: None,
+                    geometry_lease: None,
                 }),
                 width: report.width,
                 height: report.height,
                 capacity,
                 serial: 0,
                 in_flight: false,
+                present_sync: 1,
+                present_enabled: true,
+                last_timings: DrawTimings::default(),
             })
         }
     }
 
     pub fn next_serial(&self) -> u64 {
         self.serial + 1
+    }
+
+    /// Last completed draw's measured bind, command recording, queue/fence
+    /// wait, Present and pixel-readback walls. Zero means not measured yet.
+    pub fn last_draw_timings(&self) -> DrawTimings {
+        self.last_timings
+    }
+
+    /// 0 disables synchronous presentation pacing for an explicit uncapped
+    /// probe. 1 is the default vsync-paced path. Values above 4 are invalid.
+    pub fn set_present_sync(&mut self, interval: u32) -> Result<(), DeviceError> {
+        if interval > 4 {
+            return Err(error("present sync interval must be 0..=4"));
+        }
+        self.present_sync = interval;
+        Ok(())
+    }
+
+    /// The hidden-window probe can still be DWM-paced with Present(0). This
+    /// opt-in removes the presentation call for a CPU/GPU-only uncapped loop;
+    /// it is not a presented-frame measurement.
+    pub fn set_present_enabled(&mut self, enabled: bool) {
+        self.present_enabled = enabled;
     }
 
     fn begin(
@@ -418,12 +498,13 @@ impl SceneRenderer {
             let backing = record
                 .backing
                 .ok_or_else(|| error("geometry is not materialised"))?;
-            let target = registry
-                .with_backing(|p| p.resource(backing.0, backing.1).cloned())
+            let lease = registry
+                .with_backing(|p| p.lease(backing.0, backing.1))
                 .map_err(error)?
                 .map_err(error)?;
             let o = self.objects.as_mut().expect("live renderer");
-            o.geometry = Some(target);
+            o.geometry = Some(lease.resource.clone());
+            o.geometry_lease = Some(lease);
             unsafe {
                 o.allocator.Reset().map_err(error)?;
                 o.list.Reset(&o.allocator, None).map_err(error)?;
@@ -438,10 +519,13 @@ impl SceneRenderer {
 
     fn release(&mut self, registry: &Registry, handle: ResourceHandle) -> Result<(), DeviceError> {
         self.objects.as_mut().expect("live renderer").geometry = None;
+        self.objects.as_mut().expect("live renderer").geometry_lease = None;
         registry.unbind_command(handle).map_err(error)
     }
 
     fn execute(&mut self, registry: &Registry) -> Result<u64, DeviceError> {
+        let started = Instant::now();
+        let submit_started = Instant::now();
         let o = self.objects.as_ref().expect("live renderer");
         unsafe {
             o.list.Close().map_err(error)?;
@@ -458,12 +542,16 @@ impl SceneRenderer {
                 .ExecuteCommandLists(&[Some(o.command.clone())]);
         }
         o.queue.signal(self.serial)?;
+        self.last_timings.submit_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
+        let wait_started = Instant::now();
         let wait = o.queue.wait_for(self.serial, WAIT)?;
+        self.last_timings.gpu_execute_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
         if !wait.is_ready() {
             return Err(error("scene GPU fence timed out"));
         }
         registry.complete_fence(QueueId::GRAPHICS, FenceSerial::new(self.serial));
         self.in_flight = false;
+        self.last_timings.execute_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(self.serial)
     }
 
@@ -496,25 +584,33 @@ impl SceneRenderer {
                 .map_err(error)?;
             let o = self.objects.as_ref().expect("live renderer");
             let target = o.geometry.as_ref().expect("pinned geometry");
+            let upload = o
+                .upload
+                .as_ref()
+                .ok_or_else(|| error("graphics uploads disabled on streamed renderer"))?;
+            let verify = o
+                .verify
+                .as_ref()
+                .ok_or_else(|| error("graphics verification disabled on streamed renderer"))?;
             unsafe {
                 let mut mapped = std::ptr::null_mut();
-                o.upload.Map(0, None, Some(&mut mapped)).map_err(error)?;
+                upload.Map(0, None, Some(&mut mapped)).map_err(error)?;
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
-                o.upload.Unmap(0, None);
+                upload.Unmap(0, None);
                 o.list.ResourceBarrier(&[barrier(
                     target,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
                 o.list
-                    .CopyBufferRegion(target, 0, &o.upload, 0, bytes.len() as u64);
+                    .CopyBufferRegion(target, 0, upload, 0, bytes.len() as u64);
                 o.list.ResourceBarrier(&[barrier(
                     target,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
                 o.list
-                    .CopyBufferRegion(&o.verify, 0, target, 0, bytes.len() as u64);
+                    .CopyBufferRegion(verify, 0, target, 0, bytes.len() as u64);
                 o.list.ResourceBarrier(&[barrier(
                     target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -523,11 +619,12 @@ impl SceneRenderer {
             }
             let serial = self.execute(registry)?;
             let o = self.objects.as_ref().expect("live renderer");
+            let verify = o.verify.as_ref().expect("graphics verification");
             let identical = unsafe {
                 let mut mapped = std::ptr::null_mut();
-                o.verify.Map(0, None, Some(&mut mapped)).map_err(error)?;
+                verify.Map(0, None, Some(&mut mapped)).map_err(error)?;
                 let equal = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes.len()) == bytes;
-                o.verify.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                verify.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
                 equal
             };
             if !identical {
@@ -550,6 +647,7 @@ impl SceneRenderer {
         vertices: u32,
         expected_pixel: [u8; 4],
     ) -> Result<u64, DeviceError> {
+        let record_started = Instant::now();
         let bytes = u64::from(vertices) * u64::from(VERTEX_STRIDE);
         if vertices == 0
             || !vertices.is_multiple_of(3)
@@ -560,6 +658,9 @@ impl SceneRenderer {
         }
         self.begin(registry, handle, None)?;
         let result = (|| {
+            if registry.verified_buffer_uploads(handle).map_err(error)? == 0 {
+                return Err(error("vertex buffer has no verified upload"));
+            }
             registry
                 .submit_gpu_read(
                     handle,
@@ -708,15 +809,23 @@ impl SceneRenderer {
                     D3D12_RESOURCE_STATE_PRESENT,
                 )]);
             }
+            self.last_timings.record_ms = record_started.elapsed().as_secs_f64() * 1000.0;
             let serial = self.execute(registry)?;
             let o = self.objects.as_ref().expect("live renderer");
-            // No extra fence or wait is inserted before the one native Present.
-            unsafe {
-                swap.swap_chain()
-                    .Present(1, DXGI_PRESENT(0))
-                    .ok()
-                    .map_err(error)?;
+            if self.present_enabled {
+                // No extra fence or wait is inserted before the one native Present.
+                let present_started = Instant::now();
+                unsafe {
+                    swap.swap_chain()
+                        .Present(self.present_sync, DXGI_PRESENT(0))
+                        .ok()
+                        .map_err(error)?;
+                }
+                self.last_timings.present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                self.last_timings.present_ms = 0.0;
             }
+            let readback_started = Instant::now();
             let pixel = unsafe {
                 let mut mapped = std::ptr::null_mut();
                 o.pixel.Map(0, None, Some(&mut mapped)).map_err(error)?;
@@ -726,6 +835,7 @@ impl SceneRenderer {
                 o.pixel.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
                 pixel
             };
+            self.last_timings.readback_ms = readback_started.elapsed().as_secs_f64() * 1000.0;
             if pixel
                 .iter()
                 .zip(expected_pixel)

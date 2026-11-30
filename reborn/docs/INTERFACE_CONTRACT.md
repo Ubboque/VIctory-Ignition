@@ -408,10 +408,44 @@ production behavior.
   generations must match the resource binding until the graphics fence finishes.
   A missing/uninitialized texture fails rather than becoming a placeholder.
 - One reusable SRV slot and point sampler support the current standalone
-  material path. Multi-material scenes, general texture formats and asynchronous
-  copy queues require further integration; no such capability is implied here.
+  material path. Multi-material scenes and general texture formats require
+  further integration; CP33 adds the bounded asynchronous copy path described
+  below.
 - The development objective is sustained 30 FPS native in representative
   gameplay alongside Project 10GB. Native excludes generated frames. Generated
   scenes and synchronised Present rates cannot establish that objective.
   Device-wide idle and displayed/FG FPS stay unavailable without their genuine
   measurement paths, and the final gate remains fail-closed.
+
+## 12. Asynchronous transfers and probe measurement (CP33)
+
+- `victory-reborn-d3d12::transfer::TransferQueue` owns COPY-queue submission,
+  staging and readback verification. It never owns resource identity, content
+  authority or reclamation; those remain in `UnifiedRegistry`.
+- At most two batches and eight items per batch are retained. Every target has
+  an exclusive registry transfer claim and a retained resource/heap lease for
+  the batch lifetime. Claims block publication, descriptors, commands, readers
+  and reclamation until the producing COPY fence completes and every transferred
+  row is verified. A failed verification poisons the path.
+- Required first use may wait only for its own COPY batch, outside registry
+  locks and before draw binding/Present. Speculative and refinement uploads use
+  nonblocking polling. No graphics/compute queue drain is introduced.
+- The current zone's refinement is submitted after Present and its graphics
+  fence. The next independent zone may be prefetched during the current zone;
+  a pair mate is excluded until the owner's full mip chain is verified and
+  shareable. A shared view is never published over partial content.
+- A measured native frame must not perform synchronous diagnostic stdout I/O.
+  Frame-loop diagnostics are buffered and written outside the frame; a
+  redirected console write can block for hundreds of milliseconds and would be
+  misattributed to preparation, streaming or Present. A periodic report reuses
+  the frame-start DXGI budget sample rather than issuing a second driver query
+  inside the frame.
+- Phase and copy-subphase walls are diagnostic measurements of this probe, not
+  gameplay profiling. The hidden `Present(1)` rate is standalone pacing, not
+  displayed/FG/native gameplay FPS; the final gate remains unavailable.
+- `set_present_sync(0)` requests `Present(0)`, but a hidden swap chain may remain
+  compositor-paced; the measured Present wall must be reported, not assumed to
+  be uncapped. `set_present_enabled(false)` removes presentation for a
+  CPU/GPU-only loop and must be labeled as such. It is never a presented or
+  displayed-FPS measurement. `DrawTimings` reports CPU submit and GPU fence
+  wait separately from command recording and Present.

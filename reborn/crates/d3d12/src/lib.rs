@@ -17,6 +17,7 @@ pub mod queue;
 pub mod scene;
 pub mod swapchain;
 pub mod timing;
+pub mod transfer;
 pub mod upload;
 
 pub use backing::{D3dBackingProvider, report_stats_lines as report_backing_stats_lines};

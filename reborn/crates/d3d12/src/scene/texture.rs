@@ -1,6 +1,7 @@
 //! Typed texture transfers and fence-safe single-slot material binding. Shares
 //! the renderer's bounded staging, command list and producing queue.
 use super::*;
+use std::time::Instant;
 
 fn mip_barrier(
     resource: &ID3D12Resource,
@@ -44,6 +45,13 @@ impl SceneRenderer {
         let result = (|| {
             let o = self.objects.as_ref().expect("live renderer");
             let target = o.geometry.as_ref().expect("pinned texture");
+            let upload_buffer = o
+                .upload
+                .as_ref()
+                .ok_or_else(|| error("graphics texture uploads disabled on streamed renderer"))?;
+            let verify_buffer = o.verify.as_ref().ok_or_else(|| {
+                error("graphics texture verification disabled on streamed renderer")
+            })?;
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut rows = 0;
             let mut row_bytes = 0;
@@ -76,7 +84,9 @@ impl SceneRenderer {
             // pinned. Only this mip transitions; all mips return to COMMON.
             unsafe {
                 let mut mapped = std::ptr::null_mut();
-                o.upload.Map(0, None, Some(&mut mapped)).map_err(error)?;
+                upload_buffer
+                    .Map(0, None, Some(&mut mapped))
+                    .map_err(error)?;
                 for row in 0..height as usize {
                     std::ptr::copy_nonoverlapping(
                         pixels.as_ptr().add(row * row_bytes as usize),
@@ -86,7 +96,7 @@ impl SceneRenderer {
                         row_bytes as usize,
                     );
                 }
-                o.upload.Unmap(0, None);
+                upload_buffer.Unmap(0, None);
                 let texture = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(target),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -95,14 +105,14 @@ impl SceneRenderer {
                     },
                 };
                 let upload = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&o.upload),
+                    pResource: std::mem::transmute_copy(upload_buffer),
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                         PlacedFootprint: footprint,
                     },
                 };
                 let verify = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&o.verify),
+                    pResource: std::mem::transmute_copy(verify_buffer),
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                         PlacedFootprint: footprint,
@@ -131,9 +141,10 @@ impl SceneRenderer {
             }
             let serial = self.execute(registry)?;
             let o = self.objects.as_ref().expect("live renderer");
+            let verify_buffer = o.verify.as_ref().expect("graphics verification");
             let identical = unsafe {
                 let mut mapped = std::ptr::null_mut();
-                o.verify
+                verify_buffer
                     .Map(
                         0,
                         Some(&D3D12_RANGE {
@@ -152,7 +163,7 @@ impl SceneRenderer {
                     );
                     actual == &pixels[row * row_bytes as usize..(row + 1) * row_bytes as usize]
                 });
-                o.verify.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                verify_buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
                 equal
             };
             if !identical {
@@ -182,6 +193,7 @@ impl SceneRenderer {
             vertices,
             expected_pixel,
         } = request;
+        let bind_started = Instant::now();
         if self.in_flight
             || self
                 .objects
@@ -192,6 +204,7 @@ impl SceneRenderer {
         {
             return Err(error("material slot is still in use"));
         }
+        registry.reader_ready(texture).map_err(error)?;
         registry.bind_descriptor(texture).map_err(error)?;
         if let Err(e) = registry.bind_command(texture) {
             registry.unbind_descriptor(texture).map_err(error)?;
@@ -212,10 +225,11 @@ impl SceneRenderer {
             let backing = record
                 .backing
                 .ok_or_else(|| error("material is not backed"))?;
-            let resource = registry
-                .with_backing(|p| p.resource(backing.0, backing.1).cloned())
+            let lease = registry
+                .with_backing(|p| p.lease(backing.0, backing.1))
                 .map_err(error)?
                 .map_err(error)?;
+            let resource = lease.resource.clone();
             let o = self.objects.as_mut().expect("live renderer");
             let old = o.descriptors.get(0).expect("material slot").generation;
             let generation = o.descriptors.publish(0, texture.id, old).map_err(error)?;
@@ -239,6 +253,7 @@ impl SceneRenderer {
             }
             o.material = Some(TextureBinding {
                 resource,
+                _lease: lease,
                 handle: texture,
                 generation,
             });
@@ -248,6 +263,7 @@ impl SceneRenderer {
                     Fence::new(QueueId::GRAPHICS, FenceSerial::new(self.next_serial())),
                 )
                 .map_err(error)?;
+            self.last_timings.bind_ms = bind_started.elapsed().as_secs_f64() * 1000.0;
             self.draw(registry, geometry, swap, vertices, expected_pixel)
         })();
         if !self.in_flight {
