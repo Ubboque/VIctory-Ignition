@@ -98,6 +98,13 @@ redefine ownership in one crate.
 
 - Native frame IDs are distinct from displayed/FG frames. FG does not enter
   native frame statistics or open a submission frame.
+- FG inputs are bounded, published in native submission order with the producing
+  fence, and consumed only when they match the current native frame. Older inputs
+  are discarded; a present without a fresh input clears FG tags and displays one
+  native frame.
+- Present timing fields are caller-supplied and optional. An unavailable field
+  remains unavailable; present policy never substitutes a threshold or synthetic
+  estimate for a measurement.
 - `SubmissionQueue` publishes one queue-tagged fence per native frame. Settlement
   is head-of-flight only so deferred writes and retirement keep submission order;
   a later matching fence is rejected rather than applied early.

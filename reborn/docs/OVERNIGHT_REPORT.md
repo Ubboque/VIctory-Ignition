@@ -96,7 +96,24 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
   launcher AutoTune sources were read as source facts and used only as inferred
   design input. No original runtime behaviour was measured here.
 
-### Phases 5–9 — rendering, presentation, FG, AutoTune, launcher and final gate
+### Phase 5 — synthetic present timing and FG-input policy
+
+- **State:** synthetic policy checkpoint complete; no DXGI, Streamline, or swap
+  chain integration.
+- `PresentPlanner` consumes only a fresh FG input matching the current native
+  frame, bounded in submission order and tied to the producing fence.
+- Stale inputs are discarded, absent inputs clear FG tags, and displayed frames
+  are counted but never submitted or added to native frame statistics.
+- Present timing fields are optional caller inputs; unavailable stays
+  unavailable and is never replaced by a synthetic guess or policy threshold.
+- Synthetic benchmark: `17` native presents, `16` FG presents, `33` displayed
+  frames counted, `0` displayed frames submitted, `0` rejections, loop wall time
+  `0.009–0.012 ms` across 4 runs. Classification: measured synthetic policy
+  counters, not real present timing or FPS.
+- Original `queue.rs`, `host.rs`, `streamline.rs`, and `frame.rs` behavior is
+  source-derived inferred design input, not a runtime measurement.
+
+### Phases 6–9 — rendering, AutoTune, launcher and final gate
 
 - **State:** not started in the independent rebuild.
 - The existing core config, frame statistics, gate contract, scheduler, and
@@ -170,6 +187,28 @@ At `f52a729`, after submission checkpoint:
   `phase4-submission-bench-v1-repeat.log` (SHA-256
   `270E3C317B274F29269FB0DF275892DFC6873415455155D7239B0E10670B0C9C`).
 
+Present checkpoint validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `74 passed, 0 failed`
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 17, app 0). Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --bench-present` — 1 recorded run
+  and 3 repeated runs, `0 failures`. `17` native presents, `16` FG presents,
+  `33` displayed frames counted, `0` displayed frames submitted, loop wall time
+  `0.009–0.012 ms`. Classification: measured synthetic policy counters; injected
+  timing fields are not hardware present timing.
+- Raw evidence: `local-kbm/phase5-present-validation-v1.log` (SHA-256
+  `41C39B036B85679E0D2FA4B38EE7D274E5CFDD8040E690C18B5E17D97135A002`),
+  `phase5-present-concurrent-stress-v1.log` (SHA-256
+  `27DAFD4027908F827E53899496CFCDED7047B0EA37485522CC9458800412ED2C`),
+  `phase5-present-bench-v1.log` (SHA-256
+  `90016180A7C9DEAE5CEC0105AF06340883261C97090544313A0F96BEB565162D`), and
+  `phase5-present-bench-v1-repeat.log` (SHA-256
+  `AD971695E2C9CEB4ECB5BD988FBCC0ACE64AD08EABBEB84B1AF113FA9B93EA74`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -180,6 +219,9 @@ At `f52a729`, after submission checkpoint:
   bytes `786,432 → 524,288`. Classification: measured synthetic.
 - Synthetic submission completes `64` native frames with `0` rejections and
   submission-order fences. Classification: measured synthetic contract check.
+- Synthetic present policy counts `33` displayed frames from `17` native frames
+  without submitting any displayed frame. Classification: measured synthetic
+  contract check.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -190,18 +232,19 @@ At `f52a729`, after submission checkpoint:
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
-3. Synthetic submission exists, but no real frame loop connects scheduler,
-   FG/present policy, AutoTune, or gate. Confidence: high.
+3. Synthetic submission and present policy exist, but no real frame loop
+   connects scheduler, AutoTune, gate, DXGI, Streamline, or a swap chain.
+   Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample: C free `23.84 GB`, D free `684.52 GB`, free physical
-   RAM `7.37 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
+5. Latest resource sample: C free `23.57 GB`, D free `684.52 GB`, free physical
+   RAM `7.69 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
    Classification: measured. Confidence: high.
 
 ## Next steps
 
-1. Continue with the safest independent subsystem work: synthetic present timing
-   and FG-input separation with explicit native/displayed frame identity.
+1. Continue with the safest independent subsystem work: connect synthetic
+   submission and present policy to a bounded frame-loop dispatcher.
 2. Then model AutoTune policy without launching the game or changing deployed
    settings.
 3. Keep adding small validated checkpoints, each with fmt, strict Clippy, full

@@ -29,6 +29,10 @@ fn main() {
         bench::run_submission();
         return;
     }
+    if args.iter().any(|arg| arg == "--bench-present") {
+        bench::run_present();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

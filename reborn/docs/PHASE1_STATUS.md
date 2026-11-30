@@ -383,3 +383,59 @@ call `ExecuteCommandLists`, signal a hardware fence, measure present latency, or
 claim FPS/stutter improvement. The original host, queue, fence, Streamline, and
 AutoTune sources were read as source facts and used only as inferred design
 input; no original runtime behaviour was measured here.
+
+## Checkpoint 9 — synthetic present and FG-input policy
+
+### Implemented
+
+- `runtime::present::{PresentPlanner, PresentPolicy, FramegenInput, PresentPlan}`
+  models native presents, bounded FG inputs published in submission order, and
+  the fence that produced each input.
+- A present consumes a FG input only when that input's frame matches the current
+  native frame. Older inputs are discarded; a present without a fresh input
+  clears tags and displays one native frame.
+- Displayed frames are counted by `PresentPlanner` only. They never open a
+  `SubmissionQueue` frame or enter native frame statistics.
+- `PresentTiming` uses optional caller-supplied microsecond fields; `None`
+  remains unavailable and is never replaced by a policy value.
+- `victory-reborn --bench-present` couples `16` FG presents, one no-FG present,
+  and bounded native submission, verifying displayed-frame counts and empty
+  final queues.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 74 passed, 0 failed
+  (`core` 10, `gpu` 16, `memory` 31, `runtime` 17, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-present` — 1 recorded run
+  plus 3 repeated runs, identical counters, 0 failures.
+
+### Measured synthetic results
+
+Run identity is `present-synthetic-v1`. Raw log:
+`local-kbm/phase5-present-bench-v1.log`, SHA-256
+`90016180A7C9DEAE5CEC0105AF06340883261C97090544313A0F96BEB565162D`.
+Repeat log: `local-kbm/phase5-present-bench-v1-repeat.log`, SHA-256
+`AD971695E2C9CEB4ECB5BD988FBCC0ACE64AD08EABBEB84B1AF113FA9B93EA74`.
+
+- present/submission loop wall time: `0.009–0.012 ms` across 4 runs — measured
+  synthetic CPU loop time.
+- native presents: `17`; FG presents: `16`; no-FG present: `1` — measured
+  synthetic policy counters.
+- displayed frames counted: `33`; displayed frames submitted: `0` — measured
+  synthetic contract check.
+- rejected FG inputs: `0`; stale inputs cleared: `0`; pending inputs after run:
+  `0` — measured synthetic counters.
+- native submissions/completions: `17` / `17`; peak in-flight: `2`; final
+  in-flight: `0` — measured synthetic counters.
+- FG multiplier: `2`; max pending inputs: `8` — source-defined policy, not a
+  measured device capability.
+
+Timing fields in the benchmark were injected by the harness and are labelled as
+such. This checkpoint does not call DXGI, Streamline, or a swap chain, and it
+does not measure real present latency, FPS, stutter, VRAM, or gameplay. Original
+`queue.rs`, `host.rs`, `streamline.rs`, and `frame.rs` behavior is source-derived
+**inferred design input**, not a runtime measurement of the original build.

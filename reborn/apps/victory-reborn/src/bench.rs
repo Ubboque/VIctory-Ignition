@@ -11,6 +11,9 @@ use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
 };
 use victory_reborn_memory::{PooledBacking, PressureController, UnifiedRegistry};
+use victory_reborn_runtime::present::{
+    FramegenInput, PresentPlanner, PresentPolicy, PresentTiming,
+};
 use victory_reborn_runtime::submission::{SubmissionLimits, SubmissionQueue, SubmitItem};
 
 type TestRegistry = UnifiedRegistry<PooledBacking>;
@@ -282,6 +285,150 @@ pub fn run_adapter() {
     assert_eq!(after.residency.resident_resources, 0);
     assert_eq!(after.occupied_descriptors, 0);
     assert_eq!(after.ledger.heap_capacity, 0);
+}
+
+/// Exercises native present timing and FG-input separation. Displayed frames
+/// are counted by the present planner only; they never open a submission frame.
+pub fn run_present() {
+    println!("run_id=present-synthetic-v1");
+    println!("classification=measured-synthetic");
+    println!("scope=in-process present policy; no DXGI/Streamline/swap chain; no game workload");
+    println!("timing_source=bench-injected-synthetic; not hardware present timing");
+    println!("frame_scope=native_submissions_only; displayed_fg_frames_counted_not_submitted");
+
+    let frames_with_fg = 16u64;
+    let frames_without_fg = 1u64;
+    let total_frames = frames_with_fg + frames_without_fg;
+    let limits = SubmissionLimits::bounded_for_target(256 * 1024);
+    let mut queue = SubmissionQueue::new(limits).unwrap();
+    let mut planner = PresentPlanner::new(PresentPolicy::bounded_for_target()).unwrap();
+    let mut batches = Vec::with_capacity(total_frames as usize);
+    let mut peak_in_flight = 0usize;
+
+    let loop_at = Instant::now();
+    for frame in 1..=total_frames {
+        queue.begin_frame(FrameId::new(frame)).unwrap();
+        queue
+            .push(SubmitItem {
+                resource: ResourceId::new(5000 + frame),
+                queue: QueueId::GRAPHICS,
+                bytes: 4096,
+            })
+            .unwrap();
+        let batch = queue
+            .end_frame(QueueId::GRAPHICS, FenceSerial::new(frame))
+            .unwrap();
+
+        if frame <= frames_with_fg {
+            planner
+                .note_submitted(FramegenInput {
+                    frame: FrameId::new(frame),
+                    fence: batch.fence,
+                })
+                .unwrap();
+        }
+        let plan = planner
+            .present_native(
+                FrameId::new(frame),
+                batch.fence,
+                PresentTiming {
+                    present_to_record_us: Some(120 + frame),
+                    present_to_submit_us: Some(240 + frame),
+                    tail_us: Some(80 + frame),
+                    card_wait_us: Some(8),
+                },
+            )
+            .unwrap();
+        if frame <= frames_with_fg {
+            assert!(plan.framegen_active());
+            assert_eq!(plan.displayed_frames, 2);
+            assert_eq!(
+                plan.framegen_input,
+                Some(FramegenInput {
+                    frame: FrameId::new(frame),
+                    fence: batch.fence,
+                })
+            );
+        } else {
+            assert!(!plan.framegen_active());
+            assert!(plan.cleared_tags);
+            assert_eq!(plan.displayed_frames, 1);
+        }
+
+        batches.push(batch);
+        let queue_stats = queue.stats();
+        peak_in_flight = peak_in_flight.max(queue_stats.in_flight);
+        if queue_stats.in_flight >= limits.max_in_flight {
+            let head_frame = queue.in_flight_frames()[0];
+            let head_fence = batches
+                .iter()
+                .find(|batch| batch.frame == head_frame)
+                .expect("in-flight batch is recorded")
+                .fence;
+            queue.complete(head_fence).unwrap();
+        }
+    }
+
+    while queue.stats().in_flight > 0 {
+        let head_frame = queue.in_flight_frames()[0];
+        let head_fence = batches
+            .iter()
+            .find(|batch| batch.frame == head_frame)
+            .expect("in-flight batch is recorded")
+            .fence;
+        queue.complete(head_fence).unwrap();
+    }
+    let loop_ms = ms(loop_at.elapsed());
+
+    let fence_order_matched = batches.iter().enumerate().all(|(index, batch)| {
+        let expected = index as u64 + 1;
+        batch.id == expected
+            && batch.frame == FrameId::new(expected)
+            && batch.fence == Fence::new(QueueId::GRAPHICS, FenceSerial::new(expected))
+    });
+    let present_stats = planner.stats();
+    let queue_stats = queue.stats();
+    let expected_displayed = frames_with_fg * 2 + frames_without_fg;
+
+    println!(
+        "present_run native_frames={} fg_frames={} no_fg_frames={} loop_ms={:.3}",
+        total_frames, frames_with_fg, frames_without_fg, loop_ms
+    );
+    println!(
+        "present_stats native={} displayed={} fg={} stale_cleared={} rejected_inputs={} pending={}",
+        present_stats.native_presents,
+        present_stats.displayed_frames,
+        present_stats.fg_presents,
+        present_stats.stale_inputs_cleared,
+        present_stats.rejected_inputs,
+        present_stats.pending_inputs
+    );
+    println!(
+        "submission_stats submitted={} completed={} rejected={} peak_in_flight={} in_flight_after={}",
+        queue_stats.submitted_batches,
+        queue_stats.completed_batches,
+        queue_stats.rejected_submissions,
+        peak_in_flight,
+        queue_stats.in_flight
+    );
+    println!(
+        "present_contract fence_order_matched={} fg_multiplier={} displayed_frames_excluded_from_submission=true",
+        fence_order_matched,
+        planner.policy().fg_multiplier
+    );
+
+    assert_eq!(present_stats.native_presents, total_frames);
+    assert_eq!(present_stats.displayed_frames, expected_displayed);
+    assert_eq!(present_stats.fg_presents, frames_with_fg);
+    assert_eq!(present_stats.stale_inputs_cleared, 0);
+    assert_eq!(present_stats.rejected_inputs, 0);
+    assert_eq!(present_stats.pending_inputs, 0);
+    assert_eq!(queue_stats.submitted_batches, total_frames);
+    assert_eq!(queue_stats.completed_batches, total_frames);
+    assert_eq!(queue_stats.rejected_submissions, 0);
+    assert_eq!(queue_stats.in_flight, 0);
+    assert_eq!(peak_in_flight, limits.max_in_flight);
+    assert!(fence_order_matched);
 }
 
 /// Exercises bounded native-frame submission and submission-order fence

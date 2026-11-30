@@ -3,9 +3,14 @@
 
 pub mod frame;
 pub mod gate;
+pub mod present;
 pub mod scheduler;
 pub mod submission;
 
+pub use present::{
+    FramegenInput, PresentError, PresentPlan, PresentPlanner, PresentPolicy, PresentStats,
+    PresentTiming,
+};
 pub use submission::{
     SubmissionBatch, SubmissionError, SubmissionLimits, SubmissionQueue, SubmissionStats,
     SubmitItem,
