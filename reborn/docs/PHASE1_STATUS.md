@@ -900,3 +900,59 @@ Across all 4 runs:
 This checkpoint does not connect command queues, queue-scoped fences, uploads,
 a swap chain, Streamline/FSR, or a game. It does not claim FPS, stutter,
 deduplication, or a gameplay VRAM improvement.
+
+## Checkpoint 18 — real command queues and queue-scoped fences
+
+### Implemented
+
+- `victory-reborn-d3d12::queue` creates real `ID3D12CommandQueue` objects for
+  direct/graphics, compute, and copy types.
+- Each `RealCommandQueue` owns one real `ID3D12Fence`; signals and waits are
+  queue-local. No queue uses another queue's fence value.
+- `victory-reborn --hw-queues` is opt-in. It creates all three queues, signals
+  graphics first to prove the other two fences remain at `0`, then signals and
+  waits on each queue with a bounded two-second timeout.
+- No command allocator, command list, command submission, swap chain, or game
+  process is created. The probe reports `submitted_command_lists=0`.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 110 passed, 0 failed
+  (`core` 14, `d3d12` 11, `gpu` 16, `memory` 32, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-queues` — 1 recorded run plus
+  3 repeated runs, 4 successes, 0 failures.
+
+### Measured hardware evidence
+
+Raw log: `local-kbm/phase10-hw-queues-validation-v1.log`, SHA-256
+`0A97C1232D1CEB80829831F42F98BD1CA5183D74A0FE0776B4559625C2ADC0CD`.
+Stress log: `local-kbm/phase10-hw-queues-concurrent-stress-v1.log`, SHA-256
+`813680ABDE52699D452D0B0E6984E61B9163CD51897951B5C65DA9DFBE6705AF`.
+Bench log: `local-kbm/phase10-hw-queues-bench-v1.log`, SHA-256
+`463B0DF69B65B386F02CCB32536E6C571AEA0CB1D23C8532B23CDE922DD42E94`.
+Repeat log: `local-kbm/phase10-hw-queues-bench-v1-repeat.log`, SHA-256
+`7A784DED915DD4029FBDE8FB188B5CD58245D31F5A197A779FB15DFDFC1B1F64`.
+Release executable SHA-256:
+`FA2EE96493922C4ED6C0CB2835B6956DEA031455402FF348096BA278EA13B410`.
+
+Across all 4 runs:
+
+- Three real command queues and three real fences were created — measured.
+- Queue type ordinals were graphics `0`, compute `2`, copy `3`, and node mask
+  `0` — measured D3D12 descriptor values.
+- A graphics fence signal left compute and copy fences at `0` in `4/4` runs —
+  measured queue-fence isolation.
+- All three queue-local signals reached observed value `1` and became ready in
+  `4/4` runs — measured fence waits, not frame timings.
+- Individual waits reported `0.000 ms`; full queue probe wall time was
+  `0.026–0.042 ms` — measured `std::Instant`; the individual values are at or
+  below timer granularity.
+- Resource sample after probe: C free `20.95 GB`, D free `684.24 GB`, free
+  physical RAM `6.05 GB`, visible RAM `15.85 GB` — measured.
+
+This checkpoint does not submit command lists, connect queues to registry
+fences, create a swap chain, or claim FPS, stutter, or gameplay improvement.

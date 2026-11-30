@@ -3,7 +3,7 @@
 //! Synthetic entry points measure in-process counters only. Hardware entry
 //! points are opt-in and never launch a game, deploy, or change settings.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use victory_reborn_core::ResourceClass;
 use victory_reborn_core::config::Preset;
@@ -11,7 +11,8 @@ use victory_reborn_core::hw::HardwareProfile;
 use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
 use victory_reborn_d3d12::{
-    D3dBackingProvider, HeapKind, VideoMemorySample, create_buffer_heap, detect_device,
+    D3dBackingProvider, HeapKind, QueueKind, VideoMemorySample, create_buffer_heap,
+    create_command_queue, detect_device,
 };
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
@@ -761,6 +762,88 @@ pub fn run_hw_registry() {
     println!(
         "ledger_tracked_committed_after_release_bytes={} class=measured source=registry-ledger",
         released_ledger.committed
+    );
+}
+
+/// Standalone command-queue and fence probe. It creates one direct, one
+/// compute, and one copy queue with one fence per queue. No command list is
+/// recorded or submitted, and no game or swap chain is involved.
+pub fn run_hw_queues() {
+    const SIGNAL_VALUE: u64 = 1;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+    println!("run_id=hw-queues-probe-v1");
+    println!("classification=measured-hardware");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=command-queues-and-queue-local-fences; no game/deploy");
+    println!("submitted_command_lists=0 class=fact");
+    println!("fence_scope=one-fence-owned-by-each-queue");
+
+    let device = detect_device().expect("a real hardware D3D12 device");
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+
+    let mut queues = Vec::with_capacity(QueueKind::ALL.len());
+    for kind in QueueKind::ALL {
+        let queue = create_command_queue(&device.device, kind).expect("a real D3D12 command queue");
+        for line in queue.report_lines() {
+            println!("{line}");
+        }
+        queues.push(queue);
+    }
+    println!(
+        "command_queue_count={} class=measured source=successful_createcommandqueue_calls",
+        queues.len()
+    );
+    println!(
+        "queue_fence_count={} class=measured source=successful_createfence_calls",
+        queues.len()
+    );
+
+    let graphics = &queues[0];
+    graphics
+        .signal(SIGNAL_VALUE)
+        .expect("graphics fence signal");
+    let compute_before = queues[1]
+        .completed_value()
+        .expect("compute fence before isolation check");
+    let copy_before = queues[2]
+        .completed_value()
+        .expect("copy fence before isolation check");
+    let isolated = compute_before == 0 && copy_before == 0;
+    println!(
+        "fence_isolation={isolated} class=measured source=graphics-signal-did-not-advance-other-fences"
+    );
+    println!("compute_fence_before_own_signal={compute_before} class=measured");
+    println!("copy_fence_before_own_signal={copy_before} class=measured");
+
+    let wait_started = Instant::now();
+    let mut ready = 0usize;
+    for queue in &queues {
+        if queue.kind() != QueueKind::Graphics {
+            queue.signal(SIGNAL_VALUE).expect("queue fence signal");
+        }
+        let result = queue
+            .wait_for(SIGNAL_VALUE, WAIT_TIMEOUT)
+            .expect("bounded queue fence wait");
+        for line in result.report_lines(queue.kind()) {
+            println!("{line}");
+        }
+        if result.is_ready() {
+            ready += 1;
+        }
+    }
+    let probe_ms = ms(wait_started.elapsed());
+    println!(
+        "queue_fences_ready={ready}/{} class=measured source=queue-local-fence-waits",
+        queues.len()
+    );
+    println!("queue_probe_wall_ms={probe_ms:.3} class=measured source=std_instant");
+    assert_eq!(
+        ready,
+        queues.len(),
+        "every queue-local fence must become ready"
     );
 }
 

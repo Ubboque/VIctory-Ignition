@@ -65,6 +65,10 @@ fn main() {
         bench::run_hw_registry();
         return;
     }
+    if args.iter().any(|arg| arg == "--hw-queues") {
+        bench::run_hw_queues();
+        return;
+    }
 
     let profile = HardwareProfile::primary_target();
     let config = victory_reborn_core::config::RebuildConfig::recommended(&profile);

@@ -199,3 +199,9 @@ production behavior.
   `finalize_reclaim()` with generation revalidation. A probe with no GPU
   submission must state that no fence wait is required rather than inventing
   one.
+- Each real command queue owns one real fence object. A signal on a graphics
+  queue must never advance a compute or copy queue fence. Queue type ordinals
+  are measured D3D12 values, not FPS or submission counts.
+- A fence wait result is reported as ready or timeout with the needed and
+  observed values and wall time. A zero-millisecond result from `std::Instant`
+  is still measured but may be below timer granularity; it is not frame time.
