@@ -1,9 +1,10 @@
 //! Title-facing resource descriptions and the conservative Reborn format map.
 //!
 //! The legacy console runtime describes textures with DXGI-format numbers,
-//! dimensions, mip count, array size and swizzle. Reborn currently has native
-//! RGBA8 UNORM and BC1 UNORM 2D paths. Descriptions outside that subset are
-//! rejected at the adapter boundary instead of being silently reinterpreted.
+//! dimensions, mip count, array size and swizzle. Reborn has native 2D paths
+//! for RGBA8/RGBA16F, BC1/BC3/BC7 and sampled D32. Descriptions outside that
+//! subset (including arrays, MSAA and BGRA) are rejected at the adapter
+//! boundary instead of being silently reinterpreted.
 
 use victory_reborn_core::resource::{Texture2d, TextureFormat};
 
@@ -56,13 +57,18 @@ impl TitleFormat {
         }
     }
 
-    /// Formats with a real typed upload and sample path. BC1 is native block
-    /// data; other compressed formats are not silently decoded or relabelled.
+    /// Formats with a real typed upload and sample path. Block data stays
+    /// native; nothing is silently decoded or relabelled. D32_FLOAT is a
+    /// single-sample sampled depth resource, not a render-target attachment.
     pub const fn reborn_format(self) -> Option<TextureFormat> {
         match self {
             Self::Rgba8Unorm => Some(TextureFormat::Rgba8Unorm),
+            Self::Rgba16Float => Some(TextureFormat::Rgba16Float),
             Self::Bc1Unorm => Some(TextureFormat::Bc1Unorm),
-            _ => None,
+            Self::Bc3Unorm => Some(TextureFormat::Bc3Unorm),
+            Self::Bc7Unorm => Some(TextureFormat::Bc7Unorm),
+            Self::D32Float => Some(TextureFormat::Depth32Float),
+            Self::Bgra8Unorm | Self::Unknown(_) => None,
         }
     }
 }
@@ -244,19 +250,28 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_formats_and_arrays_fail_closed() {
+    fn native_block_and_depth_formats_are_accepted_and_unknowns_fail_closed() {
         let bc1 = texture(TitleFormat::Bc1Unorm).validate().unwrap();
         assert_eq!(bc1.format, TextureFormat::Bc1Unorm);
         // 64x32 down to 1x1: 1024+256+64+16+8+8+8 block bytes.
         assert_eq!(bc1.logical_bytes(), Some(1384));
-        for format in [
-            TitleFormat::Bgra8Unorm,
-            TitleFormat::Bc3Unorm,
-            TitleFormat::Bc7Unorm,
-            TitleFormat::Rgba16Float,
-            TitleFormat::D32Float,
-            TitleFormat::Unknown(123),
-        ] {
+        assert_eq!(
+            texture(TitleFormat::Bc3Unorm).validate().unwrap().format,
+            TextureFormat::Bc3Unorm
+        );
+        assert_eq!(
+            texture(TitleFormat::Bc7Unorm).validate().unwrap().format,
+            TextureFormat::Bc7Unorm
+        );
+        assert_eq!(
+            texture(TitleFormat::Rgba16Float).validate().unwrap().format,
+            TextureFormat::Rgba16Float
+        );
+        assert_eq!(
+            texture(TitleFormat::D32Float).validate().unwrap().format,
+            TextureFormat::Depth32Float
+        );
+        for format in [TitleFormat::Bgra8Unorm, TitleFormat::Unknown(123)] {
             assert!(matches!(
                 texture(format).validate(),
                 Err(AdapterError::UnsupportedFormat(_))

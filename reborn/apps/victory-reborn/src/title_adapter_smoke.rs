@@ -425,20 +425,22 @@ pub fn run(args: &[String]) -> Result<()> {
     commands.push(TitleCommand::Present);
 
     let mut translator = CommandTranslator::new(8);
-    // BC1 is accepted as native block data. A format the current backend
+    // BC1/BC3/BC7 and D32 are native formats. A format the current backend
     // cannot describe must fail before any registry row is created.
     let bad_format = TitleCommand::Create {
         id: TitleResourceId::new(99),
         desc: TitleResourceDesc::Texture2d(TitleTextureDesc {
-            format: TitleFormat::Bc3Unorm,
+            format: TitleFormat::Bgra8Unorm,
             ..texture_desc
         }),
     };
     let format_rejected = translator.translate(&bad_format).is_err();
     if !format_rejected {
-        return fail("BC3 title texture was accepted by the current backend");
+        return fail("BGRA title texture was accepted by the current backend");
     }
-    println!("title_adapter_format_guard=pass rejected=BC3 bc1=accepted class=measured");
+    println!(
+        "title_adapter_format_guard=pass rejected=BGRA bc1=accepted bc3=accepted bc7=accepted d32=accepted class=measured"
+    );
 
     let device = detect_device()?;
     let window = create_probe_window(width, height)?;
@@ -769,4 +771,93 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     let _: ResourceHandle = table.handle(BC1_ID)?;
     Ok(())
+}
+
+/// Executes the first executable-authored draw command through the same
+/// native stress renderer and readback path used by the adapter smoke. The
+/// tint/index count come from guest memory; the resources are the bounded
+/// generated triangle fixture, not title assets.
+pub(crate) fn render_guest_draw(
+    tint: [f32; 4],
+    index_count: u32,
+) -> Result<victory_reborn_d3d12::scene::StressStats> {
+    if index_count != INDEX_COUNT {
+        return fail("executable draw must index the generated triangle");
+    }
+    let (vertices, indices) = geometry();
+    let mips = texture_mips();
+    let shape = Texture2d {
+        width: 8,
+        height: 8,
+        mip_levels: 4,
+        format: victory_reborn_core::resource::TextureFormat::Rgba8Unorm,
+    };
+    let width = 1920u32;
+    let height = 1080u32;
+    let device = detect_device()?;
+    let window = create_probe_window(width, height)?;
+    let queue = create_command_queue(&device.device, QueueKind::Graphics)?;
+    let swap = create_swap_chain(&window, &queue, width, height, 2)?;
+    let mut renderer = SceneRenderer::new_stress(&device.device, queue, &swap, SHADER, 2)?;
+    renderer.set_present_sync(1)?;
+    renderer.set_present_enabled(true);
+    let registry = UnifiedRegistry::new(8, D3dBackingProvider::new(&device.device));
+    let mut transfers = TransferQueue::new(&device.device, 64 << 20)?;
+    let vertex = registry.declare_with_id(
+        ResourceId::new(9_001),
+        Range64::new(0, vertices.len() as u64),
+        ResourceClass::Buffer,
+    )?;
+    let index = registry.declare_with_id(
+        ResourceId::new(9_002),
+        Range64::new(0, indices.len() as u64),
+        ResourceClass::Buffer,
+    )?;
+    let texture = registry.declare_texture_with_id(ResourceId::new(9_003), shape)?;
+    let frame = FrameId::new(1);
+    let requests = vec![
+        TransferRequest {
+            handle: vertex,
+            frame,
+            mip: None,
+            bytes: vertices,
+        },
+        TransferRequest {
+            handle: index,
+            frame,
+            mip: None,
+            bytes: indices,
+        },
+    ];
+    upload_batch(&mut transfers, &registry, requests)?;
+    // One immutable texture subresource per batch: COPY transfer claims are
+    // exclusive per physical owner even when the mips share a resource.
+    for (mip, bytes) in mips.into_iter().enumerate() {
+        upload_batch(
+            &mut transfers,
+            &registry,
+            vec![TransferRequest {
+                handle: texture,
+                frame,
+                mip: Some(mip as u32),
+                bytes,
+            }],
+        )?;
+    }
+    let draw = StressDraw {
+        vertex,
+        index,
+        texture,
+        texture_slot: 0,
+        first_mip: 0,
+        index_count,
+        mvp: identity(),
+        tint,
+        transparent: false,
+        pipeline: 0,
+    };
+    renderer.draw_stress(&registry, &swap, &[draw], None)?;
+    let stats = renderer.last_stress();
+    transfers.drain(&registry)?;
+    Ok(stats)
 }

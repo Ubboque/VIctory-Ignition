@@ -126,7 +126,7 @@ generation. See [runtime status](docs/RUNTIME_INTEGRATION_STATUS.md).
 ## Title adapter boundary
 
 `--title-adapter-smoke` validates the generated title-adapter path: checked
-guest reads, native RGBA8 and BC1 textures, DXBC container probing, actual
+guest reads, native RGBA8/BC1/BC3/BC7/D32 formats, DXBC container probing, actual
 console-to-host DXIL translation through the pure `victory-shader` library,
 typed command batches/barriers, generation-bearing title identity, verified
 COPY uploads, three native Reborn draws (including a separately bound BC1
@@ -135,8 +135,16 @@ and winmm probes, and fence-safe destruction of the index buffer. It uses only
 generated resources, does not link the legacy GPU/game backend, and does not
 launch any title.
 
+`--execution-smoke` runs a self-authored PE32+ program through the safe x86-64
+interpreter: 60 guest instructions, seven IAT HLE traps, two guest threads,
+stack memory writes, two guest graphics records, a native GPU readback and an
+exit status of 42. It does not launch a title; see
+[the execution backend](docs/EXECUTION_BACKEND.md).
+
 The adapter still needs the authorised D3D12.X capture, title PSO/root-signature
 consumption of translated DXIL, BC3/BC7/array/depth/detiling formats, title
-loader/menu integration and title audio/controller wiring. See [the adapter
-architecture](docs/TITLE_ADAPTER_ARCHITECTURE.md) and [runtime
+real title loader/menu integration and title audio/controller wiring. The
+generated-executable execution backend exists, but title compatibility is not
+claimed. See [the adapter architecture](docs/TITLE_ADAPTER_ARCHITECTURE.md),
+[execution backend](docs/EXECUTION_BACKEND.md) and [runtime
 status](docs/RUNTIME_INTEGRATION_STATUS.md).

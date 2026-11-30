@@ -798,8 +798,20 @@ impl SceneRenderer {
                                     victory_reborn_core::resource::TextureFormat::Rgba8Unorm => {
                                         DXGI_FORMAT_R8G8B8A8_UNORM
                                     }
+                                    victory_reborn_core::resource::TextureFormat::Rgba16Float => {
+                                        DXGI_FORMAT_R16G16B16A16_FLOAT
+                                    }
                                     victory_reborn_core::resource::TextureFormat::Bc1Unorm => {
                                         DXGI_FORMAT_BC1_UNORM
+                                    }
+                                    victory_reborn_core::resource::TextureFormat::Bc3Unorm => {
+                                        DXGI_FORMAT_BC3_UNORM
+                                    }
+                                    victory_reborn_core::resource::TextureFormat::Bc7Unorm => {
+                                        DXGI_FORMAT_BC7_UNORM
+                                    }
+                                    victory_reborn_core::resource::TextureFormat::Depth32Float => {
+                                        DXGI_FORMAT_D32_FLOAT
                                     }
                                 },
                                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,

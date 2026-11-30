@@ -1,0 +1,465 @@
+//! Generated executable fixture used by loader/HLE tests and the loader smoke.
+//! It contains no game code or data: one executable section with `ret`, one
+//! import (`kernel32.dll!GetCurrentProcessId`) and a normal IAT.
+
+pub const IMAGE_BASE: u64 = 0x1_4000_0000;
+pub const IMAGE_SIZE: u32 = 0x3000;
+
+const PE_OFFSET: usize = 0x80;
+const OPTIONAL_OFFSET: usize = 0x98;
+const OPTIONAL_SIZE: u16 = 240;
+const SECTION_OFFSET: usize = OPTIONAL_OFFSET + OPTIONAL_SIZE as usize;
+const TEXT_RVA: u32 = 0x1000;
+const IDATA_RVA: u32 = 0x2000;
+const TEXT_RAW: usize = 0x400;
+const IDATA_RAW: usize = 0x600;
+
+fn put16(bytes: &mut [u8], at: usize, value: u16) {
+    bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put64(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Builds a PE32+ fixture. The import descriptor is at RVA 0x2000, the DLL
+/// name at 0x2060, the ILT at 0x2080, the IAT at 0x20A0 and the hint/name at
+/// 0x20C0.
+pub fn fixture_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; 0x800];
+    bytes[0..2].copy_from_slice(b"MZ");
+    put32(&mut bytes, 0x3C, PE_OFFSET as u32);
+    bytes[PE_OFFSET..PE_OFFSET + 4].copy_from_slice(b"PE\0\0");
+    let coffee = PE_OFFSET + 4;
+    put16(&mut bytes, coffee, 0x8664);
+    put16(&mut bytes, coffee + 2, 2);
+    put16(&mut bytes, coffee + 16, OPTIONAL_SIZE);
+
+    put16(&mut bytes, OPTIONAL_OFFSET, 0x20B);
+    put32(&mut bytes, OPTIONAL_OFFSET + 16, TEXT_RVA);
+    put32(&mut bytes, OPTIONAL_OFFSET + 20, TEXT_RVA);
+    put64(&mut bytes, OPTIONAL_OFFSET + 24, IMAGE_BASE);
+    put32(&mut bytes, OPTIONAL_OFFSET + 32, 0x1000);
+    put32(&mut bytes, OPTIONAL_OFFSET + 36, 0x200);
+    put16(&mut bytes, OPTIONAL_OFFSET + 40, 6);
+    put16(&mut bytes, OPTIONAL_OFFSET + 48, 6);
+    put32(&mut bytes, OPTIONAL_OFFSET + 56, IMAGE_SIZE);
+    put32(&mut bytes, OPTIONAL_OFFSET + 60, 0x400);
+    put16(&mut bytes, OPTIONAL_OFFSET + 68, 3);
+    put64(&mut bytes, OPTIONAL_OFFSET + 72, 1 << 20);
+    put64(&mut bytes, OPTIONAL_OFFSET + 80, 1 << 12);
+    put64(&mut bytes, OPTIONAL_OFFSET + 88, 1 << 20);
+    put64(&mut bytes, OPTIONAL_OFFSET + 96, 1 << 12);
+    put32(&mut bytes, OPTIONAL_OFFSET + 108, 16);
+    // Data directory[IMPORT] = RVA 0x2000, size 0x100.
+    put32(&mut bytes, OPTIONAL_OFFSET + 112 + 8, IDATA_RVA);
+    put32(&mut bytes, OPTIONAL_OFFSET + 112 + 12, 0x100);
+
+    // .text: one ret instruction, executable/readable.
+    let text = SECTION_OFFSET;
+    bytes[text..text + 5].copy_from_slice(b".text");
+    put32(&mut bytes, text + 8, 0x10);
+    put32(&mut bytes, text + 12, TEXT_RVA);
+    put32(&mut bytes, text + 16, 0x200);
+    put32(&mut bytes, text + 20, TEXT_RAW as u32);
+    put32(&mut bytes, text + 36, 0x6000_0020);
+    bytes[TEXT_RAW] = 0xC3;
+
+    // .idata: descriptor, name, ILT, IAT and hint/name.
+    let idata = SECTION_OFFSET + 40;
+    bytes[idata..idata + 6].copy_from_slice(b".idata");
+    put32(&mut bytes, idata + 8, 0x200);
+    put32(&mut bytes, idata + 12, IDATA_RVA);
+    put32(&mut bytes, idata + 16, 0x200);
+    put32(&mut bytes, idata + 20, IDATA_RAW as u32);
+    put32(&mut bytes, idata + 36, 0x4000_0040);
+
+    let idata_base = IDATA_RAW;
+    put32(&mut bytes, idata_base, 0x2080);
+    put32(&mut bytes, idata_base + 12, 0x2060);
+    put32(&mut bytes, idata_base + 16, 0x20A0);
+    let name = b"kernel32.dll\0";
+    bytes[idata_base + 0x60..idata_base + 0x60 + name.len()].copy_from_slice(name);
+    let thunk = 0x2000_0000_0000_20C0u64;
+    put64(&mut bytes, idata_base + 0x80, thunk);
+    put64(&mut bytes, idata_base + 0xA0, thunk);
+    // A two-byte hint precedes the NUL-terminated symbol name at 0x20C0.
+    let hint_name = b"GetCurrentProcessId\0";
+    bytes[idata_base + 0xC2..idata_base + 0xC2 + hint_name.len()].copy_from_slice(hint_name);
+
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Execution fixture: a self-authored PE32+ program with real machine code.
+// ---------------------------------------------------------------------------
+
+const EXEC_IMAGE_SIZE: u32 = 0x4000;
+const EXEC_FILE_SIZE: usize = 0x1A00;
+const EXEC_TEXT_RAW: usize = 0x400;
+const EXEC_TEXT_SIZE: usize = 0x200;
+const EXEC_IDATA_RAW: usize = 0x1400;
+const EXEC_IDATA_SIZE: usize = 0x400;
+const EXEC_DATA_RAW: usize = 0x1800;
+const EXEC_DATA_SIZE: usize = 0x200;
+const EXEC_TEXT_RVA: u32 = 0x1000;
+const EXEC_IDATA_RVA: u32 = 0x2000;
+const EXEC_DATA_RVA: u32 = 0x3000;
+const EXEC_IAT: u32 = 0x20C0;
+const EXEC_ILT: u32 = 0x2080;
+const EXEC_DLL_NAME: u32 = 0x2060;
+const EXEC_COMMAND_1: u32 = 0x3000;
+const EXEC_COMMAND_2: u32 = 0x3020;
+
+#[derive(Clone, Copy)]
+enum Target {
+    Label(&'static str),
+    Rva(u32),
+}
+
+#[derive(Clone, Copy)]
+struct Fixup {
+    at: usize,
+    target: Target,
+    width: usize,
+}
+
+#[derive(Default)]
+struct Assembler {
+    bytes: Vec<u8>,
+    labels: std::collections::BTreeMap<&'static str, usize>,
+    fixups: Vec<Fixup>,
+}
+
+impl Assembler {
+    fn label(&mut self, name: &'static str) {
+        self.labels.insert(name, self.bytes.len());
+    }
+
+    fn raw(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn rip_target(&mut self, prefix: &[u8], target: Target) {
+        self.raw(prefix);
+        let at = self.bytes.len();
+        self.raw(&[0; 4]);
+        self.fixups.push(Fixup {
+            at,
+            target,
+            width: 4,
+        });
+    }
+
+    fn imm_target(&mut self, prefix: &[u8], target: Target, width: usize) {
+        self.raw(prefix);
+        let at = self.bytes.len();
+        self.raw(&vec![0; width]);
+        self.fixups.push(Fixup { at, target, width });
+    }
+
+    fn sub_rsp(&mut self, value: u8) {
+        self.raw(&[0x48, 0x83, 0xEC, value]);
+    }
+
+    fn add_rsp(&mut self, value: u8) {
+        self.raw(&[0x48, 0x83, 0xC4, value]);
+    }
+
+    fn mov_rax_imm(&mut self, value: u64) {
+        self.raw(&[0x48, 0xB8]);
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn mov_rcx_imm(&mut self, value: u64) {
+        self.raw(&[0x48, 0xB9]);
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn mov_rcx_target(&mut self, target: Target) {
+        self.imm_target(&[0x48, 0xB9], target, 8);
+    }
+
+    fn mov_edx_imm(&mut self, value: u32) {
+        self.raw(&[0xBA]);
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn mov_ecx_imm(&mut self, value: u32) {
+        self.raw(&[0xB9]);
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn mov_eax_imm(&mut self, value: u32) {
+        self.raw(&[0xB8]);
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn mov_rax_iat(&mut self, slot: u32) {
+        self.rip_target(&[0x48, 0x8B, 0x05], Target::Rva(slot));
+    }
+
+    fn lea_rdi(&mut self, rva: u32) {
+        self.rip_target(&[0x48, 0x8D, 0x3D], Target::Rva(rva));
+    }
+
+    fn call_rax(&mut self) {
+        self.raw(&[0xFF, 0xD0]);
+    }
+
+    fn mov_rbx_rax(&mut self) {
+        self.raw(&[0x48, 0x89, 0xC3]);
+    }
+
+    fn mov_r12_rax(&mut self) {
+        self.raw(&[0x49, 0x89, 0xC4]);
+    }
+
+    fn mov_rcx_rdi(&mut self) {
+        self.raw(&[0x48, 0x89, 0xF9]);
+    }
+
+    fn mov_rcx_r12(&mut self) {
+        self.raw(&[0x4C, 0x89, 0xE1]);
+    }
+
+    fn mov_rsp_rax(&mut self, disp: u8) {
+        self.raw(&[0x48, 0x89, 0x44, 0x24, disp]);
+    }
+
+    fn mov_rsp_rbx(&mut self, disp: u8) {
+        self.raw(&[0x48, 0x89, 0x5C, 0x24, disp]);
+    }
+
+    fn mov_rsp_r12(&mut self, disp: u8) {
+        self.raw(&[0x4C, 0x89, 0x64, 0x24, disp]);
+    }
+
+    fn mov_rdi_imm(&mut self, disp: u8, value: u32) {
+        self.raw(&[0xC7, 0x47, disp]);
+        self.raw(&value.to_le_bytes());
+    }
+
+    fn mov_rdi_eax(&mut self, disp: u8) {
+        self.raw(&[0x89, 0x47, disp]);
+    }
+
+    fn xor_eax(&mut self) {
+        self.raw(&[0x31, 0xC0]);
+    }
+
+    fn ret(&mut self) {
+        self.raw(&[0xC3]);
+    }
+
+    fn write_command(&mut self, slot: u32, tint: [f32; 4]) {
+        self.mov_rdi_imm(0, 1);
+        self.mov_rdi_imm(4, slot);
+        self.mov_rdi_imm(8, 3);
+        self.mov_rdi_imm(12, 0);
+        for (index, value) in tint.into_iter().enumerate() {
+            self.mov_eax_imm(value.to_bits());
+            self.mov_rdi_eax(16 + index as u8 * 4);
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut output = self.bytes;
+        for fixup in &self.fixups {
+            let target = match fixup.target {
+                Target::Label(name) => {
+                    IMAGE_BASE + u64::from(EXEC_TEXT_RVA) + self.labels[name] as u64
+                }
+                Target::Rva(rva) => IMAGE_BASE + u64::from(rva),
+            };
+            if fixup.width == 4 {
+                let next = IMAGE_BASE + u64::from(EXEC_TEXT_RVA) + fixup.at as u64 + 4;
+                let displacement = (target as i64 - next as i64) as i32;
+                output[fixup.at..fixup.at + 4]
+                    .copy_from_slice(&displacement.to_le_bytes());
+            } else {
+                let bytes = target.to_le_bytes();
+                output[fixup.at..fixup.at + 8].copy_from_slice(&bytes);
+            }
+        }
+        output
+    }
+}
+
+fn execution_code() -> Vec<u8> {
+    let mut code = Assembler::default();
+    code.label("main");
+    code.sub_rsp(0x38);
+    code.mov_rax_imm(0x1122_3344_5566_7788);
+    code.mov_rsp_rax(0x20);
+    code.mov_rax_iat(EXEC_IAT);
+    code.call_rax();
+    code.mov_rbx_rax();
+    code.mov_rsp_rbx(0x28);
+    code.mov_rcx_target(Target::Label("thread_entry"));
+    code.mov_edx_imm(0xCAFE);
+    code.mov_rax_iat(EXEC_IAT + 8);
+    code.call_rax();
+    code.mov_r12_rax();
+    code.mov_rsp_r12(0x30);
+    code.lea_rdi(EXEC_COMMAND_1);
+    code.write_command(1, [1.0, 0.5, 0.25, 1.0]);
+    code.mov_rcx_rdi();
+    code.mov_edx_imm(1);
+    code.mov_rax_iat(EXEC_IAT + 24);
+    code.call_rax();
+    code.mov_rcx_r12();
+    code.mov_rax_iat(EXEC_IAT + 16);
+    code.call_rax();
+    code.mov_ecx_imm(42);
+    code.mov_rax_iat(EXEC_IAT + 32);
+    code.call_rax();
+    code.add_rsp(0x38);
+    code.xor_eax();
+    code.ret();
+
+    code.label("thread_entry");
+    code.sub_rsp(0x28);
+    code.mov_rcx_imm(0xBEEF);
+    code.mov_rax_iat(EXEC_IAT);
+    code.call_rax();
+    code.mov_rsp_rax(0x20);
+    code.lea_rdi(EXEC_COMMAND_2);
+    code.write_command(2, [0.25, 0.5, 1.0, 1.0]);
+    code.mov_rcx_rdi();
+    code.mov_edx_imm(1);
+    code.mov_rax_iat(EXEC_IAT + 24);
+    code.call_rax();
+    code.add_rsp(0x28);
+    code.ret();
+    code.finish()
+}
+
+/// Builds a PE32+ executable whose code drives process/thread HLE calls,
+/// stack memory writes and two guest graphics command records.
+pub fn execution_fixture_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; EXEC_FILE_SIZE];
+    bytes[0..2].copy_from_slice(b"MZ");
+    put32(&mut bytes, 0x3C, PE_OFFSET as u32);
+    bytes[PE_OFFSET..PE_OFFSET + 4].copy_from_slice(b"PE\0\0");
+    let coffee = PE_OFFSET + 4;
+    put16(&mut bytes, coffee, 0x8664);
+    put16(&mut bytes, coffee + 2, 3);
+    put16(&mut bytes, coffee + 16, OPTIONAL_SIZE);
+    put16(&mut bytes, coffee + 18, 0x0022);
+
+    put16(&mut bytes, OPTIONAL_OFFSET, 0x20B);
+    put32(&mut bytes, OPTIONAL_OFFSET + 16, EXEC_TEXT_RVA);
+    put32(&mut bytes, OPTIONAL_OFFSET + 20, EXEC_TEXT_RVA);
+    put64(&mut bytes, OPTIONAL_OFFSET + 24, IMAGE_BASE);
+    put32(&mut bytes, OPTIONAL_OFFSET + 32, 0x1000);
+    put32(&mut bytes, OPTIONAL_OFFSET + 36, 0x200);
+    put16(&mut bytes, OPTIONAL_OFFSET + 40, 6);
+    put16(&mut bytes, OPTIONAL_OFFSET + 48, 6);
+    put32(&mut bytes, OPTIONAL_OFFSET + 56, EXEC_IMAGE_SIZE);
+    put32(&mut bytes, OPTIONAL_OFFSET + 60, 0x400);
+    put16(&mut bytes, OPTIONAL_OFFSET + 68, 3);
+    put64(&mut bytes, OPTIONAL_OFFSET + 72, 1 << 20);
+    put64(&mut bytes, OPTIONAL_OFFSET + 80, 1 << 12);
+    put64(&mut bytes, OPTIONAL_OFFSET + 88, 1 << 20);
+    put64(&mut bytes, OPTIONAL_OFFSET + 96, 1 << 12);
+    put32(&mut bytes, OPTIONAL_OFFSET + 108, 16);
+    put32(&mut bytes, OPTIONAL_OFFSET + 112 + 8, EXEC_IDATA_RVA);
+    put32(&mut bytes, OPTIONAL_OFFSET + 112 + 12, 0x100);
+
+    let text = SECTION_OFFSET;
+    bytes[text..text + 5].copy_from_slice(b".text");
+    put32(&mut bytes, text + 8, EXEC_TEXT_SIZE as u32);
+    put32(&mut bytes, text + 12, EXEC_TEXT_RVA);
+    put32(&mut bytes, text + 16, EXEC_TEXT_SIZE as u32);
+    put32(&mut bytes, text + 20, EXEC_TEXT_RAW as u32);
+    put32(&mut bytes, text + 36, 0x6000_0020);
+
+    let idata = SECTION_OFFSET + 40;
+    bytes[idata..idata + 6].copy_from_slice(b".idata");
+    put32(&mut bytes, idata + 8, EXEC_IDATA_SIZE as u32);
+    put32(&mut bytes, idata + 12, EXEC_IDATA_RVA);
+    put32(&mut bytes, idata + 16, EXEC_IDATA_SIZE as u32);
+    put32(&mut bytes, idata + 20, EXEC_IDATA_RAW as u32);
+    put32(&mut bytes, idata + 36, 0x4000_0040);
+
+    let data = SECTION_OFFSET + 80;
+    bytes[data..data + 5].copy_from_slice(b".data");
+    put32(&mut bytes, data + 8, EXEC_DATA_SIZE as u32);
+    put32(&mut bytes, data + 12, EXEC_DATA_RVA);
+    put32(&mut bytes, data + 16, EXEC_DATA_SIZE as u32);
+    put32(&mut bytes, data + 20, EXEC_DATA_RAW as u32);
+    put32(&mut bytes, data + 36, 0xC000_0040);
+
+    let code = execution_code();
+    assert!(code.len() <= EXEC_TEXT_SIZE, "execution fixture code overflow");
+    bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
+
+    let idata_base = EXEC_IDATA_RAW;
+    put32(&mut bytes, idata_base, EXEC_ILT);
+    put32(&mut bytes, idata_base + 12, EXEC_DLL_NAME);
+    put32(&mut bytes, idata_base + 16, EXEC_IAT);
+    let dll = b"kernel32.dll\0";
+    bytes[idata_base + 0x60..idata_base + 0x60 + dll.len()].copy_from_slice(dll);
+    let names = [
+        "GetCurrentProcessId",
+        "CreateThread",
+        "WaitForSingleObject",
+        "SubmitGraphics",
+        "ExitProcess",
+    ];
+    for (index, name) in names.iter().enumerate() {
+        let thunk = 0x2000_0000_0000_2100u64 + (index as u64 * 0x20);
+        put64(&mut bytes, idata_base + 0x80 + index * 8, thunk);
+        put64(&mut bytes, idata_base + 0xC0 + index * 8, thunk);
+        // The hint/name table is separate from the kernel32 module string;
+        // SubmitGraphics is intentionally resolved through rebornruntime.dll
+        // by the loader's import resolver only if the real fixture asks for it.
+        let hint_at = idata_base + 0x100 + index * 0x20;
+        put16(&mut bytes, hint_at, 0);
+        bytes[hint_at + 2..hint_at + 2 + name.len()].copy_from_slice(name.as_bytes());
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    use victory_pe::ImageInfo;
+
+    #[test]
+    fn execution_fixture_has_five_imports_and_two_sections() {
+        let info = ImageInfo::parse(&execution_fixture_bytes()).unwrap();
+        assert_eq!(info.entry_rva, EXEC_TEXT_RVA);
+        assert_eq!(info.sections.len(), 3);
+        assert_eq!(info.imports.len(), 1);
+        assert_eq!(info.imports[0].entries.len(), 5);
+        assert_eq!(info.imports[0].entries[0].symbol.to_string(), "GetCurrentProcessId");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_pe::ImageInfo;
+
+    #[test]
+    fn fixture_is_a_valid_pe64_with_one_import() {
+        let info = ImageInfo::parse(&fixture_bytes()).unwrap();
+        assert_eq!(info.machine, victory_pe::MACHINE_AMD64);
+        assert!(!info.is_dll());
+        assert_eq!(info.entry_rva, TEXT_RVA);
+        assert_eq!(info.image_base, IMAGE_BASE);
+        assert_eq!(info.imports.len(), 1);
+        assert_eq!(info.imports[0].dll, "kernel32.dll");
+        assert_eq!(info.imports[0].entries.len(), 1);
+        assert_eq!(
+            info.imports[0].entries[0].symbol.to_string(),
+            "GetCurrentProcessId"
+        );
+    }
+}

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod execution_smoke;
+mod loader_smoke;
 mod runtime_bridge;
 mod scene;
 mod scene_textures;
@@ -23,6 +25,20 @@ fn main() {
     {
         if let Err(error) = scene::run(&args) {
             eprintln!("scene_result=failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--execution-smoke") {
+        if let Err(error) = execution_smoke::run(&args) {
+            eprintln!("execution_result=failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--loader-smoke") {
+        if let Err(error) = loader_smoke::run(&args) {
+            eprintln!("loader_result=failed error={error}");
             std::process::exit(1);
         }
         return;

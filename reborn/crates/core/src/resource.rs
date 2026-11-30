@@ -1,27 +1,41 @@
 //! Device-independent resource shape. No objects, bytes, locks or allocations.
 
-/// Formats the current 2D texture path can describe and upload. BC1 is a
-/// four-by-four block format; every other format is rejected at the adapter
-/// boundary before a registry row exists.
+/// Formats the native 2D texture path can describe and upload. BC1/BC3/BC7
+/// are four-by-four block formats; D32_FLOAT is a single-sample depth format.
+/// Every other format is rejected before a registry row exists.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextureFormat {
     Rgba8Unorm,
+    Rgba16Float,
     Bc1Unorm,
+    Bc3Unorm,
+    Bc7Unorm,
+    Depth32Float,
 }
 
 impl TextureFormat {
     pub const fn block_extent(self) -> (u32, u32) {
         match self {
-            Self::Rgba8Unorm => (1, 1),
-            Self::Bc1Unorm => (4, 4),
+            Self::Rgba8Unorm | Self::Rgba16Float | Self::Depth32Float => (1, 1),
+            Self::Bc1Unorm | Self::Bc3Unorm | Self::Bc7Unorm => (4, 4),
         }
     }
 
     pub const fn bytes_per_block(self) -> u32 {
         match self {
-            Self::Rgba8Unorm => 4,
+            Self::Rgba8Unorm | Self::Depth32Float => 4,
+            Self::Rgba16Float => 8,
             Self::Bc1Unorm => 8,
+            Self::Bc3Unorm | Self::Bc7Unorm => 16,
         }
+    }
+
+    pub const fn is_block_compressed(self) -> bool {
+        matches!(self, Self::Bc1Unorm | Self::Bc3Unorm | Self::Bc7Unorm)
+    }
+
+    pub const fn is_depth(self) -> bool {
+        matches!(self, Self::Depth32Float)
     }
 
     pub fn row_bytes(self, width: u32) -> Option<u64> {
@@ -125,6 +139,36 @@ mod tests {
             }
             .validate()
         );
+    }
+
+    #[test]
+    fn native_block_and_depth_formats_have_bounded_layouts() {
+        let bc3 = Texture2d {
+            width: 8,
+            height: 8,
+            mip_levels: 4,
+            format: TextureFormat::Bc3Unorm,
+        };
+        assert_eq!(bc3.logical_bytes(), Some(112));
+        assert_eq!(bc3.mip_bytes(0), Some(64));
+        assert!(TextureFormat::Bc3Unorm.is_block_compressed());
+        assert!(!TextureFormat::Bc3Unorm.is_depth());
+
+        let bc7 = Texture2d {
+            format: TextureFormat::Bc7Unorm,
+            ..bc3
+        };
+        assert_eq!(bc7.logical_bytes(), Some(112));
+
+        let depth = Texture2d {
+            width: 8,
+            height: 8,
+            mip_levels: 4,
+            format: TextureFormat::Depth32Float,
+        };
+        assert_eq!(depth.logical_bytes(), Some(340));
+        assert_eq!(depth.mip_bytes(3), Some(4));
+        assert!(TextureFormat::Depth32Float.is_depth());
     }
 
     #[test]

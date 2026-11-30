@@ -13,7 +13,8 @@ use victory_reborn_core::{BackingId, Bytes, Generation};
 use victory_reborn_memory::{BackingProvider, BackingStats, MemoryError};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 
 use crate::{HeapKind, PlacedBuffer, create_buffer_heap};
@@ -47,7 +48,16 @@ pub(crate) fn texture_desc(texture: Texture2d) -> D3D12_RESOURCE_DESC {
         MipLevels: texture.mip_levels as u16,
         Format: match texture.format {
             TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+            TextureFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
             TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
+            TextureFormat::Bc3Unorm => DXGI_FORMAT_BC3_UNORM,
+            TextureFormat::Bc7Unorm => DXGI_FORMAT_BC7_UNORM,
+            TextureFormat::Depth32Float => DXGI_FORMAT_D32_FLOAT,
+        },
+        Flags: if texture.format.is_depth() {
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
         },
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,

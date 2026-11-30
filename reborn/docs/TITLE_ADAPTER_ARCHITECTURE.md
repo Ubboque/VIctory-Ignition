@@ -107,21 +107,25 @@ submission, and the zero-state pad did not validate button mapping on hardware.
 |---|---|---|
 | Guest memory | Guest-address semantics, host-memory reads, read-only resource descriptions from `victory-loader`/`victory-hle` | Authorised title mapping, sparse/page backing, bounds policy; no second allocation |
 | Command translation | D3D12.X call ordering, descriptor/barrier semantics, draw/copy/present state machine from `victory-gpu` | Capture at the title API boundary into typed Reborn commands; no legacy command-list replay |
-| Resource descriptions | DXGI format numbers, dimensions/mips/array/sample fields, layout/detile concepts from `victory-formats` | Native RGBA8/BC1 upload and sampling; BC3/BC7/array/depth/planar/detiling still absent |
+| Resource descriptions | DXGI format numbers, dimensions/mips/array/sample fields, layout/detile concepts from `victory-formats` | Native RGBA8/RGBA16F/BC1/BC3/BC7 and sampled D32; arrays, planar and detiling still absent |
 | Resource lifetime | Fence serials, ownership and retirement-after-reader concepts | Generation-bearing title tokens, single-owner registry records, transfer claims, publication gates |
 | Shader containers | **Reused as a pure library**: `victory-shader` parses DXBC/Xbox extras and lowers GFX10/LLVM to host DXIL | Title-facing result type and validation; host PSO/root binding consumption is still missing |
 | Pipelines/descriptors | Root-parameter types, sampler/resource ranges, PSO/cache concepts | Bindless/tiered heaps, material pipeline layout, title PSO promotion |
 | Queues/fences | Fence ordering and queue-role concepts | Nonblocking COPY admission, bounded in-flight work, unified registry ownership |
-| Loader/build identity | PE preparation, import resolution, build-hash lookup from `victory-loader`/`victory-game` | Wiring an authorised title loader; `KNOWN_BUILDS` is empty and no title image exists |
+| Loader/build identity | PE preparation, import resolution, build-hash lookup from `victory-loader`/`victory-game` | A safe PE32+ loader and bounded x86-64 interpreter for generated fixtures; real title execution and build identification remain absent |
 | Controller | `victory-hle::modules::gameinput` contains real XInput/keyboard/mouse handling | A small native XInput boundary; no title action mapping or HID/PS5 support |
 | Audio | `victory-hle::modules::audio` contains substantial WASAPI/audio-coprocessor work | A native winmm output sink; no title mixer/sample clock |
 | Presentation | Native swap-chain and fence/present ordering | Title presentation policy, HDR/frame-generation pairing and displayed-60 validation |
 
 ## Validation
 
-- Workspace: **196 tests passed** (`cargo test --workspace --all-targets`):
-  6 app, 16 core, 20 d3d12, 18 gpu, 46 memory, 2 platform, 60 runtime,
-  28 title-adapter.
+- Workspace: **211 tests passed, 1 ignored** (`cargo test --workspace --all-targets`):
+  6 app, 17 core, 20 d3d12 (1 ignored), 18 gpu, 13 loader, 46 memory,
+  2 platform, 61 runtime, 28 title-adapter.
+- Execution smoke: 60 guest instructions, seven HLE calls, two guest threads,
+  two executable-authored graphics records, exit code 42, and a native
+  readback with 16,320 non-black pixels. See
+  [execution backend](EXECUTION_BACKEND.md).
 - Adapter tests cover format gating, exact uploads, DXBC bounds/overlap,
   command state, full mip readiness, index capacity, batch/barrier validation,
   generation reuse and synthetic console translation.
@@ -130,7 +134,8 @@ submission, and the zero-state pad did not validate button mapping on hardware.
   - 516 guest bytes mapped (RGBA8 and BC1 payloads);
   - 520-byte host DXBC container parsed, five parts;
   - 1,276-byte translated console DXIL;
-  - BC1 accepted, BC3 rejected;
+  - BC1/BC3/BC7/RGBA16F/D32 accepted as native descriptors; BGRA rejected
+    before a registry row is created;
   - four initial title identities → four registry handles, plus a fifth
     reused-generation handle;
   - RGBA8 340-byte and BC1 56-byte complete mip chains verified by COPY
@@ -150,8 +155,8 @@ submission, and the zero-state pad did not validate button mapping on hardware.
   This corrects the earlier 0-over-40 claim; the presented path remains
   DWM-limited near 30 Hz.
 
-Raw logs: `D:/VIctory-Reborn-evidence/2026-11-30-runtime/title-adapter-smoke.log`
-and `runtime-1080p-30fps-3000-final.log`.
+Raw logs: `D:/VIctory-Reborn-evidence/2026-11-30-runtime/title-adapter-smoke.log`,
+`execution-smoke.log` and `runtime-1080p-30fps-3000-final.log`.
 
 ## What remains before an authorised title-screen smoke test
 
@@ -162,11 +167,13 @@ and `runtime-1080p-30fps-3000-final.log`.
 3. A real command-capture adapter at the title's D3D12.X boundary, including
    resource creation/destruction, PSO/root state, copies, compute/indirect work
    and command ordering.
-4. BC3/BC7/array/depth/planar/detiling support and title upload layouts; only
-   RGBA8 and BC1 are native now.
+4. Array/planar/detiling support and title upload layouts; native sampled
+   RGBA8/RGBA16F/BC1/BC3/BC7/D32 exist, but no depth attachment or array path.
 5. A title pipeline builder that consumes translated DXIL and maps root
    signatures/descriptors to Reborn's bindless material path.
-6. A title loader/HLE integration path and startup/menu presentation.
+6. A title loader/HLE integration path and startup/menu presentation. The
+   generated-executable instruction backend is implemented, but it has no
+   flags/branches, SIMD, exceptions or real title image path yet.
 7. Real title controller mapping and audio mixing/clock synchronization; native
    device boundaries exist but are not wired into a title session.
 8. Frame-generation pairing (colour, depth, motion vectors, history) and

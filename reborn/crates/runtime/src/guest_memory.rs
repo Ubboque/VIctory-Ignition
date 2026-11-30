@@ -99,6 +99,30 @@ impl GuestMemoryMap {
         self.total_bytes
     }
 
+    /// Copies a caller-owned slice into an existing region. No region is
+    /// created and a write may not straddle two mappings.
+    pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), GuestMemoryError> {
+        if bytes.is_empty() {
+            return Err(GuestMemoryError::EmptyRead);
+        }
+        let length = bytes.len() as u64;
+        let end = address
+            .checked_add(length)
+            .ok_or(GuestMemoryError::OutOfRange { address, length })?;
+        for (start, region) in &mut self.regions {
+            let region_end = start.saturating_add(region.bytes.len() as u64);
+            if address < region_end && *start < end {
+                if address < *start || end > region_end {
+                    return Err(GuestMemoryError::StraddlesRegion { address, length });
+                }
+                let offset = (address - *start) as usize;
+                region.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+                return Ok(());
+            }
+        }
+        Err(GuestMemoryError::OutOfRange { address, length })
+    }
+
     fn region(&self, address: u64) -> Option<(&Region, u64)> {
         let (start, region) = self.regions.range(..=address).next_back()?;
         let offset = address.checked_sub(*start)?;
@@ -148,6 +172,17 @@ mod tests {
         assert!(map.read(GuestAddress(0x1003), 2).is_err());
         assert!(map.read(GuestAddress(0x2000), 1).is_err());
         assert!(map.read(GuestAddress(0x1000), 0).is_err());
+    }
+
+    #[test]
+    fn writes_stay_within_one_region() {
+        let mut map = GuestMemoryMap::new(64);
+        map.insert(0x1000, vec![0; 8]).unwrap();
+        map.write(0x1002, &[9, 8, 7]).unwrap();
+        assert_eq!(map.read(GuestAddress(0x1000), 8).unwrap(), &[0, 0, 9, 8, 7, 0, 0, 0]);
+        assert!(map.write(0x1006, &[1, 2, 3, 4]).is_err());
+        assert!(map.write(0x2000, &[1]).is_err());
+        assert!(map.write(0x1000, &[]).is_err());
     }
 
     #[test]

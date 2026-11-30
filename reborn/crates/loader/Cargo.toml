@@ -1,0 +1,15 @@
+[package]
+name = "victory-reborn-loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+victory-reborn-core.workspace = true
+victory-reborn-runtime.workspace = true
+# Pure read-only PE32+ analysis. This is the legally reusable loader parser;
+# no legacy GPU, host loader or HLE address table is linked.
+victory-pe = { path = "../../../crates/victory-pe" }
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
