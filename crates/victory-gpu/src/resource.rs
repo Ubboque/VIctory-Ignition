@@ -1248,6 +1248,8 @@ pub(crate) struct HostTexture {
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
+    /// Whether this allocation belongs to a texture pool block.
+    pool_bytes: Option<u64>,
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
@@ -1703,7 +1705,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
-                .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+                .and_then(|((t, _), host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
@@ -1726,7 +1728,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
-        let Some(texture) = texture else {
+        let Some((texture, pooled)) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1754,8 +1756,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match tiled {
-            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None => HostTexture::new(texture, state),
+            Some(tiled) => HostTexture::new_tiled(texture, state, tiled, pooled),
+            None => HostTexture::new_backed(texture, state, pooled),
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -2524,6 +2526,60 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 pub(crate) static HOST_RECLAIM_GONE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+#[derive(Default)]
+pub(crate) struct TargetCensus {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) totals: [u64; 12],
+    /// Counts and bytes by shape: depth, multisampled color, single-sample color.
+    pub(crate) shapes: [[u64; 2]; 3],
+    /// Counts and bytes by host backing: committed, pooled, reserved.
+    pub(crate) backing: [[u64; 2]; 3],
+    idle_committed_bytes: u64,
+}
+
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+impl TargetCensus {
+    fn add_shape(&mut self, depth: bool, samples: u32, bytes: u64) {
+        let shape = if depth { 0 } else if samples > 1 { 1 } else { 2 };
+        self.shapes[shape][0] += 1;
+        self.shapes[shape][1] += bytes;
+    }
+
+    fn add_backing(&mut self, pooled: bool, reserved: bool, bytes: u64) -> u64 {
+        let owner = if pooled { 1 } else if reserved { 2 } else { 0 };
+        self.backing[owner][0] += 1;
+        self.backing[owner][1] += bytes;
+        if owner == 0 { bytes } else { 0 }
+    }
+
+    fn audit_idle_and_reclaimable(&self) -> (u64, u64) {
+        // Idle targets still hold host-authoritative contents.
+        (self.idle_committed_bytes, 0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn target_census_separates_idle_bytes_from_reclaimable_bytes() {
+    let mut census = TargetCensus::default();
+    census.idle_committed_bytes += census.add_backing(false, false, 32);
+    census.idle_committed_bytes += census.add_backing(true, false, 16);
+    census.idle_committed_bytes += census.add_backing(false, true, 0);
+    assert_eq!(census.backing, [[1, 32], [1, 16], [1, 0]]);
+    assert_eq!(census.audit_idle_and_reclaimable(), (32, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn multisampled_depth_targets_count_once() {
+    let mut census = TargetCensus::default();
+    census.add_shape(true, 4, 24);
+    census.add_shape(false, 4, 16);
+    census.add_shape(false, 1, 8);
+    assert_eq!(census.shapes, [[1, 24], [1, 16], [1, 8]]);
+}
+
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the
 /// host never copied into), by what would say they are dead weight. A
@@ -2537,9 +2593,9 @@ pub(crate) static HOST_RECLAIM_GONE: [std::sync::atomic::AtomicU64; 2] =
 /// 26,517 copies of filled textures were let go to stay under the card's
 /// line.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn targets_census() -> [u64; 12] {
+pub(crate) fn targets_census() -> TargetCensus {
     use std::sync::atomic::Ordering::Relaxed;
-    let mut c = [0u64; 12];
+    let mut census = TargetCensus::default();
     let all = textures();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
@@ -2552,10 +2608,19 @@ pub(crate) fn targets_census() -> [u64; 12] {
         if host.filled && !copied_into {
             continue;
         }
-        let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+        let colour = twin.as_deref().map(|t| &t.colour);
+        let plane = twin.as_deref().and_then(|t| t.plane.as_ref());
+        let mut bytes = 0;
+        let mut committed_bytes = 0;
+        for copy in std::iter::once(host).chain(colour).chain(plane) {
+            let owned_bytes = copy.pool_bytes.unwrap_or(copy.bytes);
+            bytes += owned_bytes;
+            committed_bytes += census.add_backing(copy.pool_bytes.is_some(), copy.tiled.is_some(), owned_bytes);
+        }
+        census.add_shape(r.desc.flags & 2 != 0, r.desc.sample_count, bytes);
         let mut add = |i: usize| {
-            c[i] += 1;
-            c[i + 1] += bytes;
+            census.totals[i] += 1;
+            census.totals[i + 1] += bytes;
         };
         if copied_into {
             add(8);
@@ -2565,9 +2630,16 @@ pub(crate) fn targets_census() -> [u64; 12] {
         let placed = r.host.placed.load(Relaxed);
         // Its first page: what is there of a texture starts there.
         let unmapped = placed && !crate::texture::committed(r.data().cast_const(), 1);
-        let idle = crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
-            && std::sync::Arc::strong_count(host) == 1
-            && crate::host::references(&host.texture) == 1;
+        let used = r.host.used.load(Relaxed);
+        let unheld = |copy: &std::sync::Arc<HostTexture>| {
+            std::sync::Arc::strong_count(copy) == 1 && crate::host::references(&copy.texture) == 1
+        };
+        let idle = used != 0
+            && crate::host::long_ago(used, 30_000, 60)
+            && unheld(host)
+            && twin.as_ref().is_none_or(|t| std::sync::Arc::strong_count(t) == 1)
+            && colour.is_none_or(unheld)
+            && plane.is_none_or(unheld);
         if unmapped {
             add(2);
         }
@@ -2580,8 +2652,11 @@ pub(crate) fn targets_census() -> [u64; 12] {
         if placed {
             add(10);
         }
+        if idle {
+            census.idle_committed_bytes += committed_bytes;
+        }
     }
-    c
+    census
 }
 
 /// For the memory line: title textures with a host copy the host renders
@@ -2640,32 +2715,22 @@ pub(crate) fn census() -> [u64; 10] {
 /// Conservative committed-vs-used audit of this layer's host textures:
 /// `[capacity, committed, occupied, idle, reclaimable, last-use age ms]`.
 ///
-/// Host textures are committed resources made here (twins included), not
-/// pieces cut from a `pool` block, so field 1 does not double-count
-/// `pool::audit_blocks()`. Textures made without memory of their own (`tiles`)
-/// have no bytes here and contribute 0. Capacity is the largest alive-byte
-/// total this audit has observed, not a new counter on every allocation.
+/// Committed bytes include dedicated host textures and their twins. Pool
+/// pieces and tiles are tracked by their backing allocators.
+/// Capacity is the largest dedicated live-byte total this audit has observed.
 #[allow(dead_code)]
 pub(crate) fn audit_memory() -> [u64; 6] {
     #[cfg(windows)]
     {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static CAPACITY: AtomicU64 = AtomicU64::new(0);
-        let bytes = HOST_TEXTURES[1].load(Relaxed);
+        let bytes = COMMITTED_HOST_TEXTURE_BYTES.load(Relaxed);
         CAPACITY.fetch_max(bytes, Relaxed);
-        // The 30 s / 60-frame, no-list, no-slot census exists only in a
-        // diagnostics build. Other builds report 0 rather than guess.
+        // The census measures idle host-authoritative contents.
         #[cfg(feature = "diagnostics")]
-        let (idle, reclaimable) = {
-            let census = targets_census();
-            // Offer those bytes only when no submission (or one still
-            // preparing) can name them. This reads counters only: no fence
-            // or event wait is added here.
-            let quiet = crate::host::retirement_target() <= crate::host::submissions().1;
-            (census[5], if quiet { census[5] } else { 0 })
-        };
+        let (idle, reclaimable) = targets_census().audit_idle_and_reclaimable();
         #[cfg(not(feature = "diagnostics"))]
-        let (idle, reclaimable) = (0u64, 0u64);
+        let (idle, reclaimable) = (0, 0);
         let newest = {
             let all = textures();
             all.iter()
@@ -2694,6 +2759,10 @@ pub(crate) fn audit_memory() -> [u64; 6] {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Bytes in dedicated host texture allocations, excluding pool pieces and tiles.
+#[cfg(windows)]
+static COMMITTED_HOST_TEXTURE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The bytes the host allocates for `texture`.
 #[cfg(windows)]
 fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u64 {
@@ -2714,16 +2783,28 @@ impl HostTexture {
     }
 
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+        Self::new_backed(texture, state, false)
+    }
+
+    fn new_backed(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+        pooled: bool,
+    ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        if !pooled {
+            COMMITTED_HOST_TEXTURE_BYTES.fetch_add(bytes, Relaxed);
+        }
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
+            pool_bytes: pooled.then_some(bytes),
             filled: false,
             tiled: None,
             base: 0,
@@ -2741,14 +2822,17 @@ impl HostTexture {
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         state: u32,
         tiled: crate::tiles::Tiled,
+        pooled: bool,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pool_bytes = pooled.then(|| host_bytes(&texture));
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
+            pool_bytes,
             filled: false,
             tiled: Some(tiled),
             base: 0,
@@ -2767,6 +2851,9 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.pool_bytes.is_none() && self.tiled.is_none() {
+            COMMITTED_HOST_TEXTURE_BYTES.fetch_sub(self.bytes, Relaxed);
+        }
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
@@ -2850,7 +2937,7 @@ pub(crate) fn compact_mip_resource(desc: &ResourceDesc, base_mip: u32, state: u3
         return None;
     }
     let compact_desc = desc.from_level(base_mip);
-    host_texture(&compact_desc, state, std::ptr::null())
+    host_texture(&compact_desc, state, std::ptr::null()).map(|(texture, _)| texture)
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -2860,7 +2947,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -2872,7 +2959,7 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2945,7 +3032,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3006,7 +3093,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|t| (t, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made

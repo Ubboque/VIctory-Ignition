@@ -860,18 +860,27 @@ fn log_memory() {
     let targets = crate::resource::targets_census();
     tracing::info!(
         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
-        targets[0],
-        mb(targets[1]),
-        targets[10],
-        mb(targets[11]),
-        targets[2],
-        mb(targets[3]),
-        targets[4],
-        mb(targets[5]),
-        targets[6],
-        mb(targets[7]),
-        targets[8],
-        mb(targets[9]),
+        targets.totals[0],
+        mb(targets.totals[1]),
+        targets.totals[10],
+        mb(targets.totals[11]),
+        targets.totals[2],
+        mb(targets.totals[3]),
+        targets.totals[4],
+        mb(targets.totals[5]),
+        targets.totals[6],
+        mb(targets.totals[7]),
+        targets.totals[8],
+        mb(targets.totals[9]),
+    );
+    let [depth, msaa, single] = targets.shapes;
+    let [committed, pooled, reserved] = targets.backing;
+    tracing::info!(
+        "host-authoritative target composition: {} depth {:.0} MB, {} multisampled color {:.0} MB, \
+         {} single-sample color {:.0} MB. Host backing including twins: {} committed textures {:.0} MB, \
+         {} pooled textures {:.0} MB in pool blocks, {} reserved textures backed by the tile allocator",
+        depth[0], mb(depth[1]), msaa[0], mb(msaa[1]), single[0], mb(single[1]),
+        committed[0], mb(committed[1]), pooled[0], mb(pooled[1]), reserved[0],
     );
     tracing::info!(
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
