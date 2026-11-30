@@ -3,6 +3,8 @@
 mod bench;
 mod scene;
 mod scene_textures;
+mod shader_stress;
+mod stress_scene;
 
 use victory_reborn_core::{config::Preset, hw::HardwareProfile};
 use victory_reborn_gpu::{descriptor::DescriptorTable, sync::SyncPlan};
@@ -19,6 +21,13 @@ fn main() {
     {
         if let Err(error) = scene::run(&args) {
             eprintln!("scene_result=failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--stress-benchmark") {
+        if let Err(error) = stress_scene::run(&args) {
+            eprintln!("stress_result=failed error={error}");
             std::process::exit(1);
         }
         return;

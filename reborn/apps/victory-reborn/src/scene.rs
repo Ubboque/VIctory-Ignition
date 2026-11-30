@@ -21,7 +21,7 @@ use victory_reborn_memory::{
 use victory_reborn_runtime::autotune::plan_for_preset;
 use victory_reborn_runtime::{FrameLoop, FrameLoopInput, GateStatus, PresentTiming, SubmitItem};
 
-const SHADER: &str = r#"
+pub(crate) const SHADER: &str = r#"
 struct Input { float2 position : POSITION; float4 color : COLOR; };
 struct Varying { float4 position : SV_Position; float4 color : COLOR; };
 Varying vs_main(Input v) { Varying o; o.position = float4(v.position, 0, 1); o.color = v.color; return o; }

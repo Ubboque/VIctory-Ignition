@@ -1413,6 +1413,23 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         completed
     }
 
+    /// Marks one explicitly identified resource cold without running a global
+    /// temperature pass over unrelated live assets. This is used by bounded
+    /// scratch-resource reclamation probes.
+    pub fn mark_cold(&self, handle: ResourceHandle) -> Result<(), MemoryError> {
+        let mut shard = self
+            .shard(handle.id)
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?;
+        let record = shard
+            .get_mut(&handle.id)
+            .ok_or(MemoryError::UnknownResource(handle.id))?;
+        Self::validate(handle, record)?;
+        record.temperature = Temperature::Cold;
+        record.maybe_reclaimable();
+        Ok(())
+    }
+
     /// Temperature pass. Hot recency and authority remain independent axes.
     pub fn observe_frame(&self, frame: FrameId, pressure: &PressureController) {
         let idle = pressure.idle_frames();

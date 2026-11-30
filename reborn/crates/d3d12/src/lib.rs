@@ -13,6 +13,7 @@ pub mod device;
 pub mod heap;
 pub mod integration;
 pub mod present;
+pub mod process;
 pub mod queue;
 pub mod scene;
 pub mod swapchain;
@@ -34,6 +35,7 @@ pub use present::{
     PresentFrameReceipt, PresentFrameRequest, PresentProbe, StandalonePresentSession,
     present_clear_frames,
 };
+pub use process::{ProcessMemory, process_memory};
 pub use queue::{QueueKind, RealCommandQueue, WaitResult, create_command_queue};
 pub use swapchain::{
     FrameStatisticsSample, ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window,

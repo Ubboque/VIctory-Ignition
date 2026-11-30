@@ -85,3 +85,22 @@ measurements do not produce a passing gate.
 See [the CP33 runtime status](docs/CP33_ASYNC_STATUS.md) and
 [the machine/evidence report](../memory-investigation/reborn-cp33.md)
 for validation, exact workload scope and outstanding Project 10GB work.
+
+## Current checkpoint: CP34 native stress and shader library
+
+`--stress-benchmark` drives a generated multi-object scene through the existing
+registry, backing provider, COPY queue, graphics queue and swap chain. It
+supports native `--width`/`--height`, actual depth, opaque/transparent draws,
+progressive mips, bounded scratch reclamation, GPU timestamps and deterministic
+centre-pixel/coverage verification. `--shader-count` adds a generated HLSL
+library (up to 26,000 unique variants) with cold, warm and bounded asynchronous
+compile scenarios. All 26,000 variants and pipelines were compiled, bound and
+executed over the measured runs.
+
+The 1080p Extreme baseline measured 258.033 FPS (3.875 ms); adding 26,000 warm
+pipelines measured 207.519 FPS (4.819 ms), with peak OS private commit
+3,357,351,936 B and peak dedicated VRAM 249,171,968 B. The GPU timestamp stayed
+near 0.45 ms, so this synthetic path is CPU-bound. The hidden-window Present
+path is DWM-paced near 30 Hz; 60 FPS output and frame generation are not
+claimed. See [CP34](docs/CP34_STRESS_BENCHMARK.md) and
+[the memory report](../memory-investigation/reborn-cp34.md).

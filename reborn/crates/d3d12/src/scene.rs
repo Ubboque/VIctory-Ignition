@@ -17,7 +17,9 @@ use windows::Win32::Graphics::Dxgi::{Common::*, DXGI_PRESENT};
 use windows::core::{Interface, PCSTR, s};
 
 type Registry = UnifiedRegistry<D3dBackingProvider>;
+mod stress;
 mod texture;
+pub use stress::{STRESS_VERTEX_STRIDE, StressDraw, StressPipelineBuild, StressStats};
 const WAIT: Duration = Duration::from_secs(10);
 pub const VERTEX_STRIDE: u32 = 24;
 
@@ -93,6 +95,18 @@ pub(crate) fn barrier(
     }
 }
 
+/// Compiles one synthetic pixel shader into bytecode that can be cached and
+/// later turned into a pipeline on the shared stress root signature. This is a
+/// CPU-only helper; it does not create a device or submit GPU work.
+pub fn compile_pixel_shader(source: &str) -> Result<Vec<u8>, DeviceError> {
+    let blob = compile(source, s!("ps_main"), s!("ps_5_1"))?;
+    // SAFETY: the compiler-owned bytecode is valid for GetBufferSize bytes.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
+    Ok(bytes.to_vec())
+}
+
 fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob, DeviceError> {
     let mut code = None;
     let mut diagnostics: Option<ID3DBlob> = None;
@@ -166,7 +180,9 @@ pub struct SceneRenderer {
     in_flight: bool,
     present_sync: u32,
     present_enabled: bool,
+    stress: Option<stress::StressObjects>,
     last_timings: DrawTimings,
+    last_stress: StressStats,
 }
 
 impl Drop for SceneRenderer {
@@ -445,13 +461,53 @@ impl SceneRenderer {
                 in_flight: false,
                 present_sync: 1,
                 present_enabled: true,
+                stress: None,
                 last_timings: DrawTimings::default(),
+                last_stress: StressStats::default(),
             })
         }
     }
 
     pub fn next_serial(&self) -> u64 {
         self.serial + 1
+    }
+
+    /// Creates the multi-object stress path on the same graphics queue, swap
+    /// chain, command allocator/list and registry provider. The existing
+    /// single-object pipeline remains available.
+    pub fn new_stress(
+        device: &ID3D12Device,
+        queue: RealCommandQueue,
+        swap: &SwapChainProbe,
+        source: &str,
+        max_textures: u32,
+    ) -> Result<Self, DeviceError> {
+        let mut renderer = Self::create(device, queue, swap, None, source)?;
+        renderer.stress = Some(stress::StressObjects::new(device, swap, max_textures)?);
+        Ok(renderer)
+    }
+
+    pub fn last_stress(&self) -> StressStats {
+        self.last_stress
+    }
+
+    /// Adds pixel-shader variants to the live stress pipeline set. Each vector
+    /// entry is (compiled ps_5_1 bytecode, alpha-blended pipeline). The caller
+    /// keeps the return-slot mapping and must bound the batch size.
+    pub fn add_stress_pipelines(
+        &mut self,
+        shaders: &[(Vec<u8>, bool)],
+    ) -> Result<StressPipelineBuild, DeviceError> {
+        let device = self
+            .objects
+            .as_ref()
+            .ok_or_else(|| error("live renderer missing"))?
+            .device
+            .clone();
+        self.stress
+            .as_mut()
+            .ok_or_else(|| error("stress path not created"))?
+            .build_variant_pipelines(&device, shaders)
     }
 
     /// Last completed draw's measured bind, command recording, queue/fence
