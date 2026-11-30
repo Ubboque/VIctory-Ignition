@@ -160,9 +160,9 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 ### Phase 9 — rendering and final gate
 
 - **State:** not started in the independent rebuild.
-- The existing core config, gate contract, sync plan, frame loop, and launcher
-  model are present but not connected to a real rendering path or measured gate
-  sample.
+- The existing core config, gate contract, sync plan, frame loop, launcher
+  model, and classified run identity are present but not connected to a real
+  rendering path or measured gate sample.
 - Native 30 FPS / displayed 60 FPS and Project 10GB remain targets, not
   achievements. No FPS, stutter, VRAM, or gameplay measurement is claimed.
 
@@ -321,6 +321,27 @@ Launcher checkpoint validation:
   `phase8-launcher-bench-v1-repeat.log` (SHA-256
   `DAC47688CCE1823E20B22503B9616BD62DCD7F75658F1E25E0B59FBC1E535BDA`).
 
+Run-identity checkpoint validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `98 passed, 0 failed`
+  (`core` 14, `gpu` 16, `memory` 31, `runtime` 37, app 0). Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --bench-run-id` — 1 recorded run and
+  3 repeated runs, `0 failures`. Empty identity: `8` missing fields; explicit
+  identity: `8` unavailable fields, `0` measured fields,
+  `fully_identified=false`. Classification: measured synthetic contract check.
+- Raw evidence: `local-kbm/phase9-run-id-validation-v1.log` (SHA-256
+  `CE5BC4C1390D37FF848ED731A495C8C81636FBC0BED2F56109BCD1EB542E4FF7`),
+  `phase9-run-id-concurrent-stress-v1.log` (SHA-256
+  `EE3F9BCA8722E1DDE98FE48A17627A4189C6C4A9B10EC4C2CF08F5DE8927DD6A`),
+  `phase9-run-id-bench-v1.log` (SHA-256
+  `C8737FC9705723A9F778AFDD9E50625B76574C6E70D76071FC5E71E66D4B896D`), and
+  `phase9-run-id-bench-v1-repeat.log` (SHA-256
+  `F26C8C1A943F31E6096D4897E345DE9BF6315885054D7638B4AAB8595250A33D`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -344,6 +365,9 @@ Launcher checkpoint validation:
   verdict only from a caller-supplied gate sample, with `0` process starts,
   settings writes, or readiness touches. Classification: measured synthetic
   contract check; no launch was authorized or performed.
+- Classified run identity reports `8` missing fields when empty and `8`
+  unavailable fields when explicitly absent, with `0` measured fields.
+  Classification: measured synthetic contract check; no context was invented.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
@@ -359,19 +383,17 @@ Launcher checkpoint validation:
    swap chain. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample: C free `21.00 GB`, D free `684.48 GB`, free physical
-   RAM `6.29 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
+5. Latest resource sample: C free `20.99 GB`, D free `684.46 GB`, free physical
+   RAM `6.30 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
    Classification: measured. Confidence: high.
 
 ## Next steps
 
-1. Continue with the safest independent subsystem work: add a synthetic run
-   identity/telemetry snapshot contract that labels measured, derived,
-   estimated, inferred, and unavailable values without fabricating a gate pass.
+1. The next milestone is real D3D12 device/resource integration, which requires
+   explicit user authorization: a real device, DXGI/D3D12 queries, swap chain,
+   Streamline path, and a measured gate sample. It is not started here.
 2. Keep the pure gate contract fail-closed until real measured samples exist.
-3. Keep adding small validated checkpoints, each with fmt, strict Clippy, full
-   tests, repeated concurrency stress, and a raw benchmark log outside the
-   source tree.
-4. Only approach real D3D12 integration through explicit contracts and
-   synthetic adapters unless the user gives separate authorization for broader
-   system interaction.
+3. Preserve the checkpoint pattern: fmt, strict Clippy, full tests, repeated
+   concurrency stress, and a raw benchmark log outside the source tree.
+4. Do not push, deploy, replace the deployed exe, change settings or readiness,
+   clear caches, or run the game without separate explicit authorization.

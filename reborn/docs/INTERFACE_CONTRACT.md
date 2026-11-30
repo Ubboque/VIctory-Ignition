@@ -135,6 +135,10 @@ redefine ownership in one crate.
 - `SyntheticReady` is not authorization to launch. A missing plan, unavailable
   gate, failed gate, absent synthetic frames, rejected frames, rejected
   settlements, or mode mismatch each block in memory before any external action.
+- `RunIdentity` requires all eight context fields (commit, working tree,
+  executable hash, settings, hardware, driver, workload, gate config). Each
+  `LabeledValue` must carry its own evidence class; `Unavailable` is an explicit
+  absence and never a value, a default, or a pass. No class may be promoted.
 - A run identity must state commit, working tree, executable hash, settings,
   hardware, driver, workload, and gate configuration. Derived, estimated,
   inferred, and measured numbers are labeled separately.

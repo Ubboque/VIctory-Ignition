@@ -8,6 +8,7 @@ use std::time::Instant;
 use victory_reborn_core::ResourceClass;
 use victory_reborn_core::config::Preset;
 use victory_reborn_core::hw::HardwareProfile;
+use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
@@ -428,6 +429,56 @@ pub fn run_frame_loop() {
     assert_eq!(present.rejected_inputs, 0);
     assert_eq!(present.pending_inputs, 0);
     assert_eq!(frames.len(), total_frames as usize);
+}
+
+/// Exercises the classified run-identity contract. The synthetic binary has no
+/// external run context, so every field is explicitly `Unavailable`. No commit,
+/// hash, settings, hardware, driver, workload, or gate config is invented.
+pub fn run_run_identity() {
+    println!("run_id=run-identity-contract-v1");
+    println!("classification=measured-synthetic");
+    println!("scope=in-memory classification contract; no external context read");
+    println!("identity_source=explicitly-unavailable; nothing fabricated");
+
+    let empty = RunIdentity::default();
+    println!(
+        "run_identity_empty missing={} unavailable={} fully_identified=false",
+        empty.missing_fields().len(),
+        empty.unavailable_fields().len()
+    );
+
+    let source = "bench: no external run context";
+    let identity = RunIdentity {
+        commit: Some(LabeledValue::unavailable(source)),
+        working_tree: Some(LabeledValue::unavailable(source)),
+        executable_hash: Some(LabeledValue::unavailable(source)),
+        settings: Some(LabeledValue::unavailable(source)),
+        hardware: Some(LabeledValue::unavailable(source)),
+        driver: Some(LabeledValue::unavailable(source)),
+        workload: Some(LabeledValue::unavailable(source)),
+        gate_config: Some(LabeledValue::unavailable(source)),
+    };
+
+    let counts = identity.class_counts();
+    println!(
+        "run_identity_unavailable missing={} unavailable={} fully_identified=false counts_total={} measured={} derived={} estimated={} inferred={} unavailable={}",
+        identity.missing_fields().len(),
+        identity.unavailable_fields().len(),
+        counts.total(),
+        counts.measured,
+        counts.derived,
+        counts.estimated,
+        counts.inferred,
+        counts.unavailable
+    );
+
+    assert_eq!(empty.missing_fields().len(), 8);
+    assert!(identity.missing_fields().is_empty());
+    assert_eq!(identity.unavailable_fields().len(), 8);
+    assert!(!identity.is_fully_identified());
+    assert_eq!(counts.total(), 8);
+    assert_eq!(counts.unavailable, 8);
+    assert_eq!(counts.measured, 0);
 }
 
 /// Exercises the pure synthetic launcher/handoff model. It consumes an in-process

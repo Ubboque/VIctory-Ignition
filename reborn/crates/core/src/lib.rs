@@ -7,8 +7,11 @@
 pub mod config;
 pub mod hw;
 pub mod id;
+pub mod run_identity;
 pub mod state;
 pub mod telemetry;
+
+pub use run_identity::{ClassCounts, LabeledValue, NumberClass, RunIdentity};
 
 pub use id::{BackingId, Fence, FenceSerial, FrameId, Generation, QueueId, Range64, ResourceId};
 pub use state::{Authority, BackingState, Lifetime, Pressure, ResourceClass, Temperature};

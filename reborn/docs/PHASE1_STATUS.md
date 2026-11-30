@@ -612,3 +612,55 @@ This checkpoint does not create a D3D12 device, start a game process, write
 settings or environment variables, change a readiness marker, replace a deployed
 file, or deploy anything. No gameplay FPS, VRAM, stutter, or readiness result is
 claimed.
+
+## Checkpoint 13 — classified run-identity contract
+
+### Implemented
+
+- `core::run_identity::{NumberClass, LabeledValue, ClassCounts, RunIdentity}`
+  requires eight context fields: commit, working tree, executable hash,
+  settings, hardware, driver, workload, and gate config.
+- Each field is a `LabeledValue` with an explicit `Measured`, `Derived`,
+  `Estimated`, `Inferred`, or `Unavailable` class and a source string. A class
+  cannot be promoted by defaulting; `Unavailable` has no value.
+- `is_fully_identified()` requires all fields present and none unavailable.
+  `missing_fields()`, `unavailable_fields()`, and `class_counts()` report the
+  exact gap instead of fabricating context.
+- `victory-reborn --bench-run-id` reads no external context. The empty identity
+  reports `8` missing fields; the explicit identity reports `8` unavailable
+  fields, `0` measured fields, and `fully_identified=false`.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 98 passed, 0 failed
+  (`core` 14, `gpu` 16, `memory` 31, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-run-id` — 1 recorded run plus
+  3 repeated runs, identical contract counters, 0 failures.
+
+### Measured synthetic results
+
+Run identity is `run-identity-contract-v1`. Raw log:
+`local-kbm/phase9-run-id-validation-v1.log`, SHA-256
+`CE5BC4C1390D37FF848ED731A495C8C81636FBC0BED2F56109BCD1EB542E4FF7`.
+Stress log: `local-kbm/phase9-run-id-concurrent-stress-v1.log`, SHA-256
+`EE3F9BCA8722E1DDE98FE48A17627A4189C6C4A9B10EC4C2CF08F5DE8927DD6A`.
+Bench log: `local-kbm/phase9-run-id-bench-v1.log`, SHA-256
+`C8737FC9705723A9F778AFDD9E50625B76574C6E70D76071FC5E71E66D4B896D`.
+Repeat log: `local-kbm/phase9-run-id-bench-v1-repeat.log`, SHA-256
+`F26C8C1A943F31E6096D4897E345DE9BF6315885054D7638B4AAB8595250A33D`.
+
+- empty identity: `8` missing fields, `0` unavailable fields,
+  `fully_identified=false` — measured in-memory contract check.
+- explicit identity: `8` unavailable fields, counts total `8`, measured `0`,
+  `fully_identified=false` — measured fail-closed check; no context invented.
+- classification counts across 4 identical runs: `0` measured, `0` derived,
+  `0` estimated, `0` inferred, `8` unavailable. This is a synthetic fixture,
+  not a hardware or deployed-run identity.
+
+This checkpoint reads no git state, executable hash, settings, hardware, driver,
+workload, or gate configuration. It does not launch the game or change any
+deployed file.
