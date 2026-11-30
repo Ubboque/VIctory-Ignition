@@ -171,10 +171,11 @@ legacy loader. It does not launch a title; see
 
 `--execution-bench` measures the self-authored two-million-instruction loop. The
 release build measured 15,659,818 instructions/s (63.86 ns/instruction) on this
-machine. That is a CPU-backend probe, not title or gameplay performance; at
-30 Hz it leaves room for roughly 522,000 guest instructions per frame, so the
-interpreter remains a correctness path rather than a sustained-performance
-solution.
+machine; a repeat run measured 16,136,513, so use the observed 15.7–16.1M
+range. That is a CPU-backend probe, not title or gameplay performance; at
+30 Hz it leaves room for roughly 522,000–538,000 guest instructions per frame,
+so the interpreter remains a correctness path rather than a
+sustained-performance solution.
 
 The adapter still needs the authorised D3D12.X capture, title PSO/root-signature
 consumption of translated DXIL, BC3/BC7/array/depth/detiling formats, title

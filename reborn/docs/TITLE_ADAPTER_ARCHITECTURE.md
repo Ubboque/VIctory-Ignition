@@ -2,10 +2,11 @@
 
 This checkpoint adds a title-facing adapter boundary beside the legacy runtime.
 The legacy backend is a **reference only**: Reborn does not link the legacy GPU
-or game runtime, modify it, or create a second set of GPU resources. The one
-legacy library reused is the pure `victory-shader` translator (container/GFX10
-lowering to host DXIL); it owns no device, runtime or title state. No title
-executable or data was opened or launched.
+or game runtime, modify it, or create a second set of GPU resources. Existing
+pure reuse is `victory-shader` (container/GFX10 lowering to host DXIL), the
+pure `victory-pe` parser, and the CP39 adaptations of the console-instruction
+decoder and manifest metadata parser. None owns a device, runtime or title
+state. No title executable or data was opened or launched.
 
 The implemented boundary is `victory-reborn-title-adapter`:
 
@@ -112,7 +113,7 @@ submission, and the zero-state pad did not validate button mapping on hardware.
 | Shader containers | **Reused as a pure library**: `victory-shader` parses DXBC/Xbox extras and lowers GFX10/LLVM to host DXIL | Title-facing result type and validation; host PSO/root binding consumption is still missing |
 | Pipelines/descriptors | Root-parameter types, sampler/resource ranges, PSO/cache concepts | Bindless/tiered heaps, material pipeline layout, title PSO promotion |
 | Queues/fences | Fence ordering and queue-role concepts | Nonblocking COPY admission, bounded in-flight work, unified registry ownership |
-| Loader/build identity | PE preparation, import resolution, build-hash lookup from `victory-loader`/`victory-game`; pure console decoder reused, manifest parser reused | A safe PE32+ loader, symbolic import binding and bounded x86-64 interpreter for generated fixtures; real title execution and build identification remain absent |
+| Loader/build identity | PE preparation, import resolution and build-hash lookup from `victory-loader`/`victory-game`; the pure console decoder and manifest parser are copied/adapted, while loader/import/thread code is Reborn-native | A safe PE32+ loader, symbolic import binding and bounded x86-64 interpreter for generated fixtures; real title execution and build identification remain absent |
 | CPU execution | No reusable interpreter; the legacy loader executes x86-64 natively through Windows APIs | Reused pure console decoder plus a checked interpreter with a bounded branch loop; no native loader, no host execution |
 | Threading/HLE | Raw host `CreateThread`/`WaitForSingleObject` and a raw-pointer HLE registry | A bounded guest scheduler and symbolic HLE dispatcher; unknown/host-required services fail closed |
 | Controller | `victory-hle::modules::gameinput` contains real XInput/keyboard/mouse handling | A small native XInput boundary; no title action mapping or HID/PS5 support |
@@ -121,8 +122,8 @@ submission, and the zero-state pad did not validate button mapping on hardware.
 
 ## Validation
 
-- Workspace: **223 tests passed, 1 ignored** (`cargo test --workspace --all-targets`):
-  6 app, 17 core, 20 d3d12 (1 ignored), 18 gpu, 25 loader, 46 memory,
+- Workspace: **224 tests passed, 1 ignored** (`cargo test --workspace --all-targets`):
+  6 app, 17 core, 20 d3d12 (1 ignored), 18 gpu, 26 loader, 46 memory,
   2 platform, 61 runtime, 28 title-adapter.
 - Execution smoke: 62 guest instructions, seven HLE calls, two guest threads,
   two executable-authored graphics records, exit code 42, and two native

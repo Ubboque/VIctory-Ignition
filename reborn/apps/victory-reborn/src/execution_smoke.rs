@@ -136,7 +136,7 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     println!(
         "execution_memory main_marker={:?} thread_markers={:?} graphic_records=2 class=measured source=guest-stack",
-        report.main_stack_marker, report.thread_stack_markers
+        report.fixture_main_marker, report.fixture_thread_markers
     );
     for (index, command) in report.graphics_commands.iter().enumerate() {
         println!(

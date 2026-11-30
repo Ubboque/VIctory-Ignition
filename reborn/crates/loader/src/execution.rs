@@ -67,8 +67,8 @@ pub struct ExecutionReport {
     pub threads_finished: u32,
     pub main_thread: u32,
     pub active_threads: usize,
-    pub thread_stack_markers: Vec<(u32, u64)>,
-    pub main_stack_marker: Option<u64>,
+    pub fixture_thread_markers: Vec<(u32, u64)>,
+    pub fixture_main_marker: Option<u64>,
     pub console_instructions: u64,
     pub manifest: Option<TitleManifest>,
     pub lifecycle: LifecycleState,
@@ -262,8 +262,10 @@ pub struct GuestMachine {
     graphics: Vec<GraphicsCommand>,
     threads_started: u32,
     threads_finished: u32,
-    thread_stack_markers: Vec<(u32, u64)>,
+    fixture_thread_markers: Vec<(u32, u64)>,
     console_instructions: u64,
+    fixture_main_result: Option<u64>,
+    fixture_thread_result_offset: Option<u64>,
     process_exit: Option<u32>,
 }
 
@@ -288,10 +290,26 @@ impl GuestMachine {
             graphics: Vec::new(),
             threads_started: 1,
             threads_finished: 0,
-            thread_stack_markers: Vec::new(),
+            fixture_thread_markers: Vec::new(),
             console_instructions: 0,
+            fixture_main_result: None,
+            fixture_thread_result_offset: None,
             process_exit: None,
         })
+    }
+
+    /// The generated fixtures write diagnostics into fixed stack slots. The
+    /// slot addresses are configured explicitly here; they are not part of a
+    /// general guest ABI.
+    fn configure_fixture_results(&mut self) {
+        let top = self
+            .runtime
+            .image
+            .stack_base
+            .checked_add(self.runtime.image.stack_size)
+            .map(|top| top & !0xF);
+        self.fixture_main_result = top.map(|top| top.wrapping_sub(0x20));
+        self.fixture_thread_result_offset = Some(0x10);
     }
 
     pub fn runtime(&self) -> &TitleRuntime {
@@ -339,9 +357,9 @@ impl GuestMachine {
             .contexts
             .get(&self.main_thread)
             .expect("main context retained");
-        let main_stack_marker = self
-            .read_u64(main.registers.rsp.wrapping_add(0x20))
-            .ok();
+        let fixture_main_marker = self
+            .fixture_main_result
+            .and_then(|address| self.read_u64(address).ok());
         let (exit_code, halt_reason) = match halt {
             HaltReason::ExitProcess => (self.process_exit.unwrap_or(0), HaltReason::ExitProcess),
             HaltReason::Returned => (main.registers.rax as u32, HaltReason::Returned),
@@ -360,8 +378,8 @@ impl GuestMachine {
             threads_finished: self.threads_finished,
             main_thread: self.main_thread,
             active_threads: self.runtime.scheduler.active_count(),
-            thread_stack_markers: self.thread_stack_markers,
-            main_stack_marker,
+            fixture_thread_markers: self.fixture_thread_markers,
+            fixture_main_marker,
             console_instructions: self.console_instructions,
             manifest: self.runtime.manifest.clone(),
             lifecycle: self.runtime.lifecycle,
@@ -788,7 +806,10 @@ impl GuestMachine {
         let halt = self.run_context(&mut context)?;
         // The fixture's thread writes its result at `entry_rsp - 0x10` before
         // unwinding. Read that bounded slot after return, not a stale RSP.
-        let marker = self.read_u64(context.stack_top.wrapping_sub(0x10)).ok();
+        let marker = self
+            .fixture_thread_result_offset
+            .and_then(|offset| context.stack_top.checked_sub(offset))
+            .and_then(|address| self.read_u64(address).ok());
         self.contexts.insert(id, context);
         self.runtime
             .scheduler
@@ -796,7 +817,7 @@ impl GuestMachine {
             .map_err(ExecutionError::Thread)?;
         self.threads_finished = self.threads_finished.saturating_add(1);
         if let Some(marker) = marker {
-            self.thread_stack_markers.push((id, marker));
+            self.fixture_thread_markers.push((id, marker));
         }
         match halt {
             HaltReason::Returned => Ok(()),
@@ -924,6 +945,15 @@ impl GuestMachine {
         }
         let base = instruction.memory_base();
         let index = instruction.memory_index();
+        let address_bits = if base != Register::None {
+            base.size() * 8
+        } else if index != Register::None {
+            index.size() * 8
+        } else if instruction.memory_displ_size() >= 2 {
+            instruction.memory_displ_size() as usize * 8
+        } else {
+            64
+        };
         let mut address = instruction.memory_displacement64();
         if base != Register::None {
             address = address.wrapping_add(context.registers.get(base)?);
@@ -932,6 +962,9 @@ impl GuestMachine {
             let scale = u64::from(instruction.memory_index_scale());
             address = address
                 .wrapping_add(context.registers.get(index)?.wrapping_mul(scale));
+        }
+        if address_bits < 64 {
+            address &= mask(u64::MAX, address_bits / 8);
         }
         Ok(address)
     }
@@ -1031,7 +1064,9 @@ pub fn load_fixture(data: &[u8], max_steps: u64) -> Result<GuestMachine, Executi
     let mut runtime = TitleRuntime::new(image, 8).map_err(ExecutionError::Thread)?;
     runtime.initialize().map_err(ExecutionError::Thread)?;
     runtime.mark_ready().map_err(ExecutionError::Thread)?;
-    GuestMachine::new(runtime, max_steps)
+    let mut machine = GuestMachine::new(runtime, max_steps)?;
+    machine.configure_fixture_results();
+    Ok(machine)
 }
 
 /// A bounded guest program with a real import table and guest graphics
@@ -1072,10 +1107,10 @@ mod tests {
         assert_eq!(report.graphics_commands[1].texture_slot, 0);
         assert_eq!(report.graphics_commands[1].source_thread, 2);
         assert_eq!(
-            report.main_stack_marker,
+            report.fixture_main_marker,
             Some(0x1122_3344_5566_7788)
         );
-        assert_eq!(report.thread_stack_markers, vec![(2, 0xCAFE)]);
+        assert_eq!(report.fixture_thread_markers, vec![(2, 0xCAFE)]);
         assert_eq!(report.active_threads, 0);
         assert_eq!(report.lifecycle, LifecycleState::Stopped);
     }
@@ -1241,6 +1276,27 @@ mod tests {
         bytes[0x402] = 0x00;
         let report = load_fixture(&bytes, 10).unwrap().run().unwrap();
         assert_eq!(report.halt, HaltReason::Returned);
+    }
+
+    #[test]
+    fn address_size_override_wraps_to_32_bits() {
+        let bytes = [0x67, 0x48, 0x8B, 0x80, 0x00, 0x10, 0x00, 0x00];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE);
+        let instruction = decoder.decode();
+        assert_eq!(instruction.memory_base(), Register::EAX);
+        let machine = load_fixture(&fixture_bytes(), 10).unwrap();
+        let context = CpuContext {
+            id: 1,
+            stack_top: 0,
+            registers: Registers {
+                rax: 0xFFFF_F000,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            machine.effective_address(&context, &instruction).unwrap(),
+            0
+        );
     }
 
     #[test]

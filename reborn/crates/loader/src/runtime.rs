@@ -183,9 +183,9 @@ impl TitleRuntime {
     pub fn initialize(&mut self) -> Result<(), ThreadError> {
         self.expect(LifecycleState::Loaded, "loaded")?;
         self.scheduler.initialize_main()?;
-        // TLS callbacks are validated addresses, not executed here: Reborn has
-        // no CPU interpreter. Recording the count makes the initialization
-        // boundary explicit instead of pretending the callbacks ran.
+        // TLS callbacks are validated addresses; this lifecycle boundary does
+        // not execute them. Recording the count keeps that distinction explicit
+        // instead of pretending callbacks ran outside the guest machine.
         self.tls_callbacks_run = self.image.tls_callbacks.len();
         self.lifecycle = LifecycleState::Initialized;
         Ok(())

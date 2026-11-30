@@ -41,10 +41,12 @@ The loop executes these x86-64 mnemonics through a checked operand layer:
 `call`, `ret`, `nop`, `jmp`, `je`, `jne`.
 
 GPR widths 8/16/32/64 are handled, including the x86-64 rule that a 32-bit GPR
-write clears the upper half. RIP-relative and base/index/scale/displacement
-memory operands are supported. `cmp`/`test`, `inc`/`dec` maintain only the zero
-flag used by `je`/`jne`; carry, sign, overflow and parity flags are not
-modelled. All unsupported encodings fail with
+write clears the upper half. High-byte `AH/BH/CH/DH` are rejected rather than
+aliased to their low bytes. RIP-relative and base/index/scale/displacement
+memory operands are supported; effective addresses are masked to 32 bits when
+an address-size override selects 32-bit base/index registers. `cmp`/`test`,
+`inc`/`dec` maintain only the zero flag used by `je`/`jne`; carry, sign,
+overflow and parity flags are not modelled. All unsupported encodings fail with
 `UnsupportedInstruction { address, mnemonic }`; there are no silent no-op
 fallbacks.
 
@@ -97,9 +99,9 @@ The thread fixture records the R9 parameter (`0xCAFE`) in its exit slot, so the
 report verifies the real Win32 x64 argument order rather than merely counting a
 thread. The main thread has the same sentinel discipline: returning from the
 entry point is a valid executable exit, while `ExitProcess` is a distinct HLE
-exit. The `main_stack_marker` and `thread_stack_markers` fields are fixture
-diagnostics read at the fixture's stack offsets; they are not a general guest
-ABI.
+exit. The `fixture_main_marker` and `fixture_thread_markers` fields are fixture
+diagnostics read from explicit stack slots configured by `load_fixture`; they
+are not a general guest ABI.
 
 ## Graphics records
 
@@ -179,8 +181,10 @@ interpreter_bench_scope=self-authored-loop not-title-not-gameplay
 ```
 
 The debug build measured 2,889,782 instructions/s (346.05 ns/instruction). A
-30 Hz frame budget of 33.3 ms allows roughly 522,000 instructions at the
-release rate; a 60 Hz frame allows roughly 261,000. That is a synthetic upper
+repeat release run measured 16,136,513 instructions/s, so treat the figures as
+a **15.7–16.1M instructions/s range**, not a fixed peak. A 30 Hz frame budget of
+33.3 ms allows roughly 522,000–538,000 instructions at that range; a 60 Hz frame
+allows roughly 261,000–269,000. That is a synthetic upper
 bound with no meaningful guest memory traffic beyond instruction fetch, and it
 is far below what a sustained console workload requires. The current
 interpreter is therefore suitable for **correctness and fixture validation**,
