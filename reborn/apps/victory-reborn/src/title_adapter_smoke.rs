@@ -23,6 +23,7 @@ use victory_reborn_runtime::{
     AudioFormat, AudioFrame, AudioSink, ControllerSource, GuestMemoryMap, NullAudioSink,
     SyntheticController,
 };
+use victory_reborn_loader::GraphicsCommand;
 use victory_reborn_title_adapter::{
     AdapterError, BufferUsage, CommandTranslator, GuestRange, ResourceTable, TitleBufferDesc,
     TitleCommand, TitleDraw, TitleFormat, TitleResourceDesc, TitleResourceId, TitleResourceState,
@@ -32,6 +33,19 @@ use victory_reborn_title_adapter::{
 
 type Registry = UnifiedRegistry<D3dBackingProvider>;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Guest-driven draw shader. Unlike the native colour-only scene shader, this
+/// samples the bound SRV so a guest texture-slot change is visible in readback.
+const GUEST_SHADER: &str = r#"
+struct Input { float2 position : POSITION; float4 color : COLOR; };
+struct Varying { float4 position : SV_Position; float4 color : COLOR; };
+Varying vs_main(Input v) { Varying o; o.position = float4(v.position, 0, 1); o.color = v.color; return o; }
+Texture2D tex : register(t0);
+SamplerState samp : register(s0);
+float4 ps_main(Varying v) : SV_Target {
+    return tex.Sample(samp, v.position.xy / float2(1920, 1080)) * v.color;
+}
+"#;
 
 const VERTEX_ID: TitleResourceId = TitleResourceId::new(1);
 const INDEX_ID: TitleResourceId = TitleResourceId::new(2);
@@ -117,6 +131,18 @@ fn bc1_mips() -> Vec<Vec<u8>> {
                 bytes.extend_from_slice(&0u16.to_le_bytes());
                 bytes.extend_from_slice(&[0; 4]);
             }
+        }
+        mips.push(bytes);
+    }
+    mips
+}
+
+fn texture_mips_solid(rgb: [u8; 3]) -> Vec<Vec<u8>> {
+    let mut mips = Vec::new();
+    for size in [8u32, 4, 2, 1] {
+        let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+        for _ in 0..size * size {
+            bytes.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
         }
         mips.push(bytes);
     }
@@ -773,19 +799,20 @@ pub fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Executes the first executable-authored draw command through the same
-/// native stress renderer and readback path used by the adapter smoke. The
-/// tint/index count come from guest memory; the resources are the bounded
-/// generated triangle fixture, not title assets.
-pub(crate) fn render_guest_draw(
-    tint: [f32; 4],
-    index_count: u32,
-) -> Result<victory_reborn_d3d12::scene::StressStats> {
-    if index_count != INDEX_COUNT {
-        return fail("executable draw must index the generated triangle");
+/// Executes every executable-authored draw record through one native renderer
+/// and readback path. The guest record selects slot, index count, tint and
+/// source thread; the generated triangle geometry and two generated textures
+/// are only the bounded fixture resources. There is no manual draw replay: a
+/// command's slot is the renderer's actual SRV slot, and the sampling shader
+/// makes that selection visible in readback.
+pub(crate) fn render_guest_commands(
+    commands: &[GraphicsCommand],
+) -> Result<Vec<victory_reborn_d3d12::scene::StressStats>> {
+    if commands.is_empty() || commands.len() > 2 {
+        return fail("guest renderer accepts one or two authored commands");
     }
     let (vertices, indices) = geometry();
-    let mips = texture_mips();
+    let mips = [texture_mips(), texture_mips_solid([32, 96, 255])];
     let shape = Texture2d {
         width: 8,
         height: 8,
@@ -798,7 +825,7 @@ pub(crate) fn render_guest_draw(
     let window = create_probe_window(width, height)?;
     let queue = create_command_queue(&device.device, QueueKind::Graphics)?;
     let swap = create_swap_chain(&window, &queue, width, height, 2)?;
-    let mut renderer = SceneRenderer::new_stress(&device.device, queue, &swap, SHADER, 2)?;
+    let mut renderer = SceneRenderer::new_stress(&device.device, queue, &swap, GUEST_SHADER, 2)?;
     renderer.set_present_sync(1)?;
     renderer.set_present_enabled(true);
     let registry = UnifiedRegistry::new(8, D3dBackingProvider::new(&device.device));
@@ -813,51 +840,68 @@ pub(crate) fn render_guest_draw(
         Range64::new(0, indices.len() as u64),
         ResourceClass::Buffer,
     )?;
-    let texture = registry.declare_texture_with_id(ResourceId::new(9_003), shape)?;
-    let frame = FrameId::new(1);
-    let requests = vec![
-        TransferRequest {
-            handle: vertex,
-            frame,
-            mip: None,
-            bytes: vertices,
-        },
-        TransferRequest {
-            handle: index,
-            frame,
-            mip: None,
-            bytes: indices,
-        },
+    let textures = [
+        registry.declare_texture_with_id(ResourceId::new(9_003), shape)?,
+        registry.declare_texture_with_id(ResourceId::new(9_004), shape)?,
     ];
-    upload_batch(&mut transfers, &registry, requests)?;
+    let frame = FrameId::new(1);
+    upload_batch(
+        &mut transfers,
+        &registry,
+        vec![
+            TransferRequest {
+                handle: vertex,
+                frame,
+                mip: None,
+                bytes: vertices,
+            },
+            TransferRequest {
+                handle: index,
+                frame,
+                mip: None,
+                bytes: indices,
+            },
+        ],
+    )?;
     // One immutable texture subresource per batch: COPY transfer claims are
     // exclusive per physical owner even when the mips share a resource.
-    for (mip, bytes) in mips.into_iter().enumerate() {
-        upload_batch(
-            &mut transfers,
-            &registry,
-            vec![TransferRequest {
-                handle: texture,
-                frame,
-                mip: Some(mip as u32),
-                bytes,
-            }],
-        )?;
+    for (texture, mips) in textures.iter().copied().zip(mips) {
+        for (mip, bytes) in mips.into_iter().enumerate() {
+            upload_batch(
+                &mut transfers,
+                &registry,
+                vec![TransferRequest {
+                    handle: texture,
+                    frame,
+                    mip: Some(mip as u32),
+                    bytes,
+                }],
+            )?;
+        }
     }
-    let draw = StressDraw {
-        vertex,
-        index,
-        texture,
-        texture_slot: 0,
-        first_mip: 0,
-        index_count,
-        mvp: identity(),
-        tint,
-        transparent: false,
-        pipeline: 0,
-    };
-    renderer.draw_stress(&registry, &swap, &[draw], None)?;
-    let stats = renderer.last_stress();
+    let mut stats = Vec::with_capacity(commands.len());
+    for command in commands {
+        if command.index_count != INDEX_COUNT {
+            return fail("executable draw must index the generated triangle");
+        }
+        let texture = *textures
+            .get(command.texture_slot as usize)
+            .ok_or("guest draw selected an absent texture slot")?;
+        let draw = StressDraw {
+            vertex,
+            index,
+            texture,
+            texture_slot: command.texture_slot,
+            first_mip: 0,
+            index_count: command.index_count,
+            mvp: identity(),
+            tint: command.tint,
+            transparent: false,
+            pipeline: 0,
+        };
+        renderer.draw_stress(&registry, &swap, &[draw], None)?;
+        stats.push(renderer.last_stress());
+    }
     transfers.drain(&registry)?;
     Ok(stats)
 }

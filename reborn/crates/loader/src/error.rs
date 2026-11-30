@@ -153,7 +153,6 @@ pub enum ExecutionError {
     AddressOverflow,
     InvalidThreadHandle(u64),
     UnknownGuestThread(u32),
-    ThreadReturnedAsProcess(u32),
     ThreadRequestedProcessExit(u32),
     InvalidGraphicsCount(u64),
     InvalidGraphicsCommand {
@@ -196,9 +195,6 @@ impl core::fmt::Display for ExecutionError {
                 write!(f, "invalid guest thread handle {handle:#x}")
             }
             Self::UnknownGuestThread(id) => write!(f, "unknown guest thread {id}"),
-            Self::ThreadReturnedAsProcess(id) => {
-                write!(f, "main thread {id} returned a thread status")
-            }
             Self::ThreadRequestedProcessExit(id) => {
                 write!(f, "guest thread {id} requested process exit")
             }

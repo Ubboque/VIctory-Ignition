@@ -29,6 +29,13 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|arg| arg == "--execution-bench") {
+        if let Err(error) = execution_smoke::bench() {
+            eprintln!("interpreter_bench_result=failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|arg| arg == "--execution-smoke") {
         if let Err(error) = execution_smoke::run(&args) {
             eprintln!("execution_result=failed error={error}");

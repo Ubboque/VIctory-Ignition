@@ -123,6 +123,32 @@ impl GuestMemoryMap {
         Err(GuestMemoryError::OutOfRange { address, length })
     }
 
+    /// Returns the longest contiguous prefix up to `max` bytes. This keeps
+    /// instruction fetch to one region lookup without requiring a full
+    /// decoder-sized read at the end of a mapping.
+    pub fn read_prefix(
+        &self,
+        address: u64,
+        max: usize,
+    ) -> Result<&[u8], GuestMemoryError> {
+        if max == 0 {
+            return Err(GuestMemoryError::EmptyRead);
+        }
+        let (region, offset) = self.region(address).ok_or(GuestMemoryError::OutOfRange {
+            address,
+            length: max as u64,
+        })?;
+        let start = offset as usize;
+        let end = start.saturating_add(max).min(region.bytes.len());
+        if end == start {
+            return Err(GuestMemoryError::StraddlesRegion {
+                address,
+                length: max as u64,
+            });
+        }
+        Ok(&region.bytes[start..end])
+    }
+
     fn region(&self, address: u64) -> Option<(&Region, u64)> {
         let (start, region) = self.regions.range(..=address).next_back()?;
         let offset = address.checked_sub(*start)?;
@@ -183,6 +209,8 @@ mod tests {
         assert!(map.write(0x1006, &[1, 2, 3, 4]).is_err());
         assert!(map.write(0x2000, &[1]).is_err());
         assert!(map.write(0x1000, &[]).is_err());
+        assert_eq!(map.read_prefix(0x1006, 16).unwrap(), &[0, 0]);
+        assert!(map.read_prefix(0x2000, 1).is_err());
     }
 
     #[test]

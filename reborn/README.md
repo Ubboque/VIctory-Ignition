@@ -105,6 +105,30 @@ path is DWM-paced near 30 Hz; 60 FPS output and frame generation are not
 claimed. See [CP34](docs/CP34_STRESS_BENCHMARK.md) and
 [the memory report](../memory-investigation/reborn-cp34.md).
 
+## Current checkpoint: CP39 legacy compatibility integration
+
+CP39 audits the legacy loader/HLE for reusable compatibility code instead of
+rebuilding every interface blindly. The portable pieces reused are the pure
+console-only Zen 2 instruction decoder (`console_insn_decode.rs`) and the pure
+title manifest metadata parser (`victory-hle/runtime.rs`). Both live under
+`crates/loader/src/legacy_compat/` with provenance comments. The legacy native
+loader (`LoadLibrary`/host execution), TLS rewriting, raw-pointer HLE registry
+and GPU backend are deliberately not linked.
+
+The interpreter now runs console-only instructions (`clzero`, `rdpid`, `rdpru`
+and related forms), supports a bounded `inc`/`dec`/`cmp`/`test`/`jmp`/`je`/`jne`
+zero-flag path, fetches instructions with one bounded region lookup, and keeps
+all guest memory and GPU ownership behind Reborn's existing boundaries. A
+generated console fixture validates the decoder; the main generated PE32+
+fixture now runs 62 instructions, two guest threads, seven symbolic HLE calls
+and two guest-selected texture slots. CP38 remains available as the
+`cp38-checkpoint` rollback point.
+
+The legacy audit and measured interpreter limits are documented in
+[LEGACY_REUSE_AUDIT.md](docs/LEGACY_REUSE_AUDIT.md). In short, release throughput
+was 16,151,869 instructions/s on a self-authored two-million-instruction loop;
+that is a correctness harness, not sustained title performance.
+
 ## Runtime integration fixture
 
 `--runtime-smoke` drives a guarded runtime path rather than the stress-only
@@ -136,14 +160,25 @@ generated resources, does not link the legacy GPU/game backend, and does not
 launch any title.
 
 `--execution-smoke` runs a self-authored PE32+ program through the safe x86-64
-interpreter: 60 guest instructions, seven IAT HLE traps, two guest threads,
-stack memory writes, two guest graphics records, a native GPU readback and an
-exit status of 42. It does not launch a title; see
-[the execution backend](docs/EXECUTION_BACKEND.md).
+interpreter: 62 guest instructions, seven IAT HLE traps, two guest threads,
+stack memory writes, two guest graphics records, native GPU readbacks and an
+exit status of 42. The two guest-selected texture slots produce distinct
+whole-frame fingerprints with identical tint. A separate console fixture
+executes `clzero`, `rdpid` and `rdpru` through the decoder adapted from the
+legacy loader. It does not launch a title; see
+[the execution backend](docs/EXECUTION_BACKEND.md) and the
+[legacy reuse audit](docs/LEGACY_REUSE_AUDIT.md).
+
+`--execution-bench` measures the self-authored two-million-instruction loop. The
+release build measured 16,151,869 instructions/s (61.91 ns/instruction) on this
+machine. That is a CPU-backend probe, not title or gameplay performance; at
+30 Hz it leaves room for roughly 538,000 guest instructions per frame, so the
+interpreter remains a correctness path rather than a sustained-performance
+solution.
 
 The adapter still needs the authorised D3D12.X capture, title PSO/root-signature
 consumption of translated DXIL, BC3/BC7/array/depth/detiling formats, title
-real title loader/menu integration and title audio/controller wiring. The
+loader/menu integration and title audio/controller wiring. The
 generated-executable execution backend exists, but title compatibility is not
 claimed. See [the adapter architecture](docs/TITLE_ADAPTER_ARCHITECTURE.md),
 [execution backend](docs/EXECUTION_BACKEND.md) and [runtime

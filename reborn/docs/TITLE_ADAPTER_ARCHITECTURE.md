@@ -112,20 +112,24 @@ submission, and the zero-state pad did not validate button mapping on hardware.
 | Shader containers | **Reused as a pure library**: `victory-shader` parses DXBC/Xbox extras and lowers GFX10/LLVM to host DXIL | Title-facing result type and validation; host PSO/root binding consumption is still missing |
 | Pipelines/descriptors | Root-parameter types, sampler/resource ranges, PSO/cache concepts | Bindless/tiered heaps, material pipeline layout, title PSO promotion |
 | Queues/fences | Fence ordering and queue-role concepts | Nonblocking COPY admission, bounded in-flight work, unified registry ownership |
-| Loader/build identity | PE preparation, import resolution, build-hash lookup from `victory-loader`/`victory-game` | A safe PE32+ loader and bounded x86-64 interpreter for generated fixtures; real title execution and build identification remain absent |
+| Loader/build identity | PE preparation, import resolution, build-hash lookup from `victory-loader`/`victory-game`; pure console decoder reused, manifest parser reused | A safe PE32+ loader, symbolic import binding and bounded x86-64 interpreter for generated fixtures; real title execution and build identification remain absent |
+| CPU execution | No reusable interpreter; the legacy loader executes x86-64 natively through Windows APIs | Reused pure console decoder plus a checked interpreter with a bounded branch loop; no native loader, no host execution |
+| Threading/HLE | Raw host `CreateThread`/`WaitForSingleObject` and a raw-pointer HLE registry | A bounded guest scheduler and symbolic HLE dispatcher; unknown/host-required services fail closed |
 | Controller | `victory-hle::modules::gameinput` contains real XInput/keyboard/mouse handling | A small native XInput boundary; no title action mapping or HID/PS5 support |
 | Audio | `victory-hle::modules::audio` contains substantial WASAPI/audio-coprocessor work | A native winmm output sink; no title mixer/sample clock |
 | Presentation | Native swap-chain and fence/present ordering | Title presentation policy, HDR/frame-generation pairing and displayed-60 validation |
 
 ## Validation
 
-- Workspace: **211 tests passed, 1 ignored** (`cargo test --workspace --all-targets`):
-  6 app, 17 core, 20 d3d12 (1 ignored), 18 gpu, 13 loader, 46 memory,
+- Workspace: **216 tests passed, 1 ignored** (`cargo test --workspace --all-targets`):
+  6 app, 17 core, 20 d3d12 (1 ignored), 18 gpu, 18 loader, 46 memory,
   2 platform, 61 runtime, 28 title-adapter.
-- Execution smoke: 60 guest instructions, seven HLE calls, two guest threads,
-  two executable-authored graphics records, exit code 42, and a native
-  readback with 16,320 non-black pixels. See
-  [execution backend](EXECUTION_BACKEND.md).
+- Execution smoke: 62 guest instructions, seven HLE calls, two guest threads,
+  two executable-authored graphics records, exit code 42, and two native
+  readbacks with 16,320 non-black pixels each. The guest-selected slots 1 and 0
+  produce distinct whole-frame fingerprints (73 versus 185 unique colours) at
+  identical tint. See [execution backend](EXECUTION_BACKEND.md) and the
+  [legacy reuse audit](LEGACY_REUSE_AUDIT.md).
 - Adapter tests cover format gating, exact uploads, DXBC bounds/overlap,
   command state, full mip readiness, index capacity, batch/barrier validation,
   generation reuse and synthetic console translation.
@@ -156,7 +160,8 @@ submission, and the zero-state pad did not validate button mapping on hardware.
   DWM-limited near 30 Hz.
 
 Raw logs: `D:/VIctory-Reborn-evidence/2026-11-30-runtime/title-adapter-smoke.log`,
-`execution-smoke.log` and `runtime-1080p-30fps-3000-final.log`.
+`execution-smoke-compat.log`, `execution-smoke.log` and
+`runtime-1080p-30fps-3000-final.log`.
 
 ## What remains before an authorised title-screen smoke test
 
@@ -172,8 +177,8 @@ Raw logs: `D:/VIctory-Reborn-evidence/2026-11-30-runtime/title-adapter-smoke.log
 5. A title pipeline builder that consumes translated DXIL and maps root
    signatures/descriptors to Reborn's bindless material path.
 6. A title loader/HLE integration path and startup/menu presentation. The
-   generated-executable instruction backend is implemented, but it has no
-   flags/branches, SIMD, exceptions or real title image path yet.
+   generated-executable instruction backend has bounded flags/branches, but it
+   has no general SIMD, exceptions or real title image path yet.
 7. Real title controller mapping and audio mixing/clock synchronization; native
    device boundaries exist but are not wired into a title session.
 8. Frame-generation pairing (colour, depth, motion vectors, history) and

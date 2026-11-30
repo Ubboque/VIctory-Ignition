@@ -78,6 +78,12 @@ impl LoadedImage {
             .map_err(LoadError::Guest)
     }
 
+    pub fn read_prefix(&self, address: u64, max: usize) -> Result<&[u8], LoadError> {
+        self.guest
+            .read_prefix(address, max)
+            .map_err(LoadError::Guest)
+    }
+
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), LoadError> {
         self.guest
             .write(address, bytes)

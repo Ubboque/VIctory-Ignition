@@ -16,6 +16,7 @@ mod error;
 mod execution;
 mod hle;
 mod image;
+mod legacy_compat;
 mod runtime;
 
 pub mod fixture;
@@ -23,11 +24,14 @@ pub mod fixture;
 pub use error::{ExecutionError, LoadError, ThreadError};
 pub use execution::{
     DEFAULT_MAX_STEPS, ExecutionReport, EXIT_SENTINEL, GRAPHICS_COMMAND_BYTES, GRAPHICS_OPCODE_DRAW,
-    GraphicsCommand, GuestMachine, HaltReason, MAX_GRAPHICS_COMMANDS_PER_CALL, Registers,
+    GraphicsCommand, GuestMachine, HaltReason, MAX_GRAPHICS_COMMANDS_PER_CALL,
     fixture_bytes as execution_fixture_bytes, load_fixture,
 };
 pub use hle::{CatalogResolver, HleCatalog, HleDispatcher, HleFunction, HleId};
 pub use image::{
     HLE_BINDING_TAG, ImportBinding, ImportResolver, LoadConfig, LoadedImage, ResolvedImport, load,
 };
+pub use fixture::{console_fixture_bytes, loop_fixture_bytes};
+pub use legacy_compat::console_insn::{ConsoleOnly as LegacyConsoleInstruction, decode as decode_legacy_console_instruction};
+pub use legacy_compat::manifest::TitleManifest;
 pub use runtime::{GuestScheduler, GuestThread, LifecycleState, ThreadState, TitleRuntime};

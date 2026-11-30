@@ -17,10 +17,11 @@ use std::collections::BTreeMap;
 use iced_x86::{
     Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
 };
-use victory_reborn_core::QueueId;
-
 use crate::error::{ExecutionError, ThreadError};
 use crate::hle::{HleFunction, HleId};
+use crate::legacy_compat::console_insn::{
+    ConsoleOnly, decode as decode_console, extrq as legacy_extrq, insertq as legacy_insertq,
+};
 use crate::image::{HLE_BINDING_TAG, LoadConfig, load};
 use crate::runtime::{LifecycleState, ThreadState, TitleRuntime};
 use crate::hle::{CatalogResolver, HleCatalog};
@@ -53,8 +54,6 @@ pub enum HaltReason {
     Returned,
     /// The executable called the supported `ExitProcess` HLE boundary.
     ExitProcess,
-    /// A guest thread returned; the process has not necessarily stopped.
-    ThreadReturned(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -69,9 +68,9 @@ pub struct ExecutionReport {
     pub active_threads: usize,
     pub thread_stack_markers: Vec<(u32, u64)>,
     pub main_stack_marker: Option<u64>,
+    pub console_instructions: u64,
     pub lifecycle: LifecycleState,
     pub halt: HaltReason,
-    pub graphics_queue: QueueId,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -93,7 +92,8 @@ pub struct Registers {
     pub r14: u64,
     pub r15: u64,
     pub rip: u64,
-    pub rflags: u64,
+    pub xmm: [u128; 16],
+    zero_flag: bool,
 }
 
 impl Registers {
@@ -141,6 +141,42 @@ impl Registers {
             _ => self.r15,
         };
         Ok(mask(value, register.size()))
+    }
+
+    /// Legacy decoder register order: rax, rcx, rdx, rbx, rsp, rbp, rsi,
+    /// rdi, r8..r15.
+    fn get_by_index(&self, index: u8) -> Result<u64, ExecutionError> {
+        let register = Self::indexed_register(index)
+            .ok_or(ExecutionError::UnsupportedRegister(u32::from(index)))?;
+        self.get(register)
+    }
+
+    fn set_by_index(&mut self, index: u8, value: u64) -> Result<(), ExecutionError> {
+        let register = Self::indexed_register(index)
+            .ok_or(ExecutionError::UnsupportedRegister(u32::from(index)))?;
+        self.set(register, value)
+    }
+
+    fn indexed_register(index: u8) -> Option<Register> {
+        Some(match index {
+            0 => Register::RAX,
+            1 => Register::RCX,
+            2 => Register::RDX,
+            3 => Register::RBX,
+            4 => Register::RSP,
+            5 => Register::RBP,
+            6 => Register::RSI,
+            7 => Register::RDI,
+            8 => Register::R8,
+            9 => Register::R9,
+            10 => Register::R10,
+            11 => Register::R11,
+            12 => Register::R12,
+            13 => Register::R13,
+            14 => Register::R14,
+            15 => Register::R15,
+            _ => return None,
+        })
     }
 
     fn set(&mut self, register: Register, value: u64) -> Result<(), ExecutionError> {
@@ -212,6 +248,7 @@ pub struct GuestMachine {
     threads_started: u32,
     threads_finished: u32,
     thread_stack_markers: Vec<(u32, u64)>,
+    console_instructions: u64,
     process_exit: Option<u32>,
 }
 
@@ -237,6 +274,7 @@ impl GuestMachine {
             threads_started: 1,
             threads_finished: 0,
             thread_stack_markers: Vec::new(),
+            console_instructions: 0,
             process_exit: None,
         })
     }
@@ -278,9 +316,6 @@ impl GuestMachine {
         let (exit_code, halt_reason) = match halt {
             HaltReason::ExitProcess => (self.process_exit.unwrap_or(0), HaltReason::ExitProcess),
             HaltReason::Returned => (main.registers.rax as u32, HaltReason::Returned),
-            HaltReason::ThreadReturned(id) => {
-                return Err(ExecutionError::ThreadReturnedAsProcess(id));
-            }
         };
         self.runtime.stop().map_err(ExecutionError::Thread)?;
         self.runtime
@@ -298,11 +333,9 @@ impl GuestMachine {
             active_threads: self.runtime.scheduler.active_count(),
             thread_stack_markers: self.thread_stack_markers,
             main_stack_marker,
+            console_instructions: self.console_instructions,
             lifecycle: self.runtime.lifecycle,
             halt: halt_reason,
-            // Guest graphics records are submitted to Reborn's independent
-            // graphics queue; the interpreter never owns GPU objects.
-            graphics_queue: QueueId::GRAPHICS,
         })
     }
 
@@ -322,15 +355,32 @@ impl GuestMachine {
     }
 
     fn step(&mut self, context: &mut CpuContext) -> Result<Option<HaltReason>, ExecutionError> {
-        let mut bytes = [0u8; 15];
-        let read = self
+        // Fetch only mapped bytes in one region lookup. A short instruction at
+        // the end of a code region must decode (or fail as invalid), not fail
+        // a fixed 15-byte read.
+        let prefix = self
             .runtime
             .image
-            .read(context.registers.rip, bytes.len())
-            .map_err(ExecutionError::Load)?;
-        bytes.copy_from_slice(read);
+            .read_prefix(context.registers.rip, 15)
+            .map_err(|_| ExecutionError::InvalidInstruction {
+                address: context.registers.rip,
+            })?;
+        let mut bytes = [0u8; 15];
+        bytes[..prefix.len()].copy_from_slice(prefix);
+        let bytes = &bytes[..prefix.len()];
+        // Reused legacy decoder: console-only Zen 2 patterns are interpreted
+        // here instead of being treated as illegal instructions.
+        if let Some((console, length)) = decode_console(bytes) {
+            let current = context.registers.rip;
+            context.registers.rip = current
+                .checked_add(length as u64)
+                .ok_or(ExecutionError::AddressOverflow)?;
+            self.execute_console(context, console, current)?;
+            self.console_instructions = self.console_instructions.saturating_add(1);
+            return Ok(None);
+        }
         let mut decoder =
-            Decoder::with_ip(64, &bytes, context.registers.rip, DecoderOptions::NONE);
+            Decoder::with_ip(64, bytes, context.registers.rip, DecoderOptions::NONE);
         let instruction = decoder.decode();
         let current = context.registers.rip;
         if instruction.is_invalid() {
@@ -372,6 +422,7 @@ impl GuestMachine {
                 } else {
                     left.wrapping_add(right)
                 };
+                context.registers.zero_flag = value == 0;
                 self.write_operand(context, &instruction, 0, size, value)?;
             }
             Mnemonic::Xor => {
@@ -383,7 +434,53 @@ impl GuestMachine {
                     })?;
                 let left = self.read_operand(context, &instruction, 0, size)?;
                 let right = self.read_operand(context, &instruction, 1, size)?;
-                self.write_operand(context, &instruction, 0, size, left ^ right)?;
+                let value = left ^ right;
+                context.registers.zero_flag = value == 0;
+                self.write_operand(context, &instruction, 0, size, value)?;
+            }
+            Mnemonic::Dec | Mnemonic::Inc => {
+                let size = self
+                    .operand_size(&instruction, 0)
+                    .ok_or(ExecutionError::UnsupportedInstruction {
+                        address: current,
+                        mnemonic: format!("{mnemonic:?}"),
+                    })?;
+                let value = self.read_operand(context, &instruction, 0, size)?;
+                let value = if mnemonic == Mnemonic::Dec {
+                    value.wrapping_sub(1)
+                } else {
+                    value.wrapping_add(1)
+                };
+                context.registers.zero_flag = value == 0;
+                self.write_operand(context, &instruction, 0, size, value)?;
+            }
+            Mnemonic::Cmp | Mnemonic::Test => {
+                let size = self
+                    .operand_size(&instruction, 0)
+                    .ok_or(ExecutionError::UnsupportedInstruction {
+                        address: current,
+                        mnemonic: format!("{mnemonic:?}"),
+                    })?;
+                let left = self.read_operand(context, &instruction, 0, size)?;
+                let right = self.read_operand(context, &instruction, 1, size)?;
+                context.registers.zero_flag = if mnemonic == Mnemonic::Cmp {
+                    left == right
+                } else {
+                    left & right == 0
+                };
+            }
+            Mnemonic::Jmp => {
+                context.registers.rip = instruction.near_branch64();
+            }
+            Mnemonic::Jne => {
+                if !context.registers.zero_flag {
+                    context.registers.rip = instruction.near_branch64();
+                }
+            }
+            Mnemonic::Je => {
+                if context.registers.zero_flag {
+                    context.registers.rip = instruction.near_branch64();
+                }
             }
             Mnemonic::Push => {
                 let value = self.read_operand(context, &instruction, 0, 8)?;
@@ -420,6 +517,12 @@ impl GuestMachine {
             Mnemonic::Ret => {
                 let target = self.read_u64(context.registers.rsp)?;
                 context.registers.rsp = context.registers.rsp.wrapping_add(8);
+                if instruction.op_count() > 0 && instruction.op0_kind() == OpKind::Immediate16 {
+                    context.registers.rsp = context
+                        .registers
+                        .rsp
+                        .wrapping_add(u64::from(instruction.immediate16()));
+                }
                 if target == EXIT_SENTINEL {
                     return Ok(Some(HaltReason::Returned));
                 }
@@ -433,6 +536,95 @@ impl GuestMachine {
             }
         }
         Ok(None)
+    }
+
+    fn execute_console(
+        &mut self,
+        context: &mut CpuContext,
+        instruction: ConsoleOnly,
+        address: u64,
+    ) -> Result<(), ExecutionError> {
+        match instruction {
+            ConsoleOnly::Clwb | ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {}
+            ConsoleOnly::Clzero => {
+                self.zero_cache_line(context.registers.rax)?;
+            }
+            ConsoleOnly::ClzeroLoop { end_reg } => {
+                let start = context.registers.rax;
+                let end = context.registers.get_by_index(end_reg)?;
+                if end <= start {
+                    return Err(ExecutionError::InvalidInstruction { address });
+                }
+                if end - start > 1 << 20 {
+                    return Err(ExecutionError::UnsupportedInstruction {
+                        address,
+                        mnemonic: "clzero-loop-span".into(),
+                    });
+                }
+                let mut line = start;
+                while line < end {
+                    self.zero_cache_line(line)?;
+                    line = line.wrapping_add(64);
+                }
+                context.registers.rax = end;
+            }
+            ConsoleOnly::Rdpru => {
+                // A monotonic instruction-count performance counter. EDX:EAX.
+                context.registers.rax = self.steps;
+                context.registers.rdx = 0;
+            }
+            ConsoleOnly::Rdpid(register) => {
+                context.registers.set_by_index(register, 0)?;
+            }
+            ConsoleOnly::Extrq { dst, src, len, idx } => {
+                let dst = usize::from(dst);
+                let (len, idx) = match src {
+                    Some(src) => {
+                        let value = context.registers.xmm[usize::from(src)] as u64;
+                        ((value & 0x3F) as u8, ((value >> 8) & 0x3F) as u8)
+                    }
+                    None => (len, idx),
+                };
+                let value = legacy_extrq(context.registers.xmm[dst] as u64, len, idx);
+                context.registers.xmm[dst] = u128::from(value);
+            }
+            ConsoleOnly::Insertq {
+                dst,
+                src,
+                reg,
+                len,
+                idx,
+            } => {
+                let dst = usize::from(dst);
+                let src = usize::from(src);
+                let source = context.registers.xmm[src];
+                let (len, idx) = if reg {
+                    let high = (source >> 64) as u64;
+                    ((high & 0x3F) as u8, ((high >> 8) & 0x3F) as u8)
+                } else {
+                    (len, idx)
+                };
+                let value = legacy_insertq(
+                    context.registers.xmm[dst] as u64,
+                    source as u64,
+                    len,
+                    idx,
+                );
+                context.registers.xmm[dst] =
+                    (context.registers.xmm[dst] & !u128::from(u64::MAX)) | u128::from(value);
+            }
+            ConsoleOnly::Ud2 => {
+                return Err(ExecutionError::InvalidInstruction { address });
+            }
+        }
+        Ok(())
+    }
+
+    fn zero_cache_line(&mut self, address: u64) -> Result<(), ExecutionError> {
+        self.runtime
+            .image
+            .write(address, &[0u8; 64])
+            .map_err(ExecutionError::Load)
     }
 
     fn dispatch_hle(
@@ -452,8 +644,11 @@ impl GuestMachine {
         ];
         match function {
             HleFunction::CreateThread => {
-                let entry = args[0];
-                let argument = args[1];
+                // Win32 x64: RCX security attributes, RDX stack size, R8 start
+                // address, R9 parameter. This synthetic HLE service keeps that
+                // argument order so the fixture exercises the real ABI shape.
+                let entry = args[2];
+                let argument = args[3];
                 let (base, size) = self
                     .runtime
                     .image
@@ -525,12 +720,14 @@ impl GuestMachine {
     }
 
     fn run_thread(&mut self, id: u32) -> Result<(), ExecutionError> {
+        if self.runtime.scheduler.state(id) == Some(ThreadState::Exited) {
+            // Wait handles are idempotent. Keep the exited context available
+            // so a second wait reports success instead of UnknownGuestThread.
+            return Ok(());
+        }
         let Some(mut context) = self.contexts.remove(&id) else {
             return Err(ExecutionError::UnknownGuestThread(id));
         };
-        if self.runtime.scheduler.state(id) == Some(ThreadState::Exited) {
-            return Ok(());
-        }
         self.runtime
             .scheduler
             .activate(id)
@@ -549,7 +746,7 @@ impl GuestMachine {
             self.thread_stack_markers.push((id, marker));
         }
         match halt {
-            HaltReason::Returned | HaltReason::ThreadReturned(_) => Ok(()),
+            HaltReason::Returned => Ok(()),
             HaltReason::ExitProcess => {
                 Err(ExecutionError::ThreadRequestedProcessExit(id))
             }
@@ -759,6 +956,7 @@ fn parse_graphics_command(
         || command.texture_slot > 15
         || command.index_count == 0
         || command.index_count > 64
+        || command.flags != 0
         || command.tint.iter().any(|value| !value.is_finite())
     {
         return Err(ExecutionError::InvalidGraphicsCommand {
@@ -818,7 +1016,7 @@ mod tests {
         assert_eq!(report.graphics_commands.len(), 2);
         assert_eq!(report.graphics_commands[0].texture_slot, 1);
         assert_eq!(report.graphics_commands[0].tint[0], 1.0);
-        assert_eq!(report.graphics_commands[1].texture_slot, 2);
+        assert_eq!(report.graphics_commands[1].texture_slot, 0);
         assert_eq!(report.graphics_commands[1].source_thread, 2);
         assert_eq!(
             report.main_stack_marker,
@@ -830,11 +1028,35 @@ mod tests {
     }
 
     #[test]
+    fn reused_console_decoder_executes_console_only_instructions() {
+        let report = load_fixture(&crate::fixture::console_fixture_bytes(), 100)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert_eq!(report.console_instructions, 3);
+        assert_eq!(report.halt, HaltReason::Returned);
+        assert!(report.instructions >= 5);
+        assert_eq!(report.lifecycle, LifecycleState::Stopped);
+    }
+
+    #[test]
+    fn bounded_loop_executes_one_million_iterations() {
+        let report = load_fixture(&crate::fixture::loop_fixture_bytes(), 4_000_000)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert!(report.instructions >= 2_000_000);
+        assert_eq!(report.halt, HaltReason::Returned);
+        assert_eq!(report.hle_calls.len(), 0);
+    }
+
+    #[test]
     fn unsupported_instruction_fails_with_its_guest_address() {
         let mut bytes = fixture_bytes();
-        // The first instruction is `sub rsp, 0x38`; replace it with UD2.
-        bytes[0x400] = 0x0F;
-        bytes[0x401] = 0x0B;
+        // Replace the first instruction with HLT, which the interpreter does
+        // not implement. (UD2 is decoded by the reused console decoder and is
+        // reported as an invalid instruction instead.)
+        bytes[0x400] = 0xF4;
         let error = load_fixture(&bytes, 10).unwrap().run().unwrap_err();
         match error {
             ExecutionError::UnsupportedInstruction { address, .. } => {

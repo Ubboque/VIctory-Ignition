@@ -94,6 +94,43 @@ pub fn fixture_bytes() -> Vec<u8> {
     bytes
 }
 
+/// Variant of the execution image whose entry point starts with console-only
+/// Zen 2 instructions. It exercises the reused legacy decoder without HLE.
+pub fn console_fixture_bytes() -> Vec<u8> {
+    let mut bytes = execution_fixture_bytes();
+    let code = [
+        // lea rax, [rsp-0x80]
+        0x48, 0x8D, 0x44, 0x24, 0x80,
+        // clzero
+        0x0F, 0x01, 0xFC,
+        // rdpid eax
+        0xF3, 0x0F, 0xC7, 0xF8,
+        // rdpru
+        0x0F, 0x01, 0xFD,
+        // ret to the loader sentinel
+        0xC3,
+    ];
+    bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
+    bytes
+}
+
+/// A bounded self-authored loop used only to measure interpreter throughput.
+pub fn loop_fixture_bytes() -> Vec<u8> {
+    let mut bytes = execution_fixture_bytes();
+    let code = [
+        // mov ecx, 1_000_000
+        0xB9, 0x40, 0x42, 0x0F, 0x00,
+        // dec ecx
+        0xFF, 0xC9,
+        // jnz -4 (back to dec)
+        0x75, 0xFC,
+        // ret to the loader sentinel
+        0xC3,
+    ];
+    bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
+    bytes
+}
+
 // ---------------------------------------------------------------------------
 // Execution fixture: a self-authored PE32+ program with real machine code.
 // ---------------------------------------------------------------------------
@@ -155,13 +192,6 @@ impl Assembler {
         });
     }
 
-    fn imm_target(&mut self, prefix: &[u8], target: Target, width: usize) {
-        self.raw(prefix);
-        let at = self.bytes.len();
-        self.raw(&vec![0; width]);
-        self.fixups.push(Fixup { at, target, width });
-    }
-
     fn sub_rsp(&mut self, value: u8) {
         self.raw(&[0x48, 0x83, 0xEC, value]);
     }
@@ -180,13 +210,26 @@ impl Assembler {
         self.raw(&value.to_le_bytes());
     }
 
-    fn mov_rcx_target(&mut self, target: Target) {
-        self.imm_target(&[0x48, 0xB9], target, 8);
+    fn lea_r8(&mut self, target: Target) {
+        self.rip_target(&[0x4C, 0x8D, 0x05], target);
+    }
+
+    fn mov_r9_imm(&mut self, value: u32) {
+        self.raw(&[0x41, 0xB9]);
+        self.raw(&value.to_le_bytes());
     }
 
     fn mov_edx_imm(&mut self, value: u32) {
         self.raw(&[0xBA]);
         self.raw(&value.to_le_bytes());
+    }
+
+    fn xor_ecx(&mut self) {
+        self.raw(&[0x31, 0xC9]);
+    }
+
+    fn xor_edx(&mut self) {
+        self.raw(&[0x31, 0xD2]);
     }
 
     fn mov_ecx_imm(&mut self, value: u32) {
@@ -300,8 +343,10 @@ fn execution_code() -> Vec<u8> {
     code.call_rax();
     code.mov_rbx_rax();
     code.mov_rsp_rbx(0x28);
-    code.mov_rcx_target(Target::Label("thread_entry"));
-    code.mov_edx_imm(0xCAFE);
+    code.xor_ecx();
+    code.xor_edx();
+    code.lea_r8(Target::Label("thread_entry"));
+    code.mov_r9_imm(0xCAFE);
     code.mov_rax_iat(EXEC_IAT + 8);
     code.call_rax();
     code.mov_r12_rax();
@@ -329,7 +374,7 @@ fn execution_code() -> Vec<u8> {
     code.call_rax();
     code.mov_rsp_rax(0x20);
     code.lea_rdi(EXEC_COMMAND_2);
-    code.write_command(2, [0.25, 0.5, 1.0, 1.0]);
+    code.write_command(0, [1.0, 0.5, 0.25, 1.0]);
     code.mov_rcx_rdi();
     code.mov_edx_imm(1);
     code.mov_rax_iat(EXEC_IAT + 24);
@@ -416,9 +461,8 @@ pub fn execution_fixture_bytes() -> Vec<u8> {
         let thunk = 0x2000_0000_0000_2100u64 + (index as u64 * 0x20);
         put64(&mut bytes, idata_base + 0x80 + index * 8, thunk);
         put64(&mut bytes, idata_base + 0xC0 + index * 8, thunk);
-        // The hint/name table is separate from the kernel32 module string;
-        // SubmitGraphics is intentionally resolved through rebornruntime.dll
-        // by the loader's import resolver only if the real fixture asks for it.
+        // All five symbols are synthetic HLE services in this fixture. The
+        // loader resolves them by catalog name, never by host address.
         let hint_at = idata_base + 0x100 + index * 0x20;
         put16(&mut bytes, hint_at, 0);
         bytes[hint_at + 2..hint_at + 2 + name.len()].copy_from_slice(name.as_bytes());

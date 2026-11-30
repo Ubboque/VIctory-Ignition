@@ -7,9 +7,11 @@
 //! generated in this repository.
 
 use std::error::Error;
+use std::time::Instant;
 
 use victory_reborn_loader::{
-    ExecutionReport, HaltReason, HleFunction, execution_fixture_bytes, load_fixture,
+    ExecutionReport, HaltReason, HleFunction, TitleManifest, console_fixture_bytes,
+    execution_fixture_bytes, load_fixture, loop_fixture_bytes,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -29,6 +31,29 @@ fn summarize_hle(report: &ExecutionReport) -> String {
         .join(",")
 }
 
+/// Measures the current interpreter on a self-authored two-million-instruction
+/// loop. This is a CPU-backend throughput probe, never a title/gameplay claim.
+pub fn bench() -> Result<()> {
+    let bytes = loop_fixture_bytes();
+    let started = Instant::now();
+    let report = load_fixture(&bytes, 4_000_000)?.run()?;
+    let elapsed = started.elapsed();
+    let seconds = elapsed.as_secs_f64();
+    let per_second = report.instructions as f64 / seconds;
+    println!(
+        "interpreter_bench instructions={} elapsed_ms={:.3} ns_per_instruction={:.2} instructions_per_second={:.0} exit_code={} class=measured source=guest-loop",
+        report.instructions,
+        seconds * 1000.0,
+        seconds * 1_000_000_000.0 / report.instructions as f64,
+        per_second,
+        report.exit_code
+    );
+    println!(
+        "interpreter_bench_scope=self-authored-loop not-title-not-gameplay class=contract"
+    );
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     if args.iter().any(|arg| arg == "--help") {
         println!(
@@ -42,6 +67,14 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     println!(
         "execution_backend=iced-x86 v1.22 instruction_loop=true safe_rust=true class=contract source=decoder"
+    );
+    let manifest = TitleManifest::parse(
+        "<Game><TitleId>00000001</TitleId><StoreId>fixture</StoreId>\
+         <PersistentLocalStorage><SizeMB>1</SizeMB></PersistentLocalStorage></Game>",
+    );
+    println!(
+        "execution_manifest title_id={:#010x} store_id={} storage_bytes={} class=contract source=legacy-pure-parser",
+        manifest.title_id, manifest.store_id, manifest.storage_bytes
     );
     let executable = execution_fixture_bytes();
     println!(
@@ -70,14 +103,23 @@ pub fn run(args: &[String]) -> Result<()> {
         .into());
     }
     println!(
-        "execution_report instructions={} exit_code={} halt={:?} threads_started={} threads_finished={} active_threads={} lifecycle={:?} class=measured source=guest-instruction-loop",
+        "execution_report instructions={} console_instructions={} exit_code={} halt={:?} threads_started={} threads_finished={} active_threads={} lifecycle={:?} class=measured source=guest-instruction-loop",
         report.instructions,
+        report.console_instructions,
         report.exit_code,
         report.halt,
         report.threads_started,
         report.threads_finished,
         report.active_threads,
         report.lifecycle
+    );
+    let console = load_fixture(&console_fixture_bytes(), 100)?.run()?;
+    if console.console_instructions != 3 || console.halt != HaltReason::Returned {
+        return Err("reused legacy console decoder did not execute the fixture".into());
+    }
+    println!(
+        "execution_console instructions={} console_instructions={} halt={:?} class=measured source=legacy-console-decoder",
+        console.instructions, console.console_instructions, console.halt
     );
     println!(
         "execution_hle calls={} sequence={} class=measured source=iat-traps",
@@ -90,34 +132,42 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     for (index, command) in report.graphics_commands.iter().enumerate() {
         println!(
-            "execution_graphics index={index} opcode={} slot={} index_count={} tint={:?} source_thread={} queue={:?} class=measured source=guest-command-record",
+            "execution_graphics index={index} opcode={} slot={} index_count={} flags={} tint={:?} source_thread={} class=measured source=guest-command-record",
             command.opcode,
             command.texture_slot,
             command.index_count,
+            command.flags,
             command.tint,
-            command.source_thread,
-            report.graphics_queue
+            command.source_thread
         );
     }
     println!(
-        "execution_supported=mov,lea,add,sub,xor,push,pop,call,ret,nop execution_unsupported=all-other-x86-64-encodings class=contract"
+        "execution_supported=mov,lea,add,sub,xor,inc,dec,cmp,test,push,pop,call,ret,nop,jmp,jcc console_only=clzero,rdpid,rdpru,clwb,monitorx,mwaitx,sse4a execution_unsupported=all-other-x86-64-encodings class=contract"
     );
 
-    // The executable's draw record, not the harness, selects the tint and
-    // index count submitted to the native renderer. The readback is measured.
-    let draw = report.graphics_commands[0];
-    let stats = crate::title_adapter_smoke::render_guest_draw(draw.tint, draw.index_count)?;
-    if stats.non_black_pixels == 0 {
-        return Err("executable-driven draw produced a black readback".into());
+    // The executable's records, not the harness, select the SRV slot, tint,
+    // index count and per-record source thread. The readbacks are measured.
+    let stats = crate::title_adapter_smoke::render_guest_commands(&report.graphics_commands)?;
+    if stats.len() != report.graphics_commands.len() || stats.len() != 2 {
+        return Err("executable-driven draws did not produce two readbacks".into());
     }
-    println!(
-        "execution_render draws={} index_count={} center={:?} non_black={} unique_colors={} class=measured source=graphics-readback",
-        stats.draws,
-        draw.index_count,
-        stats.center_pixel,
-        stats.non_black_pixels,
-        stats.unique_colors
-    );
+    if stats.iter().any(|s| s.non_black_pixels == 0) {
+        return Err("executable-driven draws produced a black readback".into());
+    }
+    for (index, (command, stats)) in report.graphics_commands.iter().zip(&stats).enumerate() {
+        println!(
+            "execution_render index={index} draws={} slot={} index_count={} center={:?} non_black={} unique_colors={} class=measured source=graphics-readback",
+            stats.draws,
+            command.texture_slot,
+            command.index_count,
+            stats.center_pixel,
+            stats.non_black_pixels,
+            stats.unique_colors
+        );
+    }
+    if stats[0].unique_colors == stats[1].unique_colors {
+        return Err("guest-selected texture slots produced identical readback fingerprints".into());
+    }
     println!(
         "execution_result status=complete instruction_execution=pass hle_imports=pass guest_memory=pass guest_thread=pass graphics_submission=pass rendered_readback=pass exit_status={} class=measured",
         report.exit_code

@@ -191,6 +191,9 @@ impl HleDispatcher {
     pub fn dispatch(&mut self, id: HleId, args: [u64; 4]) -> Result<u64, ThreadError> {
         let function =
             HleFunction::from_id(id).ok_or(ThreadError::UnknownHleFunction(id))?;
+        if function.needs_execution_host() {
+            return Err(ThreadError::HostServiceRequired(id));
+        }
         self.calls.push(id);
         function
             .call(args)
