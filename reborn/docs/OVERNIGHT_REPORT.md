@@ -166,6 +166,17 @@ Uncommitted work at report start: synthetic GPU adapter boundary and benchmark.
 - Native 30 FPS / displayed 60 FPS and Project 10GB remain targets, not
   achievements. No FPS, stutter, VRAM, or gameplay measurement is claimed.
 
+### Phase 10 — real D3D12 boundary
+
+- **State:** Checkpoint 14 complete; full integration not started.
+- A standalone opt-in probe creates a real `ID3D12Device` on the RTX 3060 and
+  reads DXGI adapter capacities, identity, LUID, node count, and creation wall
+  time. No heap, resource, queue, fence, swap chain, upload, or game is created.
+- DXGI memory fields are measured capacities only. Current dedicated/shared
+  usage remains unavailable until `QueryVideoMemoryInfo` is implemented.
+- Real D3D12 work is confined to `victory-reborn-d3d12`; default tests and
+  synthetic benchmarks still create no device.
+
 ## Validation log
 
 At `6ea6056`, before adapter work:
@@ -342,6 +353,35 @@ Run-identity checkpoint validation:
   `phase9-run-id-bench-v1-repeat.log` (SHA-256
   `F26C8C1A943F31E6096D4897E345DE9BF6315885054D7638B4AAB8595250A33D`).
 
+Hardware device probe validation:
+
+- `cargo fmt --all` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --all-targets` — `101 passed, 0 failed`
+  (`core` 14, `d3d12` 3, `gpu` 16, `memory` 31, `runtime` 37, app 0).
+  Classification: measured.
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs,
+  `4 passed` concurrent tests per run, `0 failed`. Classification: measured.
+- `cargo run --release -p victory-reborn -- --hw-device` — 1 recorded run and
+  3 repeated runs, `4` device creations, `0` failures. Adapter:
+  `NVIDIA GeForce RTX 3060`, vendor `0x000010DE`, device `0x00002504`, LUID
+  `00000000:0000CEAF`, node count `1`, accepted feature level `0x1200`.
+  DXGI capacities: dedicated video `12,701,401,088` bytes, dedicated system
+  `0`, shared system `8,508,219,392`. Device creation wall time `298.313`,
+  `184.608`, `182.469`, `194.773 ms`. Classification: measured hardware probe;
+  capacities are driver-reported capacities, not current VRAM usage, and wall
+  time is not frame timing.
+- Release executable SHA-256:
+  `B8424D1E1FE733C0289792D602E1853AFE02C14F9DE0FC126FF882AA3CF52BF0`.
+- Raw evidence: `local-kbm/phase10-hw-device-validation-v1.log` (SHA-256
+  `C14105F2C1805E51796F5FAF9C75837780FC8D734311DAF472E83FD54EB74815`),
+  `phase10-hw-device-concurrent-stress-v1.log` (SHA-256
+  `1074A323C3EAE0926BC07E276919FB0319760672B0846E25DF5BACB2FFEFF6B5`),
+  `phase10-hw-device-bench-v1.log` (SHA-256
+  `F3CE09B4F7F0DBBDCDD56AD3E95CC9F8BF5784239C7C824A8979F0ECB6B70860`), and
+  `phase10-hw-device-bench-v1-repeat.log` (SHA-256
+  `48C0291E5D1DF1477EA88E86E84C59139614B26A0F331E59C4804FFD61891DFB`).
+
 ## Measured improvements
 
 - Synthetic content-equal sharing releases `71,303,168` bytes from four 17 MiB
@@ -368,32 +408,43 @@ Run-identity checkpoint validation:
 - Classified run identity reports `8` missing fields when empty and `8`
   unavailable fields when explicitly absent, with `0` measured fields.
   Classification: measured synthetic contract check; no context was invented.
+- Real D3D12 device creation succeeded in `4/4` standalone probes on the RTX
+  3060; measured device creation wall time `182.469–298.313 ms`. Classification:
+  measured hardware probe setup time, not gameplay frame time.
+- DXGI reported dedicated video capacity `12,701,401,088` bytes and shared
+  system capacity `8,508,219,392` bytes. Classification: measured hardware
+  adapter capacities, not current usage, free VRAM, or a memory saving.
 - No measured gameplay FPS, VRAM, or stutter improvement exists yet.
   Classification: unavailable.
 
 ## Remaining problems
 
-1. No real D3D12 device adapter, so Phase 1 cannot yet be considered hardware
-   validated. Confidence: high.
+1. A real device probe now exists, but no real D3D12 heap, resource, queue,
+   fence, upload, swap chain, or measured gate sample is connected, so Phase 1
+   is not yet hardware validated end to end. Confidence: high.
 2. Predictive streaming is a synthetic decision policy only; no real texture
    I/O, camera/zone prediction, or sampled feedback is connected.
    Confidence: high.
 3. Synthetic submission, present, AutoTune, frame-loop, and launcher policies
-   exist, but no real rendering path connects the gate, DXGI, Streamline, or a
-   swap chain. Confidence: high.
+   exist, but no real rendering path connects the gate, real command queues,
+   Streamline, or a swap chain. Confidence: high.
 4. E457 preload/readiness remains unresolved for the deployed build; it is not
    touched under this authorization. Confidence: high.
-5. Latest resource sample: C free `20.99 GB`, D free `684.46 GB`, free physical
-   RAM `6.30 GB`, visible RAM `15.85 GB`; continued work must remain bounded.
-   Classification: measured. Confidence: high.
+5. Latest resource sample after the device probe: C free `20.96 GB`, D free
+   `684.30 GB`, free physical RAM `5.52 GB`, visible RAM `15.85 GB`; continued
+   work must remain bounded. Classification: measured. Confidence: high.
 
 ## Next steps
 
-1. The next milestone is real D3D12 device/resource integration, which requires
-   explicit user authorization: a real device, DXGI/D3D12 queries, swap chain,
-   Streamline path, and a measured gate sample. It is not started here.
-2. Keep the pure gate contract fail-closed until real measured samples exist.
-3. Preserve the checkpoint pattern: fmt, strict Clippy, full tests, repeated
-   concurrency stress, and a raw benchmark log outside the source tree.
-4. Do not push, deploy, replace the deployed exe, change settings or readiness,
-   clear caches, or run the game without separate explicit authorization.
+1. Standalone real D3D12 integration is now explicitly authorized. The next
+   checkpoint is `QueryVideoMemoryInfo` current dedicated/shared usage, keeping
+   it separate from the adapter capacities already recorded.
+2. Continue with real heap-backed resources and registry integration, then
+   graphics/compute/copy queues, queue-scoped fences, uploads, swap chain,
+   measured frame timing, and hardware-aware AutoTune as separate checkpoints.
+3. Keep the pure gate contract fail-closed until real measured samples exist.
+4. Preserve the checkpoint pattern: fmt, strict Clippy, full tests, repeated
+   concurrency stress, and raw hardware/synthetic logs outside the source tree.
+5. Do not push, deploy, replace the deployed exe, change settings or readiness,
+   clear caches, touch E457 preload, or run the game without separate explicit
+   authorization.

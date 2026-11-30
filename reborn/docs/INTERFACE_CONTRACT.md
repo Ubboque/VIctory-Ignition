@@ -160,3 +160,21 @@ to this document plus a parallel contention test.
 The rebuild does not add one switch per internal decision. Policy belongs in
 `RebuildConfig` and presets. Diagnostics are feature-gated and must not change
 production behavior.
+
+## 8. Real D3D12 boundary
+
+- `victory-reborn-d3d12` is the only crate permitted to contain unsafe Windows
+  API bindings. The synthetic crates keep `#![forbid(unsafe_code)]`.
+- A real device is created only by an explicit opt-in probe. Default workspace
+  tests and synthetic benchmarks must not create a device.
+- DXGI `AdapterDesc1` memory fields are adapter capacities reported by the
+  driver. They are measured capacities, not current VRAM usage, free VRAM, or a
+  Project 10GB result.
+- Software adapters do not satisfy the hardware probe. A successful probe must
+  report adapter identity, LUID, node count, accepted feature level, and
+  creation wall time with explicit evidence classes.
+- Real heaps, resources, queues, fences, descriptors, uploads, and swap chains
+  must preserve the registry ownership, queue-scoped fence, descriptor
+  generation, and no-wait-under-lock contracts above. No game process, deployed
+  executable, settings, readiness marker, or cache is touched by integration
+  probes.

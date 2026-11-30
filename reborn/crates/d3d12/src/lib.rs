@@ -1,0 +1,13 @@
+//! Real D3D12 device boundary.
+//!
+//! Unsafe is confined to this crate. Every other reborn crate keeps
+//! `#![forbid(unsafe_code)]`. This crate does not launch a game, touch settings,
+//! change readiness, or deploy anything. It creates a device only when an
+//! explicit probe is requested.
+//!
+//! All values reported from DXGI or D3D12 are labeled `measured` by the caller;
+//! capacities are adapter-reported limits, not current VRAM usage.
+
+pub mod device;
+
+pub use device::{AdapterInfo, DeviceError, DeviceProbe, RealDevice, detect_device};

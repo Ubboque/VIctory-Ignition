@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/memory",
     "crates/gpu",
+    "crates/d3d12",
     "crates/runtime",
     "apps/victory-reborn",
 ]
@@ -20,6 +21,8 @@ victory-reborn-core = { path = "crates/core" }
 victory-reborn-memory = { path = "crates/memory" }
 victory-reborn-gpu = { path = "crates/gpu" }
 victory-reborn-runtime = { path = "crates/runtime" }
+victory-reborn-d3d12 = { path = "crates/d3d12" }
+windows = "0.62.2"
 
 [profile.dev.package."*"]
 opt-level = 2

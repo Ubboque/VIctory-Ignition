@@ -10,6 +10,7 @@ use victory_reborn_core::config::Preset;
 use victory_reborn_core::hw::HardwareProfile;
 use victory_reborn_core::run_identity::{LabeledValue, RunIdentity};
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
+use victory_reborn_d3d12::detect_device;
 use victory_reborn_gpu::{
     ResidencyBudget, ResidencyTracker, StreamAction, StreamClass, SyntheticGpuAdapter,
 };
@@ -429,6 +430,27 @@ pub fn run_frame_loop() {
     assert_eq!(present.rejected_inputs, 0);
     assert_eq!(present.pending_inputs, 0);
     assert_eq!(frames.len(), total_frames as usize);
+}
+
+/// Standalone real-D3D12 device probe. This is opt-in via `--hw-device` so no
+/// test or synthetic benchmark creates a device. It creates a real device,
+/// reads DXGI adapter facts, then drops the device. No game, swap chain,
+/// settings, readiness marker, deployed file, or cache is touched.
+pub fn run_hw_device() {
+    println!("run_id=hw-device-probe-v1");
+    println!("classification=measured-hardware");
+    println!("authorization=explicit-standalone-real-d3d12");
+    println!("scope=standalone device creation; no game/swapchain/settings/deploy");
+    println!("memory_fields=adapter-capacities-not-current-usage");
+
+    let started = Instant::now();
+    let device = detect_device().expect("a real hardware D3D12 device");
+    let create_ms = ms(started.elapsed());
+    for line in device.info.report_lines() {
+        println!("{line}");
+    }
+    println!("device_create=ok class=measured");
+    println!("device_create_wall_ms={create_ms:.3} class=measured source=std_instant");
 }
 
 /// Exercises the classified run-identity contract. The synthetic binary has no

@@ -11,3 +11,11 @@ victory-reborn-core.workspace = true
 victory-reborn-memory.workspace = true
 victory-reborn-gpu.workspace = true
 victory-reborn-runtime.workspace = true
+victory-reborn-d3d12.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+] }

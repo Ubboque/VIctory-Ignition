@@ -664,3 +664,56 @@ Repeat log: `local-kbm/phase9-run-id-bench-v1-repeat.log`, SHA-256
 This checkpoint reads no git state, executable hash, settings, hardware, driver,
 workload, or gate configuration. It does not launch the game or change any
 deployed file.
+
+## Checkpoint 14 — standalone real D3D12 device probe
+
+### Implemented
+
+- New `victory-reborn-d3d12` crate confines unsafe Windows API calls to one
+  boundary. The core, memory, GPU, and runtime crates remain
+  `#![forbid(unsafe_code)]`.
+- `detect_device()` creates a real `ID3D12Device` on the first non-software DXGI
+  adapter accepting `D3D_FEATURE_LEVEL_12_0`, and reports DXGI adapter identity,
+  capacity fields, LUID, node count, and device creation wall time.
+- `victory-reborn --hw-device` is opt-in. Default tests and synthetic benchmarks
+  create no device. The probe creates and drops a device only; it opens no
+  swap chain, heap, resource, queue, descriptor, game process, or deployed file.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 101 passed, 0 failed
+  (`core` 14, `d3d12` 3, `gpu` 16, `memory` 31, `runtime` 37, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --hw-device` — 1 recorded run plus
+  3 repeated runs, 4 successes, 0 failures.
+
+### Measured hardware results
+
+Raw log: `local-kbm/phase10-hw-device-validation-v1.log`, SHA-256
+`C14105F2C1805E51796F5FAF9C75837780FC8D734311DAF472E83FD54EB74815`.
+Stress log: `local-kbm/phase10-hw-device-concurrent-stress-v1.log`, SHA-256
+`1074A323C3EAE0926BC07E276919FB0319760672B0846E25DF5BACB2FFEFF6B5`.
+Bench log: `local-kbm/phase10-hw-device-bench-v1.log`, SHA-256
+`F3CE09B4F7F0DBBDCDD56AD3E95CC9F8BF5784239C7C824A8979F0ECB6B70860`.
+Repeat log: `local-kbm/phase10-hw-device-bench-v1-repeat.log`, SHA-256
+`48C0291E5D1DF1477EA88E86E84C59139614B26A0F331E59C4804FFD61891DFB`.
+Release executable SHA-256:
+`B8424D1E1FE733C0289792D602E1853AFE02C14F9DE0FC126FF882AA3CF52BF0`.
+
+- Adapter: `NVIDIA GeForce RTX 3060`, index `0`, vendor `0x000010DE`, device
+  `0x00002504`, LUID `00000000:0000CEAF`, node count `1` — measured.
+- DXGI capacity fields: dedicated video `12,701,401,088` bytes, dedicated
+  system `0` bytes, shared system `8,508,219,392` bytes — measured adapter
+  capacities, not current usage or free VRAM.
+- Accepted requested feature level `0x1200` — measured requested-and-accepted.
+- Device creation wall time: `298.313 ms` recorded; repeats `184.608`,
+  `182.469`, `194.773 ms` — measured `std::Instant`, not frame timing.
+- Resource sample after probe: C free `20.96 GB`, D free `684.30 GB`, free
+  physical RAM `5.52 GB`, visible RAM `15.85 GB` — measured.
+
+No FPS, frame pacing, stutter, current VRAM usage, tessellation, Streamline, or
+gameplay result is claimed by this checkpoint. Checkpoint `4b298be` is preserved
+as the parent of this work on `rebuild-from-scratch`.
