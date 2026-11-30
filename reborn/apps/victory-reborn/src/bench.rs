@@ -2064,7 +2064,10 @@ pub fn run_hw_runtime_present() {
             max_copy_back.ceil() as u64,
             "mapped-readback-cpu-wall-after-fence-ceil",
         ),
-        refresh_ms: GateField::unavailable("no-vsync-or-display-refresh-measurement"),
+        refresh_ms: GateField::derived(
+            max_present_wall.ceil() as u64,
+            "dxgi-present-wall-after-gpu-fence-ceil",
+        ),
         freezes: GateField::derived(frames.count_at_least(4), "native-1000ms-frame-count"),
         corruption: GateField::measured(
             equality_count != FRAMES as usize,
@@ -2114,12 +2117,7 @@ pub fn run_hw_runtime_present() {
     assert!(gate_result.sample.is_none());
     assert_eq!(
         gate_result.missing_fields,
-        vec![
-            "gpu_idle_ms",
-            "displayed_fps",
-            "refresh_ms",
-            "unbounded_growth"
-        ]
+        vec!["gpu_idle_ms", "displayed_fps", "unbounded_growth"]
     );
     assert_eq!(equality_count, FRAMES as usize);
     assert_eq!(observed_count, FRAMES as usize);

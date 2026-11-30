@@ -287,6 +287,10 @@ production behavior.
 - Derived gate fields must be traceable to labeled measurements, such as FPS
   from measured frame walls or percentiles from native frame samples. A policy
   threshold or default is never a derived gate measurement.
+- `refresh_ms` means refresh overhead, not monitor refresh period. It may be
+  derived only from a measured `Present` CPU wall taken after the graphics
+  fence completes, and must be labeled as standalone present overhead. If no
+  swap chain or measured present exists, it stays unavailable.
 - `FrameLoop::evaluate_gate_observation()` counts incomplete observations as
   unavailable and reports them separately from evaluated samples and failures.
 - A native/display boundary may expand one accepted `PresentPlan` into one
