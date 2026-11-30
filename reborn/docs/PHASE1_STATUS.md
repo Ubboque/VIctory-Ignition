@@ -224,3 +224,57 @@ claim. It uses zero-filled resources because that is a deterministic way to
 prove byte equality without a D3D12 device. No DXGI/D3D12 query, GPU timing,
 FPS, stutter, deployed executable, readiness marker, or game workload was part
 of this checkpoint.
+
+## Checkpoint 6 — synthetic GPU adapter boundary
+
+### Implemented
+
+- `victory-reborn-gpu` now depends on `victory-reborn-memory` and exposes
+  `SyntheticGpuAdapter`. The adapter coordinates registry materialisation,
+  caller-supplied residency, generation-checked descriptors, wait plans,
+  queue-specific fence completion, and fence-safe reclamation.
+- Descriptor slot generations are explicitly separate from resource
+  generations. `bind_descriptor()` returns the slot generation and
+  `unbind_descriptor()` requires it. Failed publication releases the registry
+  reference instead of leaking a dependency that would block reclamation.
+- `DescriptorTable::occupied_slots()` lets adapter tests and benchmarks verify
+  that bindings and unbinds are balanced.
+- `victory-reborn --bench-adapter` runs a deterministic 16-resource workload
+  through the complete adapter boundary without a D3D12 device.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 56 passed, 0 failed
+  (`core` 10, `gpu` 9, `memory` 31, `runtime` 6, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-adapter` — 1 recorded run
+  plus 3 repeated runs, identical allocator counters, 0 failures.
+
+### Measured synthetic results
+
+Run identity is `adapter-synthetic-v1`. Raw log:
+`local-kbm/phase1-adapter-bench-v1.log`, SHA-256
+`9F6823B3E85DF044BC3F7B7E80D8D19515A9D9D4EC7B125B2AF7B4EB6D1F7A87`.
+Repeat log: `local-kbm/phase1-adapter-bench-v1-repeat.log`, SHA-256
+`EFE58F84A492C79D18D2A0A855BC1B9AE36331E5A018EE304278D41E6B8A3E66`.
+
+For 16 synthetic 64 KiB resources:
+
+- setup wall time: `0.041–0.052 ms` across 4 runs — measured synthetic.
+- descriptors bound: `16`, wait plans: `16`, resident resources: `16` —
+  measured synthetic.
+- logical resident bytes: `1,048,576`; pooled committed bytes: `4,194,304`;
+  committed occupied bytes: `1,048,576` — measured synthetic. Committed bytes
+  exceed logical resident bytes because the pool commits whole blocks; this is
+  not a VRAM measurement.
+- reclaimed logical bytes: `1,048,576`; empty heap bytes returned:
+  `4,194,304`; final committed, resident resources, descriptors, and heap
+  capacity: `0` — measured synthetic.
+- reclaim wall time: `0.019–0.029 ms` across 4 runs — measured synthetic.
+
+This is still a synthetic source-level checkpoint. No real D3D12 device, DXGI
+query, game workload, FPS, stutter, deployed executable, readiness marker, or
+settings change is part of it.

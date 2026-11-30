@@ -87,6 +87,13 @@ impl DescriptorTable {
         Ok(slot.generation)
     }
 
+    pub fn occupied_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.resource.is_some())
+            .count()
+    }
+
     pub fn get(&self, index: usize) -> Option<DescriptorSlot> {
         self.slots.get(index).copied()
     }

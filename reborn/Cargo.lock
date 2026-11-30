@@ -21,6 +21,7 @@ name = "victory-reborn-gpu"
 version = "0.0.1"
 dependencies = [
  "victory-reborn-core",
+ "victory-reborn-memory",
 ]
 
 [[package]]

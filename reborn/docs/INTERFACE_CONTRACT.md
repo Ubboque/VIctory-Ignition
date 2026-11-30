@@ -76,6 +76,12 @@ redefine ownership in one crate.
   transient reserves before speculative streaming.
 - DXGI budgets are inputs, not assumptions about permanently available VRAM.
 - PCIe-visible memory is never treated as equivalent to local VRAM.
+- The synthetic GPU adapter keeps descriptor slot generations separate from
+  resource generations. `bind_descriptor()` returns the slot generation, and
+  `unbind_descriptor()` requires that generation. A failed descriptor
+  publication releases the registry reference it acquired.
+- A device adapter must receive authoritative `local_used` from the caller. A
+  benchmark proxy is labelled as such and is never reported as DXGI evidence.
 - Predictive streaming is bounded and fence-gated. Deload requires no reference,
   no in-flight work, and no prediction claim; it cannot be used to hide missing
   geometry or invalid textures.

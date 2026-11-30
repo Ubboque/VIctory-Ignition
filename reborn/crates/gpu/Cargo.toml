@@ -8,3 +8,4 @@ publish.workspace = true
 
 [dependencies]
 victory-reborn-core.workspace = true
+victory-reborn-memory.workspace = true

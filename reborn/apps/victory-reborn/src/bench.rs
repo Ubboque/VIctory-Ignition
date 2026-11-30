@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use victory_reborn_core::ResourceClass;
 use victory_reborn_core::{Fence, FenceSerial, FrameId, QueueId, Range64, ResourceId};
-use victory_reborn_gpu::{ResidencyBudget, ResidencyTracker};
+use victory_reborn_gpu::{ResidencyBudget, ResidencyTracker, SyntheticGpuAdapter};
 use victory_reborn_memory::{PooledBacking, PressureController, UnifiedRegistry};
 
 type TestRegistry = UnifiedRegistry<PooledBacking>;
@@ -34,6 +34,119 @@ fn pressure() -> PressureController {
     let mut controller = PressureController::default();
     let _ = controller.update(1, 1);
     controller
+}
+
+fn budget() -> ResidencyBudget {
+    ResidencyBudget {
+        dxgi_local_budget: 12 * 1024 * 1024 * 1024,
+        fg_reserve: 512 * 1024 * 1024,
+        upscale_reserve: 256 * 1024 * 1024,
+        render_target_reserve: 1024 * 1024 * 1024,
+        transient_reserve: 512 * 1024 * 1024,
+    }
+}
+
+/// Exercises the complete synthetic adapter boundary: declared resources,
+/// on-demand backing, caller-supplied residency, generation-checked
+/// descriptors, wait plans, fences, and fence-safe reclamation.
+pub fn run_adapter() {
+    println!("run_id=adapter-synthetic-v1");
+    println!("classification=measured-synthetic");
+    println!("scope=in-process adapter boundary; no DXGI/D3D12 query; no game workload");
+    println!("local_used_source=bench-proxy; not a hardware DXGI measurement");
+    println!("os_committed=unavailable; ledger.unattributed is not attributed");
+
+    let resources = 16u64;
+    let size = 64 * 1024u64;
+    let local_used_proxy = 512 * 1024 * 1024u64;
+    let mut adapter =
+        SyntheticGpuAdapter::new(8, Some(64 * 1024 * 1024), resources as usize, budget());
+    adapter.set_local_used(local_used_proxy);
+
+    let setup_at = Instant::now();
+    let mut bindings = Vec::new();
+    for index in 0..resources {
+        let handle = declare_owner(&adapter.registry, 3000 + index, size);
+        adapter
+            .materialise(handle, FrameId::new(1))
+            .expect("adapter materialise");
+        adapter
+            .make_resident(handle, size)
+            .expect("adapter synthetic residency claim");
+        let descriptor_generation = adapter
+            .bind_descriptor(handle, index as usize)
+            .expect("adapter descriptor bind");
+        let serial = FenceSerial::new(100 + index);
+        let plan = adapter.plan_wait(FrameId::new(2), handle, serial);
+        assert!(plan.has_safe_lock_order());
+        adapter
+            .submit_gpu_write(handle, Fence::new(QueueId::GRAPHICS, serial))
+            .expect("adapter gpu write");
+        bindings.push((handle, index as usize, descriptor_generation));
+    }
+    let setup_ms = ms(setup_at.elapsed());
+    let bound = adapter.stats(0);
+
+    adapter.complete_fence(QueueId::GRAPHICS, FenceSerial::new(100 + resources));
+    for (handle, index, descriptor_generation) in bindings {
+        adapter
+            .unbind_descriptor(handle, index, descriptor_generation)
+            .expect("adapter descriptor unbind");
+    }
+
+    let unbound = adapter.stats(0);
+    println!(
+        "adapter_setup_ms={:.3} resources={} descriptors_bound={} wait_plans={} local_used_proxy={} resident_resources={} resident_bytes={} committed={} occupied={}",
+        setup_ms,
+        resources,
+        bound.occupied_descriptors,
+        bound.wait_plans,
+        local_used_proxy,
+        bound.residency.resident_resources,
+        bound.residency.resident_bytes,
+        bound.ledger.committed,
+        bound.ledger.committed_occupied
+    );
+    assert_eq!(bound.occupied_descriptors, resources as usize);
+    assert_eq!(bound.wait_plans, resources as usize);
+    assert_eq!(bound.residency.resident_resources, resources as usize);
+    assert_eq!(bound.residency.resident_bytes, resources * size);
+    assert_eq!(bound.ledger.committed_occupied, resources * size);
+    assert!(bound.ledger.committed >= bound.residency.resident_bytes);
+    assert_eq!(unbound.occupied_descriptors, 0);
+
+    adapter.observe_frame(FrameId::new(1000), &pressure());
+    let claims = adapter.claim_reclaim(&pressure(), resources as usize);
+    assert_eq!(claims.len(), resources as usize);
+
+    let reclaim_at = Instant::now();
+    let mut reclaimed = 0u64;
+    for claim in claims {
+        reclaimed = reclaimed.saturating_add(
+            adapter
+                .finalize_reclaim(claim)
+                .expect("adapter finalize reclaim"),
+        );
+    }
+    let reclaim_ms = ms(reclaim_at.elapsed());
+    let empty_heap_bytes = adapter.registry.reclaim_empty_heaps();
+    let after = adapter.stats(0);
+    println!(
+        "adapter_reclaim_ms={:.3} claims={} reclaimed={} empty_heap_bytes={} committed_after={} resident_after={} descriptors_after={} heap_capacity_after={}",
+        reclaim_ms,
+        resources,
+        reclaimed,
+        empty_heap_bytes,
+        after.ledger.committed,
+        after.residency.resident_resources,
+        after.occupied_descriptors,
+        after.ledger.heap_capacity
+    );
+    assert_eq!(reclaimed, resources * size);
+    assert_eq!(after.ledger.committed, 0);
+    assert_eq!(after.residency.resident_resources, 0);
+    assert_eq!(after.occupied_descriptors, 0);
+    assert_eq!(after.ledger.heap_capacity, 0);
 }
 
 pub fn run_phase1() {
