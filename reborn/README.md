@@ -126,7 +126,7 @@ and two guest-selected texture slots. CP38 remains available as the
 
 The legacy audit and measured interpreter limits are documented in
 [LEGACY_REUSE_AUDIT.md](docs/LEGACY_REUSE_AUDIT.md). In short, release throughput
-was 16,151,869 instructions/s on a self-authored two-million-instruction loop;
+was 15.7–16.1M instructions/s on a self-authored two-million-instruction loop;
 that is a correctness harness, not sustained title performance.
 
 ## Runtime integration fixture
