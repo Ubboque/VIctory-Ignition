@@ -165,3 +165,62 @@ game workload, GPU memory, FPS, or stutter result is claimed.
 
 No new hardware or workload result is claimed. All values remain synthetic
 source-level measurements as classified in checkpoint 3.
+
+## Checkpoint 5 — proven content-equal sharing
+
+### Implemented
+
+- `BackingProvider::committed_bytes_equal()` compares committed bytes and fails
+  closed (`false`) for providers that cannot expose bytes.
+- `BackingProvider::write_committed()` writes resource-relative bytes. The
+  pooled implementation now adds the block's heap offset, so a write to a
+  sub-block cannot land at the start of the shared chunk.
+- `UnifiedRegistry::share_identical_backing()` releases a duplicate backing only
+  after byte-for-byte proof, matching size, coherent authority, empty dirty
+  ranges, generation validation, and no descriptor/command/view/fence/mirror
+  dependencies. The duplicate owner record becomes a coherent view of the
+  canonical owner. Different contents, GPU authority, dirty state, stale
+  generations, and unreadable providers fail closed.
+- `MemoryError::ContentMismatch` is distinct from `DirtyPending` and
+  `BusyReferences`.
+- The synthetic benchmark now materialises four canonical/duplicate pairs of
+  zero-filled 17 MiB resources, proves equality, releases the duplicate chunks,
+  then withdraws the resulting views before normal reclamation.
+
+### Validation performed
+
+- `cargo fmt --all`
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean
+- `cargo test --workspace --all-targets` — 52 passed, 0 failed
+  (`core` 10, `gpu` 5, `memory` 31, `runtime` 6, app 0).
+- `cargo test --workspace --quiet concurrent` — 10 repeated runs, 4 concurrent
+  tests per run, 0 failures.
+- `cargo run --release -p victory-reborn -- --bench-phase1` — 1 recorded run plus
+  3 repeated runs, identical allocator counters, 0 failures.
+
+### Measured synthetic results
+
+Run identity is `phase1-synthetic-v2`. Raw log:
+`local-kbm/phase1-synthetic-bench-v2.log`, SHA-256
+`307AE33DC04D6BFE2FD42800B025629E70722D576B5D0A2187AE204BEB1A34C5`.
+Repeat log: `local-kbm/phase1-synthetic-bench-v2-repeat.log`.
+
+For four proven-identical 17 MiB zero-filled pairs:
+
+- duplicate physical bytes released: `71,303,168` bytes (68 MiB) — measured
+  synthetic allocator-counter result.
+- committed before sharing: `218,103,808`; after sharing: `146,800,640` —
+  measured synthetic, from real pooled-provider commit/decommit accounting.
+- committed_occupied before sharing: `188,436,928`; after sharing:
+  `117,133,760` — measured synthetic.
+- equality/release CPU wall time: `56.738 ms` in the recorded run and
+  `57.972–62.853 ms` across repeats — measured synthetic release-build time,
+  not a gameplay CPU-submission gate result.
+- final committed `0`, final heap capacity `0`, duplicate `0` after reclaim —
+  measured synthetic.
+
+This is an **achieved reduction in the synthetic workload**, not a game or VRAM
+claim. It uses zero-filled resources because that is a deterministic way to
+prove byte equality without a D3D12 device. No DXGI/D3D12 query, GPU timing,
+FPS, stutter, deployed executable, readiness marker, or game workload was part
+of this checkpoint.

@@ -37,12 +37,12 @@ fn pressure() -> PressureController {
 }
 
 pub fn run_phase1() {
-    println!("run_id=phase1-synthetic-v1");
+    println!("run_id=phase1-synthetic-v2");
     println!("classification=measured-synthetic");
     println!("scope=in-process allocator counters; no DXGI/D3D12 query; no game workload");
     println!("os_committed=unavailable; ledger.unattributed is not attributed");
 
-    let limit = 64 * 1024 * 1024;
+    let limit = 256 * 1024 * 1024;
     let registry = UnifiedRegistry::new(8, PooledBacking::with_limit(Some(limit)));
     let pressure = pressure();
     let budget = ResidencyBudget {
@@ -167,6 +167,56 @@ pub fn run_phase1() {
         .release_cpu_mirror(mirror_handle)
         .expect("release cpu mirror");
 
+    let dedup_size = 17 * 1024 * 1024;
+    let mut deduped = Vec::new();
+    let dedup_at = Instant::now();
+    for pair in 0..4u64 {
+        let canonical = declare_owner(&registry, 2000 + pair * 2, dedup_size);
+        let duplicate = declare_owner(&registry, 2001 + pair * 2, dedup_size);
+        registry
+            .materialise(canonical, FrameId::new(5))
+            .expect("materialise dedup canonical");
+        registry
+            .materialise(duplicate, FrameId::new(5))
+            .expect("materialise dedup duplicate");
+        residency
+            .make_resident(canonical.id, dedup_size, budget, local_used_proxy)
+            .expect("synthetic dedup residency claim");
+        deduped.push((duplicate, canonical));
+    }
+    let before_dedup = registry.ledger(0);
+    let mut dedup_released = 0u64;
+    for (duplicate, canonical) in &deduped {
+        dedup_released = dedup_released.saturating_add(
+            registry
+                .share_identical_backing(*duplicate, *canonical, FrameId::new(5))
+                .expect("share identical backing"),
+        );
+    }
+    let dedup_ms = ms(dedup_at.elapsed());
+    let after_dedup = registry.ledger(0);
+    println!(
+        "dedup_pairs={} dedup_ms={:.3} dedup_released={} committed_before={} committed_after={} occupied_before={} occupied_after={}",
+        deduped.len(),
+        dedup_ms,
+        dedup_released,
+        before_dedup.committed,
+        after_dedup.committed,
+        before_dedup.committed_occupied,
+        after_dedup.committed_occupied
+    );
+    assert_eq!(
+        after_dedup.committed,
+        before_dedup.committed.saturating_sub(dedup_released)
+    );
+    assert_eq!(
+        after_dedup.committed_occupied,
+        before_dedup
+            .committed_occupied
+            .saturating_sub(dedup_released)
+    );
+    assert_eq!(after_dedup.duplicate, 0);
+
     for (index, (handle, _)) in owners.iter().enumerate() {
         registry
             .submit_gpu_write(
@@ -184,8 +234,13 @@ pub fn run_phase1() {
     for view in &views {
         registry.withdraw_view(*view).expect("withdraw view");
     }
+    for (duplicate, _) in &deduped {
+        registry
+            .withdraw_view(*duplicate)
+            .expect("withdraw dedup view");
+    }
     registry.observe_frame(FrameId::new(1000), &pressure);
-    let claims = registry.claim_reclaim(&pressure, owners.len());
+    let claims = registry.claim_reclaim(&pressure, owners.len() + deduped.len());
     println!("reclaim_candidates={}", claims.len());
 
     let reclaim_at = Instant::now();

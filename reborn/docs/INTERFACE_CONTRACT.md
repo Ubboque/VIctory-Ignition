@@ -21,6 +21,11 @@ redefine ownership in one crate.
   the backing and view reference count; views record `backing_owner` and offset.
   Shared heap placement is never treated as data deduplication, and view bytes
   are never added to the ledger.
+- Content-equal sharing is explicit and fail-closed. A duplicate committed
+  backing may become a coherent view only after byte-for-byte proof, generation
+  validation, coherent authority, empty dirty ranges, and no descriptor,
+  command, view, fence, or mirror dependencies. A provider that cannot expose
+  committed bytes must reject the comparison rather than assume equality.
 - Separate full copies are recorded as `duplicate` bytes in their own column.
   Diagnostic attribution (`memtel::ALIVE`, `by_site()`) is not additive with
   backing audits or ledger owner bytes.
@@ -31,6 +36,9 @@ redefine ownership in one crate.
 
 - `declare()` reserves identity only; it commits no bytes.
 - `materialise()` is the only registry entry point that commits backing.
+- `share_identical_backing()` never commits. It only releases a proven duplicate
+  and repoints its owner record as a view under the existing shard → backing
+  lock order.
 - Concurrent first access is coalesced by the owning shard; duplicate backing
   for one resource generation is forbidden.
 - CPU writes are recorded as dirty ranges. Ranges are merged and bounded.

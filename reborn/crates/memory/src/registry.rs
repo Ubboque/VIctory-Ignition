@@ -480,6 +480,221 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         Ok(backing.0)
     }
 
+    fn validate_share_source(record: &ResourceRecord) -> Result<(), MemoryError> {
+        if record.backing_owner.is_some()
+            || record.backing_state != BackingState::Backed
+            || record.backing.is_none()
+        {
+            return Err(MemoryError::NotBacked);
+        }
+        if !record.dirty.snapshot().is_empty() {
+            return Err(MemoryError::DirtyPending);
+        }
+        if record.authority != Authority::Coherent {
+            return Err(MemoryError::ContentMismatch);
+        }
+        if record.has_dependencies() || record.cpu_mirror.is_some() || record.duplicate != 0 {
+            return Err(MemoryError::BusyReferences);
+        }
+        Ok(())
+    }
+
+    fn validate_share_target(record: &ResourceRecord) -> Result<(), MemoryError> {
+        if record.backing_owner.is_some()
+            || record.backing_state != BackingState::Backed
+            || record.backing.is_none()
+        {
+            return Err(MemoryError::NotBacked);
+        }
+        if !record.dirty.snapshot().is_empty() {
+            return Err(MemoryError::DirtyPending);
+        }
+        if record.authority != Authority::Coherent {
+            return Err(MemoryError::ContentMismatch);
+        }
+        Ok(())
+    }
+
+    fn prove_and_release_duplicate_backing(
+        &self,
+        duplicate: (BackingId, Generation),
+        canonical: (BackingId, Generation),
+    ) -> Result<Bytes, MemoryError> {
+        let equal = self
+            .backing
+            .read()
+            .map_err(|_| MemoryError::BusyReferences)?
+            .committed_bytes_equal(duplicate, canonical)?;
+        if !equal {
+            return Err(MemoryError::ContentMismatch);
+        }
+        self.backing
+            .write()
+            .map_err(|_| MemoryError::BusyReferences)?
+            .release(duplicate.0, duplicate.1)
+    }
+
+    fn apply_shared_backing_fields(
+        record: &mut ResourceRecord,
+        canonical: ResourceHandle,
+        frame: FrameId,
+    ) {
+        record.backing_owner = Some(canonical.id);
+        record.backing_offset = 0;
+        record.authority = Authority::Coherent;
+        record.touched = 0;
+        record.authoritative = 0;
+        record.duplicate = 0;
+        record.cpu_mirror = None;
+        record.mirror_claiming = false;
+        record.uploads = 0;
+        record.readbacks = 0;
+        record.idle_retained = 0;
+        record.last_access = Some(frame);
+        record.temperature = Temperature::Hot;
+        record.lifetime = Lifetime::referenced();
+        let _ = record.dirty.take();
+    }
+
+    /// Replaces a proven byte-identical committed backing with a coherent view
+    /// of another owner's backing and releases the duplicate physical bytes.
+    /// Providers that cannot expose committed bytes fail closed.
+    pub fn share_identical_backing(
+        &self,
+        duplicate: ResourceHandle,
+        canonical: ResourceHandle,
+        frame: FrameId,
+    ) -> Result<Bytes, MemoryError> {
+        if duplicate.id == canonical.id {
+            return Err(MemoryError::BusyReferences);
+        }
+        let duplicate_index = self.shard_index(duplicate.id);
+        let canonical_index = self.shard_index(canonical.id);
+        if duplicate_index == canonical_index {
+            let mut shard = self.shards[duplicate_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            self.apply_share_identical_same_shard(&mut shard, duplicate, canonical, frame)
+        } else if duplicate_index < canonical_index {
+            let mut duplicate_shard = self.shards[duplicate_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let mut canonical_shard = self.shards[canonical_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            self.apply_share_identical_backing(
+                &mut duplicate_shard,
+                &mut canonical_shard,
+                duplicate,
+                canonical,
+                frame,
+            )
+        } else {
+            let mut canonical_shard = self.shards[canonical_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            let mut duplicate_shard = self.shards[duplicate_index]
+                .write()
+                .map_err(|_| MemoryError::BusyReferences)?;
+            self.apply_share_identical_backing(
+                &mut duplicate_shard,
+                &mut canonical_shard,
+                duplicate,
+                canonical,
+                frame,
+            )
+        }
+    }
+
+    fn apply_share_identical_backing(
+        &self,
+        duplicate_shard: &mut Shard,
+        canonical_shard: &mut Shard,
+        duplicate: ResourceHandle,
+        canonical: ResourceHandle,
+        frame: FrameId,
+    ) -> Result<Bytes, MemoryError> {
+        let (duplicate_backing, canonical_backing) = {
+            let duplicate_record = duplicate_shard
+                .get(&duplicate.id)
+                .ok_or(MemoryError::UnknownResource(duplicate.id))?;
+            Self::validate(duplicate, duplicate_record)?;
+            let canonical_record = canonical_shard
+                .get(&canonical.id)
+                .ok_or(MemoryError::UnknownResource(canonical.id))?;
+            Self::validate(canonical, canonical_record)?;
+            Self::validate_share_source(duplicate_record)?;
+            Self::validate_share_target(canonical_record)?;
+            if duplicate_record.size != canonical_record.size {
+                return Err(MemoryError::ContentMismatch);
+            }
+            let duplicate_backing = duplicate_record.backing.ok_or(MemoryError::NotBacked)?;
+            let canonical_backing = canonical_record.backing.ok_or(MemoryError::NotBacked)?;
+            (duplicate_backing, canonical_backing)
+        };
+        let released =
+            self.prove_and_release_duplicate_backing(duplicate_backing, canonical_backing)?;
+        {
+            let record = duplicate_shard
+                .get_mut(&duplicate.id)
+                .ok_or(MemoryError::UnknownResource(duplicate.id))?;
+            Self::validate(duplicate, record)?;
+            Self::apply_shared_backing_fields(record, canonical, frame);
+            record.backing = Some(canonical_backing);
+        }
+        let owner = canonical_shard
+            .get_mut(&canonical.id)
+            .ok_or(MemoryError::UnknownResource(canonical.id))?;
+        Self::validate(canonical, owner)?;
+        owner.view_refs = owner.view_refs.saturating_add(1);
+        owner.update_dependency_flags();
+        Ok(released)
+    }
+
+    fn apply_share_identical_same_shard(
+        &self,
+        shard: &mut Shard,
+        duplicate: ResourceHandle,
+        canonical: ResourceHandle,
+        frame: FrameId,
+    ) -> Result<Bytes, MemoryError> {
+        let (duplicate_backing, canonical_backing) = {
+            let duplicate_record = shard
+                .get(&duplicate.id)
+                .ok_or(MemoryError::UnknownResource(duplicate.id))?;
+            Self::validate(duplicate, duplicate_record)?;
+            let canonical_record = shard
+                .get(&canonical.id)
+                .ok_or(MemoryError::UnknownResource(canonical.id))?;
+            Self::validate(canonical, canonical_record)?;
+            Self::validate_share_source(duplicate_record)?;
+            Self::validate_share_target(canonical_record)?;
+            if duplicate_record.size != canonical_record.size {
+                return Err(MemoryError::ContentMismatch);
+            }
+            let duplicate_backing = duplicate_record.backing.ok_or(MemoryError::NotBacked)?;
+            let canonical_backing = canonical_record.backing.ok_or(MemoryError::NotBacked)?;
+            (duplicate_backing, canonical_backing)
+        };
+        let released =
+            self.prove_and_release_duplicate_backing(duplicate_backing, canonical_backing)?;
+        {
+            let record = shard
+                .get_mut(&duplicate.id)
+                .ok_or(MemoryError::UnknownResource(duplicate.id))?;
+            Self::validate(duplicate, record)?;
+            Self::apply_shared_backing_fields(record, canonical, frame);
+            record.backing = Some(canonical_backing);
+        }
+        let owner = shard
+            .get_mut(&canonical.id)
+            .ok_or(MemoryError::UnknownResource(canonical.id))?;
+        Self::validate(canonical, owner)?;
+        owner.view_refs = owner.view_refs.saturating_add(1);
+        owner.update_dependency_flags();
+        Ok(released)
+    }
+
     /// Removes a coherent view without touching the owner's backing bytes.
     pub fn withdraw_view(&self, view: ResourceHandle) -> Result<(), MemoryError> {
         let owner_id = {
@@ -1305,6 +1520,106 @@ mod tests {
         let ledger = registry.ledger(0);
         assert_eq!(ledger.committed, 2048);
         assert_eq!(ledger.duplicate, 0);
+    }
+
+    #[test]
+    fn identical_committed_backings_are_shared_only_after_proof() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let canonical = declare(&registry, 50, 1024);
+        let duplicate = declare(&registry, 51, 1024);
+        registry.materialise(canonical, FrameId::new(1)).unwrap();
+        registry.materialise(duplicate, FrameId::new(1)).unwrap();
+        assert_eq!(registry.ledger(0).committed, 2048);
+
+        assert_eq!(
+            registry
+                .share_identical_backing(duplicate, canonical, FrameId::new(2))
+                .unwrap(),
+            1024
+        );
+        let ledger = registry.ledger(0);
+        assert_eq!(ledger.committed, 1024);
+        assert_eq!(ledger.occupied, 1024);
+        assert_eq!(ledger.duplicate, 0);
+
+        let shard = registry.shard(duplicate.id).read().unwrap();
+        assert_eq!(
+            shard.get(&duplicate.id).unwrap().backing_owner,
+            Some(canonical.id)
+        );
+        drop(shard);
+        assert!(
+            registry
+                .reclaim_candidates(&PressureController::default(), 8)
+                .is_empty()
+        );
+
+        registry.withdraw_view(duplicate).unwrap();
+        registry.observe_frame(FrameId::new(200), &PressureController::default());
+        assert_eq!(
+            registry.reclaim_candidates(&PressureController::default(), 8),
+            vec![canonical]
+        );
+    }
+
+    #[test]
+    fn different_backing_contents_fail_closed() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let canonical = declare(&registry, 52, 4);
+        let duplicate = declare(&registry, 53, 4);
+        registry.materialise(canonical, FrameId::new(1)).unwrap();
+        let duplicate_backing = registry.materialise(duplicate, FrameId::new(1)).unwrap();
+        let generation = registry
+            .shard(duplicate.id)
+            .read()
+            .unwrap()
+            .get(&duplicate.id)
+            .unwrap()
+            .backing
+            .unwrap()
+            .1;
+        registry
+            .backing
+            .write()
+            .unwrap()
+            .write_committed(duplicate_backing, generation, 0, &[1, 2, 3, 4])
+            .unwrap();
+        assert!(matches!(
+            registry.share_identical_backing(duplicate, canonical, FrameId::new(2)),
+            Err(MemoryError::ContentMismatch)
+        ));
+        let ledger = registry.ledger(0);
+        assert_eq!(ledger.committed, 8);
+        assert_eq!(ledger.occupied, 8);
+    }
+
+    #[test]
+    fn gpu_authority_and_dirty_sources_are_not_shared() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        let canonical = declare(&registry, 54, 64);
+        let gpu_source = declare(&registry, 55, 64);
+        let dirty_source = declare(&registry, 56, 64);
+        registry.materialise(canonical, FrameId::new(1)).unwrap();
+        registry.materialise(gpu_source, FrameId::new(1)).unwrap();
+        registry.materialise(dirty_source, FrameId::new(1)).unwrap();
+        registry
+            .submit_gpu_write(
+                gpu_source,
+                Fence::new(QueueId::GRAPHICS, FenceSerial::new(1)),
+            )
+            .unwrap();
+        registry
+            .mark_dirty(dirty_source, Range64::new(0, 8))
+            .unwrap();
+        assert!(matches!(
+            registry.share_identical_backing(gpu_source, canonical, FrameId::new(2)),
+            Err(MemoryError::ContentMismatch)
+        ));
+        assert!(matches!(
+            registry.share_identical_backing(dirty_source, canonical, FrameId::new(2)),
+            Err(MemoryError::DirtyPending)
+        ));
+        assert_eq!(registry.ledger(0).committed, 192);
     }
 
     #[test]

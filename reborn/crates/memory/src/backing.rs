@@ -35,6 +35,28 @@ pub trait BackingProvider {
     fn release(&mut self, id: BackingId, generation: Generation) -> Result<Bytes, MemoryError>;
     fn stats(&self) -> BackingStats;
 
+    /// Writes committed CPU-visible bytes. Used by synthetic uploads and
+    /// content-equality validation; the registry still owns dirty tracking.
+    fn write_committed(
+        &mut self,
+        _id: BackingId,
+        _generation: Generation,
+        _offset: Bytes,
+        _bytes: &[u8],
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::NotBacked)
+    }
+
+    /// Byte-for-byte comparison of two committed backings. Implementations
+    /// that cannot expose bytes must fail closed with `Ok(false)`.
+    fn committed_bytes_equal(
+        &self,
+        _left: (BackingId, Generation),
+        _right: (BackingId, Generation),
+    ) -> Result<bool, MemoryError> {
+        Ok(false)
+    }
+
     /// Final stage of the one bounded reclamation path. Heaps with no live
     /// blocks are dropped after their free lists have been drained by reuse.
     fn reclaim_empty_heaps(&mut self) -> Bytes {
@@ -125,6 +147,29 @@ impl BackingProvider for SyntheticBacking {
         Ok(())
     }
 
+    fn write_committed(
+        &mut self,
+        id: BackingId,
+        generation: Generation,
+        offset: Bytes,
+        bytes: &[u8],
+    ) -> Result<(), MemoryError> {
+        let size = self.validate(id, generation)?.size;
+        let start = usize::try_from(offset).map_err(|_| MemoryError::TooLarge)?;
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(MemoryError::TooLarge)?;
+        if u64::try_from(end).map_err(|_| MemoryError::TooLarge)? > size {
+            return Err(MemoryError::OutOfRange);
+        }
+        let reservation = self.reservations.get_mut(&id).expect("validated above");
+        let data = reservation.bytes.as_mut().ok_or(MemoryError::NotBacked)?;
+        data.get_mut(start..end)
+            .ok_or(MemoryError::OutOfRange)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
     fn decommit(&mut self, id: BackingId, generation: Generation) -> Result<Bytes, MemoryError> {
         let size = self.validate(id, generation)?.size;
         let reservation = self.reservations.get_mut(&id).expect("validated above");
@@ -155,6 +200,19 @@ impl BackingProvider for SyntheticBacking {
             empty_heaps: 0,
             reclaimed: self.reclaimed,
             reused_blocks: self.reused_blocks,
+        }
+    }
+
+    fn committed_bytes_equal(
+        &self,
+        left: (BackingId, Generation),
+        right: (BackingId, Generation),
+    ) -> Result<bool, MemoryError> {
+        let left = self.validate(left.0, left.1)?;
+        let right = self.validate(right.0, right.1)?;
+        match (left.bytes.as_deref(), right.bytes.as_deref()) {
+            (Some(left), Some(right)) => Ok(left == right),
+            _ => Ok(false),
         }
     }
 }
@@ -314,6 +372,35 @@ impl PooledBacking {
         }
         Ok(block)
     }
+
+    fn committed_bytes(
+        &self,
+        id: BackingId,
+        generation: Generation,
+    ) -> Result<Option<&[u8]>, MemoryError> {
+        let block = self.block(id, generation)?;
+        if !block.committed {
+            return Ok(None);
+        }
+        let heap = self
+            .heaps
+            .get(&block.class)
+            .ok_or(MemoryError::UnknownBacking(id))?;
+        let chunk = heap
+            .chunks
+            .get(block.chunk)
+            .ok_or(MemoryError::UnknownBacking(id))?;
+        let data = chunk
+            .data
+            .as_deref()
+            .ok_or(MemoryError::UnknownBacking(id))?;
+        let start = usize::try_from(block.offset).map_err(|_| MemoryError::TooLarge)?;
+        let len = usize::try_from(block.size).map_err(|_| MemoryError::TooLarge)?;
+        let end = start.checked_add(len).ok_or(MemoryError::TooLarge)?;
+        data.get(start..end)
+            .map(Some)
+            .ok_or(MemoryError::OutOfRange)
+    }
 }
 
 impl BackingProvider for PooledBacking {
@@ -391,6 +478,46 @@ impl BackingProvider for PooledBacking {
         self.committed_occupied = self.committed_occupied.saturating_add(size);
         let block = self.blocks.get_mut(&id).expect("validated above");
         block.committed = true;
+        Ok(())
+    }
+
+    fn write_committed(
+        &mut self,
+        id: BackingId,
+        generation: Generation,
+        offset: Bytes,
+        bytes: &[u8],
+    ) -> Result<(), MemoryError> {
+        let (class, chunk_index, base, start, size) = {
+            let block = self.block(id, generation)?;
+            if !block.committed {
+                return Err(MemoryError::NotBacked);
+            }
+            let base = usize::try_from(block.offset).map_err(|_| MemoryError::TooLarge)?;
+            let start = base
+                .checked_add(usize::try_from(offset).map_err(|_| MemoryError::TooLarge)?)
+                .ok_or(MemoryError::TooLarge)?;
+            let size = usize::try_from(block.size).map_err(|_| MemoryError::TooLarge)?;
+            (block.class, block.chunk, base, start, size)
+        };
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(MemoryError::TooLarge)?;
+        if end > base.saturating_add(size) {
+            return Err(MemoryError::OutOfRange);
+        }
+        let heap = self
+            .heaps
+            .get_mut(&class)
+            .ok_or(MemoryError::UnknownBacking(id))?;
+        let chunk = heap
+            .chunks
+            .get_mut(chunk_index)
+            .ok_or(MemoryError::UnknownBacking(id))?;
+        let data = chunk.data.as_mut().ok_or(MemoryError::NotBacked)?;
+        data.get_mut(start..end)
+            .ok_or(MemoryError::OutOfRange)?
+            .copy_from_slice(bytes);
         Ok(())
     }
 
@@ -480,6 +607,20 @@ impl BackingProvider for PooledBacking {
             reused_blocks: self.reused_blocks,
         }
     }
+
+    fn committed_bytes_equal(
+        &self,
+        left: (BackingId, Generation),
+        right: (BackingId, Generation),
+    ) -> Result<bool, MemoryError> {
+        match (
+            self.committed_bytes(left.0, left.1)?,
+            self.committed_bytes(right.0, right.1)?,
+        ) {
+            (Some(left), Some(right)) => Ok(left == right),
+            _ => Ok(false),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -520,6 +661,42 @@ mod tests {
                 found: generation
             })
         );
+    }
+
+    #[test]
+    fn committed_contents_are_compared_byte_for_byte() {
+        let mut backing = SyntheticBacking::default();
+        let (a, ga) = backing.reserve_or_reuse(4).unwrap();
+        let (b, gb) = backing.reserve_or_reuse(4).unwrap();
+        backing.commit(a, ga).unwrap();
+        backing.commit(b, gb).unwrap();
+        assert!(backing.committed_bytes_equal((a, ga), (b, gb)).unwrap());
+        backing.write_committed(a, ga, 0, &[1, 2, 3, 4]).unwrap();
+        assert!(!backing.committed_bytes_equal((a, ga), (b, gb)).unwrap());
+        backing.write_committed(b, gb, 0, &[1, 2, 3, 4]).unwrap();
+        assert!(backing.committed_bytes_equal((a, ga), (b, gb)).unwrap());
+        assert!(matches!(
+            backing.write_committed(a, ga, 3, &[0, 0]),
+            Err(MemoryError::OutOfRange)
+        ));
+    }
+
+    #[test]
+    fn pooled_committed_contents_are_compared_byte_for_byte() {
+        let mut backing = PooledBacking::default();
+        let (a, ga) = backing.reserve_or_reuse(64).unwrap();
+        let (b, gb) = backing.reserve_or_reuse(64).unwrap();
+        backing.commit(a, ga).unwrap();
+        backing.commit(b, gb).unwrap();
+        assert!(backing.committed_bytes_equal((a, ga), (b, gb)).unwrap());
+        backing.write_committed(a, ga, 0, &[9]).unwrap();
+        assert!(!backing.committed_bytes_equal((a, ga), (b, gb)).unwrap());
+        backing.write_committed(b, gb, 0, &[9]).unwrap();
+        assert!(backing.committed_bytes_equal((a, ga), (b, gb)).unwrap());
+        assert!(matches!(
+            backing.write_committed(b, gb.next(), 0, &[1]),
+            Err(MemoryError::StaleBacking { .. })
+        ));
     }
 
     #[test]
