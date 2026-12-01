@@ -111,12 +111,14 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
   at 48 kHz). That is the path that still outputs silence, so the transform pass-through is not the one to
   judge the phone by. The same session loaded a coprocessor flowgraph (`first coprocessor command of this kind
   command=1`, 18:19:02), the other silent path (`audio.rs`).
-- **The response's shape is named in the log, and can be dumped.** The first activation of each response prints
-  `audio DSP impulse response` with its first eight values, its largest and mean magnitude, and its mean step
-  between neighbours over that mean: a response in time order is smooth (a step well under 1), while frequencies
-  side by side are unrelated to their neighbours (0.7 to 1.3). A smooth response makes a bounded convolution for
-  mono 1,024-frame blocks implementable; the other does not. `VICTORY_DSP_IR_DUMP=<dir>` writes each response out
-  whole (`<n>-<kind>-<floats>.ir`, f32) when the log's summary is not enough.
+- **The response is named in the log, and can be dumped.** The first activation of each distinct response prints
+  `audio DSP impulse response` with its first eight values and its largest and mean magnitude. Which layout it is
+  in is **not** claimed: a room's decay in time order and a partition of its spectrum look alike in magnitude (a
+  mean step between neighbours reads ~1.04 for a decaying room response against ~1.29 interleaved and ~0.61 split,
+  so no threshold separates them), and the summary that would settle it is the response's own.
+  `VICTORY_DSP_IR_DUMP=<dir>` writes each response out whole (`<n>-<kind>-<floats>.ir`, f32), to settle it on one
+  session's data. A response that turns out to be in time order makes a bounded convolution for mono 1,024-frame
+  blocks implementable.
 - **A convolution can be heard without the layout.** `VICTORY_DSP_DRY=1` passes the command's input through with
   its gains, as a block transform already does, so a feature routed through a convolution stream (a call's voice,
   say) is heard unfiltered instead of not at all. Off by default: silence is right for a reverb send, whose

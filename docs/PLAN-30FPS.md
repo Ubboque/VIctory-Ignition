@@ -127,7 +127,9 @@ architecture, not another lever.
 cost is the title's pages or the write-combined destination is what the P2 copy gate must separate.
 Batch contiguous ranges into 1–4 MiB copies, copy only the front of the next submission, and keep
 the card-side compare so unchanged bytes are not re-sent. Target 23.7 → ≤ 10 ms. Risk: larger
-copies delay first use — measure the first frame after load too.
+copies delay first use — measure the first frame after load too. §6 narrows this: the bytes are
+read out of the title's pages whatever is sent, so a lever that only narrows the send cannot
+reach the target — the read itself has to get cheaper (larger pieces, fewer faults).
 
 **L3 — copyback.** Keep results on the card until the title reads them (`VICTORY_LAND_SKIP`
 already does part of this) and land on a worker behind a fence instead of the submitter. Target
@@ -151,23 +153,25 @@ merge pieces. Target 9.7 → ≤ 3 ms.
   0.1 MB / 33.3 ms low end in the raw log is the menu and load frames, not the house.)
 - So the copy switch is a **wash**, not a win and not a miss: some samples beat the 23.7 ms
   baseline and some are far worse. "Proven" is not a conclusion this sample supports.
-- **The send line measures the runs, not the verdict** (19:59:32, switch on): of **13.7 MB of
-  pages read** from title memory in that frame, 4.8 MB held nothing new and **2.1 MB had
-  changed** — sent up in **87,882 runs** of ~24 bytes each. So where it changes anything, the
-  switch's own copy volume is small and its copies are tens of thousands. It settles the A/B
-  neither way: the frame line's "copies" is **every** title-memory copy, not only the switch's,
-  and the two runs are different scenes — their frame-line medians are **21.5 MB / 20.7 ms**
-  with the switch on (207 lines, `…-194109`) against **44.6 MB / 24.4 ms** off (163 lines,
-  `…-191147`). Directional, no decision. Batched into 1–4 MiB copies (§5, L2) the runs would
-  cost less per byte; joining across a gap is not safe without knowing the ranges shaders write
-  (bytes between two changed dwords are the copy's older value, and sending them would undo a
-  shader's write).
+- **The code says why the switch cannot win as written** (19:59:32; `Shadow::take` vs
+  `Shadow::copy`): the on path still reads **every page of every refreshed span** — 13.7 MB of
+  pages in that frame — and only then compares, writing the **2.1 MB** that changed into the
+  copy instead of the span's whole bytes. The off path's `copy` moves the same span in one copy.
+  So both read the same bytes; the on path adds a compare pass and saves writes into
+  host memory, and `copy_stale` returns the span's bytes either way. That is why the frame
+  line's "copies" cannot tell the two runs apart (an earlier draft read 21.5 MB / 20.7 ms on
+  against 44.6 / 24.4 off as if it could; those are different scenes). What the switch does add
+  is measured: **87,882 runs** of ~24 bytes each, one per changed stretch, where the off path
+  writes whole spans. L2's lever therefore cannot be "send fewer bytes": it has to be "read
+  fewer pages", and the write watch cannot say which dwords of a page changed without the read
+  that finds them.
 
 **Both gates are open, not failed:** L1 is out (P1), and P2 needs the controlled A/B — the same
 window spot, standing still, **three 60 s windows off, then three on** — before anything is built
 or stopped. A single sample of a metric that spans 15.9–90.7 ms in one scene cannot decide it.
-The send line adds one measured cause — the runs are tens of thousands — and leaves the decision
-where it was: with the controlled windows.
+The controlled windows still decide; what they must record is the send's own spans
+(`VICTORY_TIMELINE`'s "copies in the card's memory: what changed" and ": taken"), not the frame
+line's copies.
 
 **P3/P4 — only after P2 passes.** A/B L2 copies, L3 copyback and L4 lists in the P0 scene, one
 checkpoint each, then 60 s at the §1 numbers with the p99 frame's causes attributed to them.
@@ -176,8 +180,9 @@ checkpoint each, then 60 s at the §1 numbers with the p99 frame's causes attrib
 
 1. P0/P1 (done 2026-12-01: P1 failed — §2b).
 2. P2 controlled A/B (standing still, three 60 s windows off, then three on,
-   `VICTORY_SEND_CHANGED`); stop only if every on-run's copies and p50 are below every
-   off-run's by a margin.
+   `VICTORY_SEND_CHANGED`); stop only if every on-run's **send spans** (`VICTORY_TIMELINE`) and
+   p50 are below every off-run's by a margin — not the frame line's copies, which both paths
+   report alike (§6).
 3. L2 copies → tag `cp50-copy-batches`.
 4. L3 copyback → tag `cp51-land-async`.
 5. L4 lists only if the gate still misses → tag `cp52-list-offload`.
@@ -199,10 +204,10 @@ without its own switch.
 ## 9. Immediate next actions
 
 - P1 done (§2b): the filter is 2.2 ms; L1 is out.
-- P2 §6 is **open, with one measured cause named**: 2.1 MB a frame in 87,882 runs (19:59:32),
-  while the run's frame lines median 21.5 MB / 20.7 ms against 44.6 / 24.4 off in a different
-  scene. The controlled A/B still decides; batching the runs (L2) is the next lever and is not
-  built.
+- P2 §6 is open, and the code says why it cannot win as written: the on path reads the same
+  pages as the off path and adds a compare and 87,882 runs. Before another A/B, record the send's
+  own spans with `VICTORY_TIMELINE` rather than the frame line's copies, which `copy_stale`
+  reports the same in both paths.
 - If the batched send wins: build the switch on and keep L2/L3. If not: **no lever this plan
   knows reaches native 30 on this CPU** — the only remaining path is an upload architecture
   that does not copy the shadow at 1.8 GB/s.

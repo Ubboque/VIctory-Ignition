@@ -16,13 +16,12 @@
 //! the input through with the command's gains instead: audible, unfiltered.
 //!
 //! Each response is named in the log once, when its stream is activated: its
-//! first eight values, its largest and mean magnitude, and its mean step
-//! between neighbours over that mean. A response in time order is smooth —
-//! its neighbours are close, so the step is well under 1 — where frequencies
-//! side by side are unrelated to their neighbours (a step of 0.7 to 1.3).
-//! `VICTORY_DSP_IR_DUMP=<dir>` writes each response out whole
-//! (`<n>-<kind>-<floats>.ir`, f32 little-endian), to try its layout on one
-//! session's own data.
+//! first eight values and its largest and mean magnitude. Which of the two
+//! layouts it is in is not claimed: a room's decay in time order and a
+//! partition of its spectrum look alike in magnitude, so no summary of the
+//! numbers alone settles it. `VICTORY_DSP_IR_DUMP=<dir>` writes each response
+//! out whole (`<n>-<kind>-<floats>.ir`, f32 little-endian), to settle it on
+//! one session's own data.
 //!
 //! A stream of any other kind is a block transform: the title hands it an
 //! input block and reads an output one. Its exact math is not documented
@@ -315,10 +314,6 @@ struct Shape {
     max: f32,
     /// Its mean magnitude.
     mean: f32,
-    /// Its mean step between neighbours over `mean`: well under 1 for a
-    /// response in time order, 0.7 to 1.3 for frequencies side by side (see
-    /// the module's comment).
-    step: f32,
 }
 
 /// [`Shape`] of an impulse response.
@@ -330,17 +325,7 @@ fn profile(ir: &[f32]) -> Shape {
     } else {
         ir.iter().map(|v| v.abs()).sum::<f32>() / ir.len() as f32
     };
-    let step = if ir.len() < 2 || mean == 0.0 {
-        0.0
-    } else {
-        ir.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f32>() / (ir.len() - 1) as f32 / mean
-    };
-    Shape {
-        first,
-        max,
-        mean,
-        step,
-    }
+    Shape { first, max, mean }
 }
 
 /// A response's fingerprint: the bytes of its floats, hashed. A second stream
@@ -463,37 +448,19 @@ mod tests {
         assert!(passes(2));
     }
 
-    /// A deterministic value in [0, 1) for a test: no random generator, so a
-    /// failure is always the same failure.
-    fn noise(mut x: u32) -> f32 {
-        x ^= x >> 16;
-        x = x.wrapping_mul(0x7feb_352d);
-        x ^= x >> 15;
-        x = x.wrapping_mul(0x846c_a68b);
-        x ^= x >> 16;
-        (x >> 8) as f32 / 16_777_216.0
-    }
-
-    /// A response in time order has neighbours that are close; frequencies
-    /// side by side do not. The step between neighbours is what tells the two
-    /// layouts apart, so its meaning is pinned here rather than assumed.
+    /// The shape says only what it can: the first values and the magnitudes.
+    /// A response is named by its bytes, so two of one size are told apart.
     #[test]
-    fn a_response_in_time_order_is_smoother_than_frequencies_side_by_side() {
-        let timed: Vec<f32> = (0..4096)
-            .map(|i| {
-                let t = i as f32 / 48_000.0;
-                (t * 880.0).sin() * (-t * 8.0).exp()
-            })
-            .collect();
-        let shape = profile(&timed);
-        assert!(shape.step < 0.2, "time order: step {}", shape.step);
-        assert!(shape.max > 0.5);
-        let mixed: Vec<f32> = (0..4096).map(|i| noise(i as u32) * 2.0 - 1.0).collect();
-        let shape = profile(&mixed);
-        assert!(shape.step > 0.5, "unrelated neighbours: step {}", shape.step);
-        assert_ne!(fingerprint(&timed), fingerprint(&mixed));
+    fn the_shape_names_the_first_values_and_the_magnitudes() {
+        let ir = [0.5f32, -1.5, 0.0, 0.25];
+        let shape = profile(&ir);
+        assert_eq!(shape.first, [0.5, -1.5, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(shape.max, 1.5);
+        assert_eq!(shape.mean, 0.5625);
         assert_eq!(profile(&[]).mean, 0.0);
-        assert_eq!(profile(&[1.0]).step, 0.0);
+        assert_eq!(profile(&[]).max, 0.0);
+        assert_ne!(fingerprint(&ir), fingerprint(&[0.5, -1.5, 0.0, 0.5]));
+        assert_eq!(fingerprint(&ir), fingerprint(&[0.5, -1.5, 0.0, 0.25]));
         assert_eq!(fingerprint(&[]), 0xcbf2_9ce4_8422_2325);
     }
 
