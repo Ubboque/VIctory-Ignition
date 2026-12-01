@@ -49,6 +49,20 @@ run in adjacent seconds, not the same frame.
 Copies: 45.0 MB in 24.4 ms is **1.84 GB/s**; 118.4 MB in 145.8 ms is **0.81 GB/s**. This is a
 host copy out of the title's pages, so the 30k faults/s are part of the cost — not a PCIe limit.
 
+### 2b. P1 result — measured 2026-12-01 19:17, house scene
+
+`victory-nvidia-20261201-191147.log` (release + diagnostics, the new filter/update split):
+
+- Frame **69.5 ms**, p50 67.5, preparing 55.4–65.1, GPU wait 0.0, copyback **11.4 ms**.
+- Refresh **20.6 ms** in 38 flushes of 8,407 spans: **the filter is 1.3–1.4 ms; the updates it
+  keeps are 10.2–12.9 ms** (the rest is the watch asking and queueing).
+- Copies to the card **23.7 ms / 42.4 MB = 1.79 GB/s**. The title's own copies are only
+  6,883 / 4.6 MB; the rest is refreshed bytes going up.
+
+**Verdict: L1 as planned is dead.** Skipping clean spans can save at most ~1.3 ms, not 17.6.
+The 22.6 ms "refresh" in §2 was the copying after the filter, not the filter. The money is in
+one 42 MB move to upload memory at 1.8 GB/s (23.7 ms) and the copyback (11.4 ms).
+
 ## 3. What the numbers say
 
 - **The GPU is not the wall.** GPU wait is 0–2 ms while the submitting thread spends 54–209 ms.
@@ -81,6 +95,23 @@ The margin on L1–L3 alone is too thin to commit to; **L4 is part of the requir
 reserve. The heavier minute (35.2 refresh) would give more headroom, but the gate uses the
 best sample so the plan cannot pass on a lucky frame.
 
+**After P1 the arithmetic above no longer holds.** The measured removable work is:
+
+| Measured lever | Now | Target | Saving |
+|---|---|---|---|
+| copies to the card (42 MB at 1.79 GB/s) | 23.7 ms | ≤ 10 ms (≥4 GB/s) | 13.7 |
+| copyback | 11.4 ms | ≤ 4 ms | 7.4 |
+| refresh updates | 12 ms | ≤ 8 ms | 4.0 |
+| **total** | | | **25.1 ms** against a 36.9 ms gap |
+
+That is **11.8 ms short**, so the plan's own rule says stop: 30 fps is not reachable by these
+levers as stated. The remaining question is the 42 MB itself: `VICTORY_SEND_CHANGED` is off, and
+the copy path writes 42 MB a frame into write-combined upload memory at 1.79 GB/s, then the
+shadow already holds the same bytes. If sending only changed ranges cuts the 42 MB, or a
+streaming-store copy takes 1.79 GB/s to ≥4 GB/s, or the shadow update and the upload become one
+pass, the gap can close. If not, 30 fps native is out of reach on this CPU and the honest next
+step is a lower target or a different upload architecture, not another lever.
+
 ## 5. The levers
 
 **L1 — stop re-walking spans the watch did not touch.** `host.rs:3202` filters per span with
@@ -103,6 +134,11 @@ already does part of this) and land on a worker behind a fence instead of the su
 merge pieces. Target 9.7 → ≤ 3 ms.
 
 ## 6. The proof before building (go/no-go)
+
+**Status after P1: the plan stops at its first gate** (see §2b and §4). No behaviour change was
+written. The next gate is a copy prototype: measure `VICTORY_SEND_CHANGED=1`, a streaming-store
+copy into upload memory, and a single-pass update+upload. Only if their combined saving clears
+36.9 ms does the work resume; otherwise the report is that 30 fps is not reachable here.
 
 No behaviour change is written until P1 and P2 pass. A diagnostics-only timer (no behaviour) is
 allowed for P1. If a gate fails, the plan stops and reports the shortfall.
