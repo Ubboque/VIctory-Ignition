@@ -9179,9 +9179,9 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// the submitting thread - the clean filter, and the updates it kept - and
 /// the flushes they were in (diagnostics; the frame line's refreshes number
 /// is their sum).
-pub(crate) static REFRESH_PARTS: [std::sync::atomic::AtomicU64; 2] =
+static REFRESH_PARTS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-pub(crate) static REFRESH_FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REFRESH_FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its

@@ -71,18 +71,21 @@ one 42 MB move to upload memory at 1.8 GB/s (23.7 ms) and the copyback (11.4 ms)
 - **Three serial stages on the submitter are the wall**: refresh (22.6–141.5 ms), copies to the
   card (15.5–145.8 ms), copyback (10.9–33 ms). In the best minute they are 58 ms of the 63.1 ms
   frame; in the tail they are ~320 ms against a 33.3 ms target.
-- Refresh is proportional to **spans**, not dirty bytes: 6,958 of 7,990 spans are known clean and
-  still walked every flush; 43 flushes at 22.6 ms is 0.53 ms a flush.
+- The P1 split (§2b) puts the cost inside refresh in the **copying** (12.9 ms), not the span
+  filter (2.2 ms): the clean spans are found cheaply; the bytes are moved when they changed.
 - The heap pass runs on `victory-aside` (`host/aside.rs:60`) and is not counted as a submitter
   saving. Reclaim (8.22 ms) is off-thread too, but competes for memory bandwidth.
-- The write watch already answers "was this address written" in 0.7 ms of 5.5; the cost is the
-  **per-span re-walk**, not the journal.
+- The write watch's asking is a separate 6.0 ms a frame on the submitting thread; the filter's
+  own journal questions are inside the 2.2 ms. The 42 MB upload (23.7 ms) is the largest single
+  stage left.
 
 ## 4. The gap and what must fall
 
 - p50 66.9 → 30 needs **36.9 ms**; p99 98.5 → 34 needs 64.5 ms.
-- The three stages are serial on the submitter (refresh → copies → copyback), so their savings
-  add. Against the **honest** refresh sample (22.6, not 35.2):
+- As first written, before P1 measured the split (kept as the record; §2b supersedes its L1 row):
+
+the three stages are serial on the submitter (refresh → copies → copyback), so their savings
+add. Against the **honest** refresh sample (22.6, not 35.2):
 
 | Lever | Now | Target | Saving | Owner / measure point |
 |---|---|---|---|---|
@@ -116,12 +119,10 @@ step is a lower target or a different upload architecture, not another lever.
 
 ## 5. The levers
 
-**L1 — stop re-walking spans the watch did not touch.** `host.rs:3202` filters per span with
-`spans.retain(... nothing_new_j(...))`; the watch is an address-range journal, not a per-list
-one. Ask the journal once per covered range (as the shadow copy already does), and walk spans
-only in the groups the journal says were written. Target 22.6 → ≤ 5 ms. Risk: a missed mark is a
-stale read — the per-span journal stays as fallback, and the A/B must show identical bytes
-landed for 60 s.
+**L1 (disproved by P1, kept as a record).** The plan proposed skipping clean spans by asking
+the range journal once. P1 measured the whole filter at 2.2 ms of a 20.6 ms refresh, so the walk
+is not the cost and L1 could save ~2 ms at most. The copying after it (12.9 ms) and the 42 MB
+upload (23.7 ms) are where the time is.
 
 **L2 — copies to the card.** 45 MB at 1.84 GB/s is host-page-bound; batch contiguous ranges into
 1–4 MiB copies, copy only the front of the next submission, and keep the card-side compare so
