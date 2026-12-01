@@ -232,9 +232,9 @@ pub extern "system" fn XDspSubmitCommand(
             // separate ones).
             unsafe {
                 let (input, output) = (command.input, command.output);
-                let channels = stream.channels as usize;
+                let channels = (stream.channels as usize).clamp(1, 2);
                 for i in 0..samples {
-                    let gain = command.gains[i % channels.min(2)];
+                    let gain = command.gains[i % channels];
                     output.add(i).write(input.add(i).read() * gain);
                 }
             }
