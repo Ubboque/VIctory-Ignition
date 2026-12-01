@@ -54,12 +54,14 @@ host copy out of the title's pages, so the 30k faults/s are part of the cost —
 `victory-nvidia-20261201-191147.log` (release + diagnostics, the new filter/update split):
 
 - Frame **69.5 ms**, p50 67.5, preparing 55.4–65.1, GPU wait 0.0, copyback **11.4 ms**.
-- Refresh **20.6 ms** in 38 flushes of 8,407 spans: **the filter is 1.3–1.4 ms; the updates it
-  keeps are 10.2–12.9 ms** (the rest is the watch asking and queueing).
+- Refresh **20.6 ms** in 38 flushes of 8,407 spans, split on that same frame: **2.2 ms filtering,
+  12.9 ms updating**; over 19:17:15–22 the filter is 1.6–2.3 ms and the updates 12.2–14.8 ms.
+  The other ~5.5 ms is span gathering and queueing; the watch asking is a separate 6.0 ms in
+  the preparing line.
 - Copies to the card **23.7 ms / 42.4 MB = 1.79 GB/s**. The title's own copies are only
   6,883 / 4.6 MB; the rest is refreshed bytes going up.
 
-**Verdict: L1 as planned is dead.** Skipping clean spans can save at most ~1.3 ms, not 17.6.
+**Verdict: L1 as planned is dead.** Skipping clean spans can save at most ~2 ms, not 17.6.
 The 22.6 ms "refresh" in §2 was the copying after the filter, not the filter. The money is in
 one 42 MB move to upload memory at 1.8 GB/s (23.7 ms) and the copyback (11.4 ms).
 
@@ -135,10 +137,11 @@ merge pieces. Target 9.7 → ≤ 3 ms.
 
 ## 6. The proof before building (go/no-go)
 
-**Status after P1: the plan stops at its first gate** (see §2b and §4). No behaviour change was
-written. The next gate is a copy prototype: measure `VICTORY_SEND_CHANGED=1`, a streaming-store
-copy into upload memory, and a single-pass update+upload. Only if their combined saving clears
-36.9 ms does the work resume; otherwise the report is that 30 fps is not reachable here.
+**Status after P1: the plan stops at this gate** (see §2b and §4). No behaviour change was
+written. The deciding measurement is the copy prototype: `VICTORY_SEND_CHANGED=1` (off today),
+a streaming-store copy into upload memory, and a single-pass update+upload. Only if their
+combined saving clears 36.9 ms does the work resume; otherwise the report is that 30 fps is not
+reachable here.
 
 No behaviour change is written until P1 and P2 pass. A diagnostics-only timer (no behaviour) is
 allowed for P1. If a gate fails, the plan stops and reports the shortfall.
