@@ -123,11 +123,6 @@ architecture, not another lever.
 
 ## 5. The levers
 
-**L1 (disproved by P1, kept as a record).** The plan proposed skipping clean spans by asking
-the range journal once. P1 measured the whole filter at 2.2 ms of a 20.6 ms refresh, so the walk
-is not the cost and L1 could save ~2 ms at most. The copying after it (12.9 ms) and the 42 MB
-upload (23.7 ms) are where the time is.
-
 **L2 — copies to the card.** 42.4 MB at 1.79 GB/s (§2b) goes into upload memory; whether the
 cost is the title's pages or the write-combined destination is what the P2 copy gate must separate.
 Batch contiguous ranges into 1–4 MiB copies, copy only the front of the next submission, and keep
@@ -146,25 +141,23 @@ merge pieces. Target 9.7 → ≤ 3 ms.
 
 **P1 (done 2026-12-01): failed.** The filter is 2.2 ms; L1 is out (§2b). No lever is written.
 
-**P2 (run 2026-12-01 19:47–19:52): inconclusive.** `victory-nvidia-20261201-194109.log` with
-`VICTORY_SEND_CHANGED=1` and the fixed counter (it prints `in 41 flushes` now):
+**P2 (run 2026-12-01 19:48–19:59): inconclusive.** `victory-nvidia-20261201-194109.log` with
+`VICTORY_SEND_CHANGED=1` and the fixed counter (it prints real flushes, 1–25 a frame):
 
 - Title screen **30.0 fps, p99 33.6**.
-- The house scene is not a controlled sample: the player moved and the scene streamed, and over
-  19:48–19:53 the frame line spans **p50 33.3–134.9**, copies **0.3–90.7 ms / 0.1–97.9 MB**,
-  reclaim **0.66–357.5 ms**. The title's own copies fell to **1.4–3.4 MB** (from 4.6).
-- So the copy switch is a **wash**, not a win and not a miss: some samples fall below the
-  23.7 ms baseline and some far above. "Proven" is not a conclusion this sample supports.
+- The house scene (97 frames with preparing ≥ 10 ms) is not controlled: the player moved and
+  the scene streamed. It spans **p50 33.3–134.9**, copies **15.9–90.7 ms / 19.2–64.9 MB**,
+  reclaim **3.40–357.5 ms**; the title's own copies fall to **1.4–3.4 MB** (from 4.6). (The
+  0.1 MB / 33.3 ms low end in the raw log is the menu and load frames, not the house.)
+- So the copy switch is a **wash**, not a win and not a miss: some samples beat the 23.7 ms
+  baseline and some are far worse. "Proven" is not a conclusion this sample supports.
 
-**Both gates are open, not failed:** L1 is out (P1), and P2 needs a controlled A/B — the same
-window spot, standing still, 60 s off and 60 s on — before anything is built or stopped. The
-full ranges above are the evidence; a slice of them (26–38 ms) was quoted before and was wrong.
+**Both gates are open, not failed:** L1 is out (P1), and P2 needs the controlled A/B — the same
+window spot, standing still, **three 60 s windows off, then three on** — before anything is built
+or stopped. A single sample of a metric that spans 15.9–90.7 ms in one scene cannot decide it.
 
-**P3 — A/B each remaining lever in the P0 scene.** L2 copies, L3 copyback, L4 lists; one
-checkpoint each, accepted only if its stage falls by ≥ 60% of target and p50 does not regress.
-
-**P4 — acceptance.** After the levers that pass: 60 s at the §1 numbers, the p99 frame's causes
-attributed to them. Only then are they made defaults.
+**P3/P4 — only after P2 passes.** A/B L2 copies, L3 copyback and L4 lists in the P0 scene, one
+checkpoint each, then 60 s at the §1 numbers with the p99 frame's causes attributed to them.
 
 ## 7. Order, checkpoints, rollback
 
@@ -193,7 +186,8 @@ without its own switch.
 ## 9. Immediate next actions
 
 - P1 done (§2b): the filter is 2.2 ms; L1 is out.
-- P2 (§2c) is a wash: stand still in the same window spot for 60 s with the switch off, then
-  60 s with `VICTORY_SEND_CHANGED=1`, and compare the on-run's copies and p50 with the off-run's.
-- If the on-run wins: build the switch on and keep L2/L3. If not: the levers are out, and the
-  only remaining path is an upload architecture that does not copy the shadow at 1.8 GB/s.
+- P2 §6 is a wash: stand still in the same window spot for three 60 s windows off, then three
+  with `VICTORY_SEND_CHANGED=1`; every on-window's copies and p50 must be below every off-window's.
+- If it wins: build the switch on and keep L2/L3. If not: **no lever this plan knows reaches
+  native 30 on this CPU** — the only remaining path is an upload architecture that does not copy
+  the shadow at 1.8 GB/s.
