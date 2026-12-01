@@ -1,173 +1,166 @@
 # Plan: stable native 30 fps — the measured wall, what must fall, and the proof before building
 
-Written 2026-12-01. Branch `reborn-hybrid`. **Nothing here is built yet**, by request: the
-plan's last section defines what has to be measured to *know* the target is reachable before
-a line of it is written.
+Written 2026-12-01. Branch `reborn-hybrid`. **Nothing here is built yet**, by request: §6
+defines what has to be measured to *know* the target is reachable before any of it is written.
+
+Every figure names its log and timestamp; nothing is averaged across runs.
 
 ## 1. What "stable native 30" means
 
-- Native frames (no frame generation), 33.3 ms apart, in a **streaming interior scene** — the
-  house with the sunlit window, the scene the user sees as "interiors look bugged".
-- Acceptance, over a **60 s window** (pipelines warm): p50 ≤ 30 ms, p99 ≤ 33.3 ms, max ≤ 50 ms,
-  **zero frames ≥ 50 ms**, no frame ≥ 100 ms. GPU work ≤ 30 ms a frame.
-- The window cinematic (3,858–4,675 draws) is the reproducible proxy. The HLE keyboard path
-  maps only face buttons, so the player cannot be walked through the world by the harness; a
-  claim about "gameplay" has to be made on this scene, and the menu (30.0 fps already) and the
-  dream scene (28.9 fps) are the controls that show the ceiling is real.
+Native frames (no frame generation) in the **streaming interior scene** — the house with the
+sunlit window, the scene the user sees as "interiors look bugged" — after pipelines and
+streaming have warmed, over a 60 s window:
 
-## 2. Baseline, measured (no ray tracing; 2,048 MB BAR / 512 KiB windows; strip 256)
+- **p50 ≤ 30 ms**, **p99 ≤ 34 ms**, **max ≤ 50 ms**.
+- GPU **wait** ≤ 5 ms a frame (the log's "on the GPU" is a wait, not GPU busy).
+- Host memory no worse than this scene's baseline: committed ≤ **21.4 GB**, free ≥ **400 MB**,
+  hard faults ≤ **35k/s**; shared GPU ≤ **4.2 GB**.
 
-| Stage | Steady house (`…-180947`, 17:32) | Heavy stream (`…-180947`, 18:33) | Window sample (`…-054348`) |
-|---|---|---|---|
-| Frame | **63.5 ms** p50 69.1 | **304.6 ms** p50 121.8 | **67.0 ms** p50, p99.9 103 |
-| Native fps | 13.9–15.8 | 3.3 | 14.9 |
-| Preparing (submitter) | 52.8 ms | 209.3 ms | 53.8–56.9 ms |
-| Lists' steps in it | ~48 ms | **158.4 ms** | — |
-| … of which refresh | **35.2 ms** in 46 flushes of 8,927 spans (7,699 clean) | **141.5 ms** in 39 flushes of 12,638 (11,021 clean) | 19.2 ms |
-| Copies to the card | **24.3 ms** / 40.7 MB | **145.8 ms** / 118.4 MB | 14.0 ms |
-| Copyback | 11.1 ms | 16–33 ms | 12.1 ms |
-| Heap passes | 15.0 ms | 10–24 ms | 7.4 ms |
-| List translation (all workers) | 41,835 calls / 532.6 ms, 6 workers | 73,880 calls / 1,643.5 ms | 34,976–35,042 calls |
-| Waiting for the submission lock | 0–34 ms | 33.9 ms | — |
-| Textures | 1.8 ms / 31.1 MB | 3.5 ms / 37.2 MB | — |
-| On the GPU | 0–2 ms attributed | 0–2 ms | GPU near idle |
-| Committed / free / faults | 21.1 GB / 185 MB / 26–66k/s | same | 17.4 GB / 2,160 MB / — |
-| Shared GPU | 1,964 MB | 1,964 MB | 1,964 MB |
+The window cinematic (2,210–4,675 draws) is the reproducible proxy. The HLE keyboard path maps
+only face buttons, so the harness cannot walk the player; a gameplay claim needs the user's
+hands or a new input mapping, which is out of scope here.
 
-The menu already runs **30.0 fps with p99.9 34.1 ms** and 0.2–2.7 ms of preparing, and the
-dream scene runs **28.9 fps**. So 33.3 ms frames are reachable by this layer; the gap is the
-work that streaming interiors add.
+**Control, not proof:** the warm menu in `victory-nvidia-20261201-174455.log` at 17:45:52 runs
+**30.0 fps, 33.3 ms, p50 33.3, p99 33.5, max 33.5** with 0.2 ms preparing. It shows the layer's
+fixed cost can sit at 33.3 ms; it does not show the scene can.
+
+## 2. Baseline — one scene, per-cell sources
+
+Scene: `victory-nvidia-20261201-172321.log`, window/house, 1080→1440 DLSS performance, no ray
+tracing, 2,723 draws/frame. The refresh line (17:31:59) and the fps line (17:31:16) are the same
+run in adjacent seconds, not the same frame.
+
+| Stage | 17:31:16 fps line | 17:31:59 preparing line | Heavier minute (17:28:46) | Heavy stream (`…-180947`, 18:32:59 / 18:33:16) |
+|---|---|---|---|---|
+| Frame | 63.1 ms, **15.8 fps** | 64.5 ms submissions | 92.8 ms submissions | 182.6 / **304.6 ms** |
+| p50 / p99 | 66.9 / 98.5 | — | — | 121.8 / 500.0 |
+| Preparing | 53.6 | 64.5 | 92.8 | 182.6 / 209.3 |
+| Refresh | — | **22.6 ms**, 43 flushes of 7,990 (6,958 clean) | **35.2 ms**, 46 flushes of 8,927 (7,699 clean) | 128.2 ms, 40 flushes of 8,151 / **141.5 ms**, 39 flushes of 12,638 |
+| Lists' steps | — | 32.3 (refresh 22.6 + 9.7 other) | 48.3 | 42.8–144.7 / **158.4** |
+| Copies to the card | 24.4 / 45.0 MB | 15.5 | 24.3 | 21.1–26.4 / **145.8 ms, 118.4 MB** |
+| Copyback | 10.9 / 0.4 MB | — | 11.1 | 14–33 / 16–33 |
+| List translation, all workers | — | — | 41,835 / 532.6 ms, 6 workers | 52,556 / 722.0 / 73,880 / 1,643.5 |
+| Write watch | — | 5.5 (0.7 finding what to ask) | 1.3 | 6.2–8.4 |
+| Textures | 2.4 / 33.1 MB | — | — | 1.1–3.5 |
+| Reclaim (off-thread) | 8.22 | — | — | 3.2–7.6 |
+| GPU wait | 0.8 | — | 2.1 | 0–2 |
+| Memory (17:32:59) | 21,305 MB committed, 504 MB free, 30,035 faults/s, shared GPU 3,858 / 7,452 MB | | | 21.1 GB, 185 MB, 26–66k/s |
+
+Copies: 45.0 MB in 24.4 ms is **1.84 GB/s**; 118.4 MB in 145.8 ms is **0.81 GB/s**. This is a
+host copy out of the title's pages, so the 30k faults/s are part of the cost — not a PCIe limit.
 
 ## 3. What the numbers say
 
-- **The GPU is not the wall.** 0–2 ms of GPU work is attributed in these samples while the
-  submitting thread spends 53–209 ms preparing. The scene is CPU-side.
-- **The wall is three algorithms, not a hundred small things**: refresh span filtering
-  (35–142 ms), copies to the card (24–146 ms), and copyback/landing (11–33 ms). Together they
-  are 70–320 ms a frame against a 33.3 ms target.
-- Both the steady scene and the worst tail show the *same* three components growing together,
-  so a fix that halves them is testable in either.
-- The 11,021 of 12,638 spans "known to copy nothing" are walked and filtered every flush.
-  The work is proportional to *spans*, not to *dirty bytes* — that is why it scales with the
-  scene instead of staying flat.
-- 40.7 MB at 24.3 ms is ~1.7 GB/s; 118.4 MB at 145.8 ms is ~0.8 GB/s. PCIe 4.0 x16 has
-  ~25 GB/s, so the copies are call-bound, not bandwidth-bound.
+- **The GPU is not the wall.** GPU wait is 0–2 ms while the submitting thread spends 54–209 ms.
+- **Three serial stages on the submitter are the wall**: refresh (22.6–141.5 ms), copies to the
+  card (15.5–145.8 ms), copyback (10.9–33 ms). In the best minute they are 58 ms of the 63.1 ms
+  frame; in the tail they are ~320 ms against a 33.3 ms target.
+- Refresh is proportional to **spans**, not dirty bytes: 6,958 of 7,990 spans are known clean and
+  still walked every flush; 43 flushes at 22.6 ms is 0.53 ms a flush.
+- The heap pass runs on `victory-aside` (`host/aside.rs:60`) and is not counted as a submitter
+  saving. Reclaim (8.22 ms) is off-thread too, but competes for memory bandwidth.
+- The write watch already answers "was this address written" in 0.7 ms of 5.5; the cost is the
+  **per-span re-walk**, not the journal.
 
-## 4. The gap arithmetic
+## 4. The gap and what must fall
 
-- Steady: 69.1 → 33.3 needs **36 ms** off the critical path.
-- Heavy: 121.8 → 33.3 needs **89 ms**.
-- The identified removable work:
+- p50 66.9 → 30 needs **36.9 ms**; p99 98.5 → 34 needs 64.5 ms.
+- The three stages are serial on the submitter (refresh → copies → copyback), so their savings
+  add. Against the **honest** refresh sample (22.6, not 35.2):
 
-| Lever | Now | Target | Saving |
-|---|---|---|---|
-| L1 refresh: dirty-page bitmap instead of re-walking every span | 35–142 ms | ≤ 5 ms | 30–137 |
-| L2 copies: fewer, larger, only what the frame reads | 24–146 ms | ≤ 10 ms | 14–136 |
-| L3 copyback/landing: keep on the card, land asynchronously | 11–33 ms | ≤ 4 ms | 7–29 |
-| L4 list translation: fewer pieces and flushes on the submitter | 48 ms (lists' steps) | ≤ 15 ms | 33 |
-| L5 heap passes off the submitter | 15 ms | ≤ 5 ms | 10 |
-| L6 submission-lock contention | 0–34 ms | ≤ 2 ms | up to 32 |
+| Lever | Now | Target | Saving | Owner / measure point |
+|---|---|---|---|---|
+| L1 refresh | 22.6 ms, 43 flushes, 7,990 spans | ≤ 5 ms | 17.6 | `host.rs::strip_clean` + `watch` |
+| L2 copies to the card | 24.4 ms / 45 MB | ≤ 10 ms | 14.4 | send path, `host.rs` |
+| L3 copyback | 10.9 ms | ≤ 4 ms | 6.9 | `land`, `host.rs` |
+| **L1–L3** | | | **38.9** | 5% margin over 36.9 |
+| L4 lists' other work | 9.7 ms | ≤ 3 ms | 6.7 | `list::thin`, submitter side |
+| **L1–L4** | | | **45.6** | 24% margin |
 
-L1–L3 are 51 ms of measured steady work against a 36 ms gap: even after 30% overlap and
-contention loss they clear it. The heavy 89 ms needs L1–L4. That is the case for feasibility —
-but it is a *paper* case until §5 measures the components on the real path.
+The margin on L1–L3 alone is too thin to commit to; **L4 is part of the required set**, not a
+reserve. The heavier minute (35.2 refresh) would give more headroom, but the gate uses the
+best sample so the plan cannot pass on a lucky frame.
 
-## 5. The proof before building (go/no-go)
+## 5. The levers
 
-No feature is written until all of P1 and P2 pass. If any gate fails, the plan stops and the
-measured shortfall is reported instead.
+**L1 — stop re-walking spans the watch did not touch.** `host.rs:3202` filters per span with
+`spans.retain(... nothing_new_j(...))`; the watch is an address-range journal, not a per-list
+one. Ask the journal once per covered range (as the shadow copy already does), and walk spans
+only in the groups the journal says were written. Target 22.6 → ≤ 5 ms. Risk: a missed mark is a
+stale read — the per-span journal stays as fallback, and the A/B must show identical bytes
+landed for 60 s.
 
-**P0 — a frozen scene.** Capture one reproducible 60 s run of the house scene with the
-current build (start, wait for the window, no ray tracing) and keep its log as the baseline.
-Every later comparison is the same scene, same build profile, same 60 s.
+**L2 — copies to the card.** 45 MB at 1.84 GB/s is host-page-bound; batch contiguous ranges into
+1–4 MiB copies, copy only the front of the next submission, and keep the card-side compare so
+unchanged bytes are not re-sent. Target 24.4 → ≤ 10 ms. Risk: larger copies delay first use —
+measure the first frame after load too.
 
-**P1 — budget audit (no code change).** From P0's log, compute for three runs:
-- the submitting thread's wall time split (refresh, copies, copyback, lists' other work,
-  lock wait), and
-- the CPU time of the six translation workers and the aside thread (to see what is hidden).
-Gate: the median removable sum must be **≥ 45 ms** in the steady scene, and the three largest
-components must be the same as in §2 (no surprise wall).
-Second gate: `preparing` + submission-lock wait + GPU wait must account for **≥ 60%** of the
-frame. If more than 15 ms a frame is unexplained (the title's own threads on this 12-thread
-CPU), that share has to be measured before any lever is built — a layer win cannot make the
-title's own work smaller, and the plan stops if the title alone needs > 33.3 ms.
+**L3 — copyback.** Keep results on the card until the title reads them (`VICTORY_LAND_SKIP`
+already does part of this) and land on a worker behind a fence instead of the submitter. Target
+10.9 → ≤ 4 ms. Risk: a read before the fence must force a wait; count those, keep under 1%.
 
-**P2 — off-line microbenchmarks on real traces (no game, no layer build).**
-- Export one run's refresh span lists and copy ranges (a diagnostics dump, ~2,000 lines).
-- Replay them against a prototype of L1: a per-64 KiB dirty bitmap set by writes, so refresh
-  filters by bitmap and strips only dirty spans. Gate: **≤ 5 ms** for the same span volume
-  that costs 35 ms today.
-- Prototype L2: batch the same byte ranges into larger copies (1–4 MiB) against a staging
-  buffer, measure GB/s. Gate: **≥ 4 GB/s** and ≤ 10 ms for 40 MB.
-- If either prototype misses, the plan stops: the remaining levers cannot cover the gap alone.
+**L4 — lists' other work.** Take the remaining per-submission list work off the submitter and
+merge pieces. Target 9.7 → ≤ 3 ms.
 
-**P3 — A/B each lever behind an existing-style env switch, in P0's scene.** Acceptance per
-lever: its named stage falls by ≥ 60% of the §4 target, p50 does not regress, memory does not
-grow. One lever at a time, one checkpoint tag each.
+## 6. The proof before building (go/no-go)
 
-**P4 — final acceptance.** After L1–L3 (and L4 if P1 shows lock contention): 60 s at
-p50 ≤ 30, p99 ≤ 33.3, max ≤ 50, no frame ≥ 50 ms. Only then is the full set committed as the
-new default.
+No behaviour change is written until P1 and P2 pass. A diagnostics-only timer (no behaviour) is
+allowed for P1. If a gate fails, the plan stops and reports the shortfall.
 
-## 6. The levers in detail
+**P0 — freeze the scene.** Three 60 s runs of the house on the current build, no ray tracing,
+pipelines warm, same save; keep the logs. The best run is the baseline; the other two show the
+spread. Every later comparison uses this scene and procedure.
 
-**L1 — refresh by dirty pages.** Today every flush walks its submission's spans and asks
-whether each is clean. The title already tells the layer every write (that is how spans are
-known clean); keep a bitmap of 64 KiB pages written since the last refresh and let the flush
-skip clean spans by page instead of by span. Expected: refresh proportional to dirty bytes
-(usually a few MB), 35 → < 5 ms. Risk: a missed write mark becomes a stale read; the existing
-span journal stays as the fallback, and the A/B must show identical bytes landed.
+**P1 — budget audit (diagnostics only).**
+- Split refresh into **filter** (`retain` walk) and **dirty-span update**, three runs, medians.
+  Gate: the whole refresh must be ≥ 12 ms on the median run; if the walk alone is under 5 ms,
+  L1's mechanism is wrong and the plan stops.
+- Confirm the submitter's serial sum (refresh + copies + copyback + lists' other + write watch).
+  Gate: **≥ 40 ms removable** in the median run (measured 38.9 + 6.7 on the best minute).
+- Title-thread gate: preparing + lock wait + GPU wait must be **≥ 60%** of the frame. If more
+  than 15 ms a frame is unexplained (the title's own threads on this 12-thread CPU), that share
+  is measured before any lever; if the title alone needs > 33.3 ms, the plan stops.
 
-**L2 — copies to the card.** Batch contiguous ranges into 1–4 MiB copies, copy only the
-front of the next submission (the title-write boundary already exists), and prefer card-side
-compare (already present) to re-sending unchanged bytes. Expected: 24 → ≤ 10 ms. Risk:
-larger copies delay the first use; measure the first-frame-after-load path too.
+**P2 — off-line prototypes on real traces (no layer build).**
+- Export one run's spans, their covered ranges, and the watch marks; replay the L1 sketch.
+  Gate: **≤ 5 ms** for the whole refresh at the same span volume.
+- Export the copy ranges and replay them **from cold pages** (drop caches or copy from a fresh
+  mapping) at 1–4 MiB. Gate: **≥ 4.5 GB/s** and **45 MB ≤ 10 ms**. A warm buffer passing while
+  the scene stays at 1.84 GB/s is the failure this gate exists to catch.
 
-**L3 — copyback.** Keep results on the card until the title actually reads them (the
-`VICTORY_LAND_SKIP` path already does part of this); move the landing to a worker with a
-fence, not the submitter. Expected: 11 → ≤ 4 ms. Risk: a read that arrives before the fence
-must force a wait; count those and keep them under 1%.
+**P3 — A/B each lever in P0's scene.** Acceptance per lever: its stage falls by ≥ 60% of the §4
+target, p50 does not regress, memory does not grow. One lever, one checkpoint tag.
 
-**L4 — list translation.** 41,835–73,880 calls a frame in 241–407 pieces. Merge pieces per
-submission, keep the six workers (ten was worse), and take the remaining per-submission work
-off the submitter. Expected: lists' steps 48 → ≤ 15 ms. Risk: worker contention; the lock
-wait is part of the gate.
+**P4 — acceptance.** After L1–L4: 60 s at the §1 numbers. The tail is part of the gate: the p99
+frame's largest causes (the stall attribution already names them) must be L1–L3 stages, not
+"waiting for landings" or present waits. Only then are the levers made defaults.
 
-**L5 — heap passes.** Already sliced and queued; move the pass to the aside thread when the
-submitter is the constraining thread. Expected: 15 → ≤ 5 ms on the critical path.
+## 7. Order, checkpoints, rollback
 
-**L6 — memory.** Nothing above holds if the host swaps: 21 GB committed, 185 MB free,
-26–66k faults/s in the same scene. L1/L2 reduce page traffic, but the memory stage
-(host_tex 2.9 GB, pool_tex 2.24 GB, shadow.rs:596 2.0 GB) must be evaluated with the same
-gates: committed ≤ 17.4 GB in this scene and faults ≤ 10k/s, or the CPU wins are noise.
-
-## 7. Risks and stop conditions
-
-- **Host memory** is the hard stop. If P1 shows the removable CPU time is real but the scene
-  cannot hold 17.4 GB committed and <10k faults/s, the plan stops at L1–L3 and reports the
-  memory wall rather than claiming 30 fps.
-- **The scene is a proxy.** No mouse/movement in the HLE input path; a claim of "gameplay 30"
-  needs the user's own hands or a new input mapping, which is out of scope here.
-- **Artifacts** (golden specks, white disc) are separate from this plan and must not be
-  "fixed" by capping or hiding work; the measurement must use the same picture.
-- **Ray tracing stays off.** It costs roughly half the frame rate and is not part of 30 fps.
-
-## 8. Order, checkpoints, rollback
-
-1. P0 baseline (no code) → keep the log as `docs/30fps-baseline.md` numbers.
-2. P1 + P2 (no layer code; microbenchmarks only) → the go/no-go note.
-3. L1 → tag `cp50-refresh-bitmap` (green tests + P0 scene).
+1. P0 (three runs, no code) → baseline note in this file.
+2. P1 + P2 (diagnostics only) → go/no-go note. Stop here if either fails.
+3. L1 → tag `cp50-refresh-ranges`.
 4. L2 → tag `cp51-copy-batches`.
 5. L3 → tag `cp52-land-async`.
-6. L4/L5 only if the gate still misses.
-7. P4 acceptance, then defaults and docs.
+6. L4 → tag `cp53-list-offload`.
+7. P4, then defaults and docs.
 
-Every stage keeps the existing rollback tags (`cp42`–`cp48`) and never changes the legacy
-profile's behaviour without its switch.
+Existing tags `cp42`–`cp48` stay as rollback points; the legacy profile is never changed
+without its own switch.
+
+## 8. Risks and stop conditions
+
+- **Title's own threads** (P1's 60% gate): the hard stop. If the title alone needs > 33.3 ms,
+  no layer change reaches 30.
+- **Host memory**: 21.3 GB committed and 504 MB free is the scene's floor today; if L1/L2 cannot
+  hold it (or faults rise), the plan stops at P1 rather than trading the CPU wall for swapping.
+- **The scene is a proxy**: no mouse/movement in the HLE path; "gameplay 30" needs the user.
+- **Artifacts** (golden specks, white disc) are separate; the measurement uses the same picture.
+- **Ray tracing stays off**; it costs roughly half the frame rate.
 
 ## 9. Immediate next actions
 
-- P0: one 60 s house run on the current build, log kept.
-- P1: tabulate the three runs' submitting-thread split.
-- P2: export spans and copy ranges; write the two microbenchmarks (no layer changes).
-- Only if both gates pass: start L1.
+- P0: three 60 s house runs on the current build.
+- P1: tag the refresh filter/update split and tabulate the serial sum and title-thread share.
+- P2: export spans/copy ranges and run the two prototypes.
+- Only if both pass: start L1.
