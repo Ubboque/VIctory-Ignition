@@ -27,7 +27,7 @@ pub const COMPATIBILITY_LEDGER: &[CompatibilityEntry] = &[
     CompatibilityEntry { service: "sse4/avx execution", status: CompatibilityStatus::Unsupported, note: "no VEX/YMM or general SSE4 instruction decoder/execution yet" },
     CompatibilityEntry { service: "atomic lock-prefixed memory ops", status: CompatibilityStatus::Partial, note: "guest scheduler is cooperative; lock prefix does not add a host concurrency primitive" },
     CompatibilityEntry { service: "persistent guest threads", status: CompatibilityStatus::Partial, note: "contexts/limits/deadlock detection; waits are cooperative and events/mutex/semaphores are absent" },
-    CompatibilityEntry { service: "guest TLS callbacks", status: CompatibilityStatus::Partial, note: "validated and counted, not executed" },
+    CompatibilityEntry { service: "guest TLS callbacks", status: CompatibilityStatus::Partial, note: "main-image PROCESS_ATTACH callbacks execute before entry; static TLS storage and DLL/thread notifications remain unsupported" },
     CompatibilityEntry { service: "memory allocation/protection", status: CompatibilityStatus::Partial, note: "bounded guest map and stack allocation; VirtualProtect-style protection is not implemented" },
     CompatibilityEntry { service: "timing/performance counters", status: CompatibilityStatus::Partial, note: "QueryPerformanceCounter/Frequency use a monotonic host clock; guest TSC and title timing protocols remain absent" },
     CompatibilityEntry { service: "thread handles", status: CompatibilityStatus::Partial, note: "GetCurrentThreadId and bounded CloseHandle on guest thread contexts; full kernel handle table absent" },

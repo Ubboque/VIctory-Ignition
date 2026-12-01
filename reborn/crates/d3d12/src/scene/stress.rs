@@ -714,6 +714,28 @@ impl SceneRenderer {
         draws: &[StressDraw],
         expected_pixel: Option<[u8; 4]>,
     ) -> Result<u64, DeviceError> {
+        self.draw_batch(registry, swap, draws, expected_pixel, true)
+    }
+
+    /// Live application draws share all existing ownership/fence code, without
+    /// injecting the stress workload's magenta verification geometry.
+    pub fn draw_application(
+        &mut self,
+        registry: &Registry,
+        swap: &SwapChainProbe,
+        draws: &[StressDraw],
+    ) -> Result<u64, DeviceError> {
+        self.draw_batch(registry, swap, draws, None, false)
+    }
+
+    fn draw_batch(
+        &mut self,
+        registry: &Registry,
+        swap: &SwapChainProbe,
+        draws: &[StressDraw],
+        expected_pixel: Option<[u8; 4]>,
+        verification_marker: bool,
+    ) -> Result<u64, DeviceError> {
         if draws.is_empty() {
             return Err(error("stress batch is empty"));
         }
@@ -994,15 +1016,17 @@ impl SceneRenderer {
             // with depth disabled, so the readback can never be a stale clear.
             let cx = self.width / 2;
             let cy = self.height / 2;
-            o.list.SetGraphicsRootSignature(&stress.verify_root);
-            o.list.SetPipelineState(&stress.pipeline_verify);
-            o.list.RSSetScissorRects(&[RECT {
-                left: cx.saturating_sub(4) as i32,
-                top: cy.saturating_sub(4) as i32,
-                right: (cx + 4) as i32,
-                bottom: (cy + 4) as i32,
-            }]);
-            o.list.DrawInstanced(3, 1, 0, 0);
+            if verification_marker {
+                o.list.SetGraphicsRootSignature(&stress.verify_root);
+                o.list.SetPipelineState(&stress.pipeline_verify);
+                o.list.RSSetScissorRects(&[RECT {
+                    left: cx.saturating_sub(4) as i32,
+                    top: cy.saturating_sub(4) as i32,
+                    right: (cx + 4) as i32,
+                    bottom: (cy + 4) as i32,
+                }]);
+                o.list.DrawInstanced(3, 1, 0, 0);
+            }
             stress.timestamps.end(&o.list);
 
             let mut back_transitions: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
@@ -1141,7 +1165,7 @@ impl SceneRenderer {
             let mut unique = std::collections::HashSet::new();
             for row in 0..128usize {
                 for col in 0..128usize {
-                    if (60..68).contains(&row) && (60..68).contains(&col) {
+                    if verification_marker && (60..68).contains(&row) && (60..68).contains(&col) {
                         continue;
                     }
                     let at = row * 512 + col * 4;
@@ -1161,7 +1185,7 @@ impl SceneRenderer {
         stats.center_pixel = pixel;
         stats.non_black_pixels = non_black_pixels;
         stats.unique_colors = unique_colors;
-        stats.verification_draws = 1;
+        stats.verification_draws = u32::from(verification_marker);
         self.last_stress = stats;
         if let Some(expected) = expected_pixel
             && pixel

@@ -12,24 +12,14 @@
 //! integration fixture for the requested application.
 
 use crate::sha256;
-use crate::scene::SHADER;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use victory_reborn_d3d12::scene::SceneRenderer;
-use victory_reborn_d3d12::transfer::TransferQueue;
-use victory_reborn_d3d12::{
-    D3dBackingProvider, QueueKind, create_command_queue, create_probe_window, create_swap_chain,
-    detect_device,
-};
+use std::{cell::RefCell, rc::Rc};
 use victory_reborn_loader::{
     CatalogResolver, GuestMachine, HleCatalog, LoadConfig, TitleRuntime, load, review_executable,
-};
-use victory_reborn_memory::UnifiedRegistry;
-use victory_reborn_runtime::{
-    AudioFormat, AudioFrame, AudioSink, ControllerSource, NullAudioSink, SyntheticController,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -37,7 +27,14 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LaunchOutcome {
     Help,
-    ReviewOnly { unsupported_imports: usize },
+    ReviewOnly {
+        unsupported_imports: usize,
+    },
+    LiveFrames {
+        rendered: u64,
+        presented: u64,
+        changed_frames: u64,
+    },
     CompletedNoFrame {
         session_created: bool,
         graphics_commands: usize,
@@ -100,7 +97,9 @@ pub fn print_help() {
 /// This keeps launch options from being silently handled by the foundation demo.
 pub fn is_launch_invocation(args: &[String]) -> bool {
     args.is_empty()
-        || args.first().is_some_and(|arg| arg == "play" || arg == "run")
+        || args
+            .first()
+            .is_some_and(|arg| arg == "play" || arg == "run")
         || args.iter().any(|arg| {
             matches!(
                 arg.as_str(),
@@ -134,8 +133,9 @@ fn check_options(args: &[String]) -> Result<()> {
             continue;
         }
         match arg.as_str() {
-            "play" | "run" | "--review-only" | "--no-present" | "--execute" | "--help"
-            | "-h" => index += 1,
+            "play" | "run" | "--review-only" | "--no-present" | "--execute" | "--help" | "-h" => {
+                index += 1
+            }
             _ if arg.starts_with('-') => return fail(format!("unrecognised option {arg}")),
             _ => index += 1,
         }
@@ -268,6 +268,20 @@ fn is_host_module(dll: &str) -> bool {
                 | "shell32.dll"
                 | "ole32.dll"
                 | "ws2_32.dll"
+                | "bcrypt.dll"
+                | "crypt32.dll"
+                | "ncrypt.dll"
+                | "winhttp.dll"
+                | "mfplat.dll"
+                | "mfreadwrite.dll"
+                | "gameinput.dll"
+                | "xaudio2_9.dll"
+                | "sspicli.dll"
+                | "cabinet.dll"
+                | "avrt.dll"
+                | "iphlpapi.dll"
+                | "dbghelp.dll"
+                | "msvcp_win.dll"
         )
 }
 
@@ -451,98 +465,58 @@ pub fn run(args: &[String]) -> Result<LaunchOutcome> {
     runtime.initialize().map_err(|error| error.to_string())?;
     runtime.mark_ready().map_err(|error| error.to_string())?;
     println!(
-        "cp41_milestone level=3 status=runtime_initialized lifecycle={:?} tls_callbacks_executed={} class=measured source=reborn-runtime",
+        "cp41_milestone level=3 status=host_runtime_prepared guest_runtime_initialized=unverified lifecycle={:?} tls_callbacks_executed={} class=measured source=reborn-runtime",
         runtime.lifecycle, runtime.tls_callbacks_run
     );
 
-    // One persistent session. It is created before guest code runs and is not
-    // recreated per draw. No generated fixture is loaded in this path.
-    let device = detect_device()?;
-    for line in device.info.report_lines() {
-        println!("cp41_device {line}");
-    }
-    let window = create_probe_window(width, height)?;
-    let queue = create_command_queue(&device.device, QueueKind::Graphics)?;
-    let swap = create_swap_chain(&window, &queue, width, height, 2)?;
-    let mut renderer = SceneRenderer::new_stress(&device.device, queue, &swap, SHADER, 2)?;
-    renderer.set_present_enabled(!no_present);
-    let registry = UnifiedRegistry::new(8, D3dBackingProvider::new(&device.device));
-    let transfers = TransferQueue::new(&device.device, 64 << 20)?;
-    let mut audio = NullAudioSink::new();
-    audio.submit(&AudioFrame {
-        format: AudioFormat {
-            sample_rate: 48_000,
-            channels: 2,
-        },
-        samples: vec![0; 480],
-    })?;
-    let mut controller = SyntheticController::default();
-    let control = controller.poll(0)?;
-    println!(
-        "cp41_session status=created devices=1 graphics_queues=1 swapchains=1 renderers=1 shader=scene-probe title_shader_translation=unavailable registries=1 transfer_queues=1 command_buffers=persistent audio=null-sink controller=synthetic buttons={} class=measured source=session-construction",
-        control.buttons
-    );
-
+    let session = Rc::new(RefCell::new(crate::live_session::LiveSession::new(
+        width,
+        height,
+        !no_present,
+    )?));
     let mut machine = GuestMachine::new(runtime, max_steps).map_err(|error| error.to_string())?;
     machine.enable_block_backend();
+    machine.set_execution_host(session.clone());
     let guest_started = Instant::now();
-    let report = match machine.run() {
-        Ok(report) => report,
-        Err(error) => {
-            return Err(error.into());
+    let report = machine.run();
+    if let Err(error) = session.borrow().report() {
+        if report.is_ok() {
+            return Err(error);
         }
-    };
-    let guest_seconds = guest_started.elapsed().as_secs_f64();
+        eprintln!("cp42_secondary_telemetry_error={error}");
+    }
+    let report = report?;
     println!(
-        "cp41_milestone level=2 status=entry_executed instructions={} halt={:?} exit_code={} block_backend={} cache_hits={} cache_misses={} guest_ms={:.3} class=measured source=guest-cpu",
+        "cp42_execution instructions={} halt={:?} tls_callbacks_executed={} hle_calls_total={} hle_trace_retained={} cache_hits={} cache_misses={} execution_wall_ms={:.3} source=cached-guest-cpu",
         report.instructions,
         report.halt,
-        report.exit_code,
-        report.block_backend,
+        report.tls_callbacks_run,
+        report.total_hle_calls,
+        report.hle_calls.len(),
         report.block_cache_hits,
         report.block_cache_misses,
-        guest_seconds * 1000.0
+        guest_started.elapsed().as_secs_f64() * 1000.0
     );
-    println!(
-        "cp41_runtime hle_calls={} threads_started={} threads_finished={} tls_callbacks_executed={} lifecycle={:?} class=measured source=reborn-runtime",
-        report.hle_calls.len(),
-        report.threads_started,
-        report.threads_finished,
-        report.tls_callbacks_run,
-        report.lifecycle
-    );
-    if !report.graphics_commands.is_empty() {
+    let session = session.borrow();
+    if session.frames_rendered > 0 {
         println!(
-            "cp41_milestone level=4 status=application_graphics_commands_received count={} source_threads={:?} class=measured source=guest-command-stream",
-            report.graphics_commands.len(),
-            report
-                .graphics_commands
-                .iter()
-                .map(|command| command.source_thread)
-                .collect::<Vec<_>>()
+            "cp42_launch_result=live_application_frames rendered={} presented={} frame_source=live-guest-abi menu_operational=unverified interactive_session=unverified game_boot=unverified",
+            session.frames_rendered, session.frames_presented
         );
-        println!(
-            "cp41_renderer_commands=received translation=unsupported title_asset_binding=unavailable; no synthetic frame is presented"
-        );
-    } else {
-        println!("cp41_renderer_commands=none class=measured");
+        return Ok(LaunchOutcome::LiveFrames {
+            rendered: session.frames_rendered,
+            presented: session.frames_presented,
+            changed_frames: session.changed_frames,
+        });
     }
-    let transfer_stats = transfers.stats();
     println!(
-        "cp41_registry live_resources={} uploads_verified={} upload_backlog={} class=measured source=unified-registry",
-        registry.live_count()?,
-        transfer_stats.items_verified,
-        transfer_stats.peak_queued_bytes
-    );
-    println!(
-        "cp41_launch_result=completed_no_frame level=3 frame_presented=false reason=title_graphics_pipeline_and_asset_binding_not_implemented class=unavailable"
+        "cp42_launch_result=completed_no_frame frame_presented=false reason=application_exited_without_live_frame_submission native_d3d12x_translation=unavailable"
     );
     Ok(LaunchOutcome::CompletedNoFrame {
         session_created: true,
         graphics_commands: report.graphics_commands.len(),
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -636,7 +610,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a D3D12 device and a desktop window; run manually"]
-    fn launches_a_compatible_fixture_through_the_persistent_session() {
+    fn legacy_fixture_records_fail_with_missing_binding_diagnostic() {
         let bytes = victory_reborn_loader::execution_fixture_bytes();
         let path = std::env::temp_dir().join("victory-reborn-launch-fixture.exe");
         std::fs::write(&path, &bytes).unwrap();
@@ -651,12 +625,41 @@ mod tests {
         ];
         let result = super::run(&args);
         let _ = std::fs::remove_file(path);
-        assert_eq!(
-            result.unwrap(),
-            LaunchOutcome::CompletedNoFrame {
-                session_created: true,
-                graphics_commands: 2,
-            }
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("no asset bindings or frame boundary")
         );
+    }
+
+    #[test]
+    #[ignore = "explicit opt-in: D3D12 device and visible standalone window"]
+    fn launches_live_guest_frames_with_changed_pixels_and_no_replay() {
+        let bytes = victory_reborn_loader::fixture::live_execution_fixture_bytes();
+        let directory =
+            std::path::PathBuf::from("D:\\VIctory-Reborn-evidence\\2026-12-01-cp42\\fixtures");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("live-protocol-regression.exe");
+        std::fs::write(&path, &bytes).unwrap();
+        for present in [false, true] {
+            let mut args = vec![
+                "--launch".into(),
+                path.display().to_string(),
+                "--authorised-sha256".into(),
+                crate::sha256::digest_hex(&bytes),
+            ];
+            if !present {
+                args.push("--no-present".into());
+            }
+            assert_eq!(
+                super::run(&args).unwrap(),
+                LaunchOutcome::LiveFrames {
+                    rendered: 2,
+                    presented: if present { 2 } else { 0 },
+                    changed_frames: 1
+                }
+            );
+        }
     }
 }

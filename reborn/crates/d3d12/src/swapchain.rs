@@ -6,7 +6,7 @@
 //! swap chain owns its back-buffer resources; the probe holds COM references
 //! obtained with `GetBuffer` only for measurement and drops them on release.
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -15,7 +15,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    AdjustWindowRectEx, CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, MSG, PM_REMOVE,
+    PeekMessageW, SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+    WS_POPUP,
 };
 use windows::core::{Interface, w};
 
@@ -27,6 +29,22 @@ pub struct ProbeWindow(HWND);
 impl ProbeWindow {
     pub fn as_hwnd(&self) -> HWND {
         self.0
+    }
+
+    /// Bounded desktop event service, outside registry/queue locks. A closed
+    /// window is reported to the application, never treated as a valid frame.
+    pub fn poll_events(&self) -> bool {
+        unsafe {
+            let mut message = MSG::default();
+            for _ in 0..256 {
+                if !PeekMessageW(&mut message, Some(self.0), 0, 0, PM_REMOVE).as_bool() {
+                    break;
+                }
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            IsWindow(Some(self.0)).as_bool()
+        }
     }
 }
 
@@ -62,6 +80,39 @@ pub fn create_probe_window(width: u32, height: u32) -> Result<ProbeWindow, Devic
     }
     .map_err(|error| DeviceError::new("CreateWindowExW(hidden swap-chain probe)", error))?;
     Ok(ProbeWindow(hwnd))
+}
+
+/// Visible standalone application target. No placeholder scene is drawn.
+pub fn create_application_window(width: u32, height: u32) -> Result<ProbeWindow, DeviceError> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+    // SAFETY: local rectangle and system STATIC class. Lifetime belongs to the
+    // returned window; the application services its messages on this thread.
+    unsafe {
+        AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0))
+            .map_err(|e| DeviceError::new("AdjustWindowRectEx", e))?;
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("Victory Reborn"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| DeviceError::new("CreateWindowExW(application)", e))?;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        Ok(ProbeWindow(hwnd))
+    }
 }
 
 /// Classified facts extracted from the live DXGI and D3D12 objects.

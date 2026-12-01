@@ -100,26 +100,17 @@ pub fn console_fixture_bytes() -> Vec<u8> {
     let mut bytes = execution_fixture_bytes();
     let code = [
         // lea rdi, [rsp-0x80]
-        0x48, 0x8D, 0x7C, 0x24, 0x80,
-        // mov rbx, 0x1122334455667788
-        0x48, 0xBB, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
-        // mov [rdi], rbx
-        0x48, 0x89, 0x1F,
-        // mov rax, rdi
-        0x48, 0x89, 0xF8,
-        // clzero
-        0x0F, 0x01, 0xFC,
-        // mov rbx, [rdi]
-        0x48, 0x8B, 0x1F,
-        // test rbx, rbx; jne fail
-        0x48, 0x85, 0xDB, 0x75, 0x14,
-        // rdpid eax; test rax, rax; jne fail
+        0x48, 0x8D, 0x7C, 0x24, 0x80, // mov rbx, 0x1122334455667788
+        0x48, 0xBB, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // mov [rdi], rbx
+        0x48, 0x89, 0x1F, // mov rax, rdi
+        0x48, 0x89, 0xF8, // clzero
+        0x0F, 0x01, 0xFC, // mov rbx, [rdi]
+        0x48, 0x8B, 0x1F, // test rbx, rbx; jne fail
+        0x48, 0x85, 0xDB, 0x75, 0x14, // rdpid eax; test rax, rax; jne fail
         0xF3, 0x0F, 0xC7, 0xF8, 0x48, 0x85, 0xC0, 0x75, 0x0B,
         // rdpru; test rax, rax; je fail
-        0x0F, 0x01, 0xFD, 0x48, 0x85, 0xC0, 0x74, 0x03,
-        // xor eax, eax; ret
-        0x31, 0xC0, 0xC3,
-        // fail: mov eax, 1; ret
+        0x0F, 0x01, 0xFD, 0x48, 0x85, 0xC0, 0x74, 0x03, // xor eax, eax; ret
+        0x31, 0xC0, 0xC3, // fail: mov eax, 1; ret
         0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
     ];
     bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
@@ -131,12 +122,9 @@ pub fn loop_fixture_bytes() -> Vec<u8> {
     let mut bytes = execution_fixture_bytes();
     let code = [
         // mov ecx, 1_000_000
-        0xB9, 0x40, 0x42, 0x0F, 0x00,
-        // dec ecx
-        0xFF, 0xC9,
-        // jnz -4 (back to dec)
-        0x75, 0xFC,
-        // mov eax, ecx (must be zero after the loop); ret
+        0xB9, 0x40, 0x42, 0x0F, 0x00, // dec ecx
+        0xFF, 0xC9, // jnz -4 (back to dec)
+        0x75, 0xFC, // mov eax, ecx (must be zero after the loop); ret
         0x89, 0xC8, 0xC3,
     ];
     bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
@@ -346,8 +334,7 @@ impl Assembler {
             if fixup.width == 4 {
                 let next = IMAGE_BASE + u64::from(EXEC_TEXT_RVA) + fixup.at as u64 + 4;
                 let displacement = (target as i64 - next as i64) as i32;
-                output[fixup.at..fixup.at + 4]
-                    .copy_from_slice(&displacement.to_le_bytes());
+                output[fixup.at..fixup.at + 4].copy_from_slice(&displacement.to_le_bytes());
             } else {
                 let bytes = target.to_le_bytes();
                 output[fixup.at..fixup.at + 8].copy_from_slice(&bytes);
@@ -426,9 +413,7 @@ pub fn guest_asset_bytes() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             vertices.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let indices = (0u32..3)
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<u8>>();
+    let indices = (0u32..3).flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
     let mut texture = Vec::with_capacity(EXEC_GUEST_TEXTURE_BYTES);
     for y in 0..8u32 {
         for x in 0..8u32 {
@@ -521,7 +506,10 @@ pub fn execution_fixture_with_code(code: Vec<u8>) -> Vec<u8> {
     put32(&mut bytes, data + 20, EXEC_DATA_RAW as u32);
     put32(&mut bytes, data + 36, 0xC000_0040);
 
-    assert!(code.len() <= EXEC_TEXT_SIZE, "execution fixture code overflow");
+    assert!(
+        code.len() <= EXEC_TEXT_SIZE,
+        "execution fixture code overflow"
+    );
     bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
 
     let (vertices, indices, texture) = guest_asset_bytes();
@@ -533,8 +521,7 @@ pub fn execution_fixture_with_code(code: Vec<u8>) -> Vec<u8> {
     bytes[texture_start..texture_start + texture.len()].copy_from_slice(&texture);
     let texture_two = guest_texture_two_bytes();
     let texture_two_start = EXEC_DATA_RAW + (EXEC_GUEST_TEXTURE2 - EXEC_DATA_RVA) as usize;
-    bytes[texture_two_start..texture_two_start + texture_two.len()]
-        .copy_from_slice(&texture_two);
+    bytes[texture_two_start..texture_two_start + texture_two.len()].copy_from_slice(&texture_two);
 
     let idata_base = EXEC_IDATA_RAW;
     put32(&mut bytes, idata_base, EXEC_ILT);
@@ -562,6 +549,89 @@ pub fn execution_fixture_with_code(code: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+/// Regression-only self-authored application for the public live-frame ABI.
+/// Each frame is submitted during guest execution, with a guest-written serial
+/// and changed tint. No requested title is ever replaced with this image.
+pub fn live_execution_fixture_bytes() -> Vec<u8> {
+    let mut bytes = execution_fixture_bytes();
+    bytes[EXEC_IDATA_RAW..EXEC_IDATA_RAW + EXEC_IDATA_SIZE].fill(0);
+    put32(&mut bytes, EXEC_IDATA_RAW, EXEC_ILT);
+    put32(&mut bytes, EXEC_IDATA_RAW + 12, EXEC_DLL_NAME);
+    put32(&mut bytes, EXEC_IDATA_RAW + 16, EXEC_IAT);
+    bytes[EXEC_IDATA_RAW + 0x60..EXEC_IDATA_RAW + 0x6b].copy_from_slice(b"reborn.dll\0");
+    put64(&mut bytes, EXEC_IDATA_RAW + 0x80, 0x2100);
+    put64(&mut bytes, EXEC_IDATA_RAW + 0xc0, 0x2100);
+    bytes[EXEC_IDATA_RAW + 0x102..EXEC_IDATA_RAW + 0x10e].copy_from_slice(b"SubmitFrame\0");
+    let header = EXEC_DATA_RAW;
+    bytes[header..header + 4].copy_from_slice(b"RBF1");
+    put32(&mut bytes, header + 4, 1);
+    put64(&mut bytes, header + 8, 1);
+    put32(&mut bytes, header + 16, 3);
+    put32(&mut bytes, header + 20, 1);
+    put64(&mut bytes, header + 24, IMAGE_BASE + 0x32c0);
+    put64(&mut bytes, header + 32, IMAGE_BASE + 0x3350);
+    put64(&mut bytes, header + 40, 0);
+    for (n, kind, pointer, length) in [
+        (0, 1, EXEC_GUEST_VERTICES, EXEC_GUEST_VERTEX_BYTES),
+        (1, 2, EXEC_GUEST_INDICES, EXEC_GUEST_INDEX_BYTES),
+        (2, 3, EXEC_GUEST_TEXTURE, EXEC_GUEST_TEXTURE_BYTES),
+    ] {
+        let record = EXEC_DATA_RAW + 0x2c0 + n * 48;
+        bytes[record..record + 48].fill(0);
+        put64(&mut bytes, record, n as u64 + 1);
+        put32(&mut bytes, record + 12, kind);
+        put64(&mut bytes, record + 16, IMAGE_BASE + u64::from(pointer));
+        put64(&mut bytes, record + 24, length as u64);
+        if kind == 3 {
+            put32(&mut bytes, record + 32, 8);
+            put32(&mut bytes, record + 36, 8);
+            put32(&mut bytes, record + 40, 1);
+            put32(&mut bytes, record + 44, 28);
+        }
+    }
+    let draw = EXEC_DATA_RAW + 0x350;
+    bytes[draw..draw + 144].fill(0);
+    for n in 0..3 {
+        put64(&mut bytes, draw + n * 16, n as u64 + 1);
+    }
+    put32(&mut bytes, draw + 48, 3);
+    for n in 0..16 {
+        put32(
+            &mut bytes,
+            draw + 64 + n * 4,
+            if n % 5 == 0 { 1f32.to_bits() } else { 0 },
+        );
+    }
+    for n in 0..4 {
+        put32(&mut bytes, draw + 128 + n * 4, 1f32.to_bits());
+    }
+    let mut code = Assembler::default();
+    code.sub_rsp(0x28);
+    for serial in 1..=2 {
+        code.lea_rdi(0x3000);
+        code.mov_rdi_imm(8, serial);
+        if serial == 2 {
+            code.lea_rdi(0x33d0);
+            code.mov_rdi_imm(4, 0.1f32.to_bits());
+            code.mov_rdi_imm(8, 0.1f32.to_bits());
+        }
+        code.mov_rcx_imm(IMAGE_BASE + 0x3000);
+        code.mov_edx_imm(48);
+        code.mov_r9_imm(0);
+        code.raw(&[0x41, 0xb8, 1, 0, 0, 0]);
+        code.mov_rax_iat(EXEC_IAT);
+        code.call_rax();
+    }
+    code.add_rsp(0x28);
+    code.mov_eax_imm(42);
+    code.ret();
+    let code = code.finish();
+    assert!(code.len() < EXEC_TEXT_SIZE);
+    bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + EXEC_TEXT_SIZE].fill(0);
+    bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
+    bytes
+}
+
 #[cfg(test)]
 mod execution_tests {
     use super::*;
@@ -574,7 +644,10 @@ mod execution_tests {
         assert_eq!(info.sections.len(), 3);
         assert_eq!(info.imports.len(), 1);
         assert_eq!(info.imports[0].entries.len(), 5);
-        assert_eq!(info.imports[0].entries[0].symbol.to_string(), "GetCurrentProcessId");
+        assert_eq!(
+            info.imports[0].entries[0].symbol.to_string(),
+            "GetCurrentProcessId"
+        );
     }
 }
 
@@ -607,8 +680,10 @@ mod tests {
         assert_eq!(first.len(), EXEC_GUEST_TEXTURE_BYTES);
         assert_eq!(second.len(), EXEC_GUEST_TEXTURE2_BYTES);
         assert_ne!(first, second);
-        assert!(EXEC_GUEST_TEXTURE2 + EXEC_GUEST_TEXTURE2_BYTES as u32
-            <= EXEC_DATA_RVA + EXEC_DATA_SIZE as u32);
+        assert!(
+            EXEC_GUEST_TEXTURE2 + EXEC_GUEST_TEXTURE2_BYTES as u32
+                <= EXEC_DATA_RVA + EXEC_DATA_SIZE as u32
+        );
         let offset = EXEC_DATA_RAW + (EXEC_GUEST_TEXTURE2 - EXEC_DATA_RVA) as usize;
         assert_eq!(&bytes[offset..offset + second.len()], second.as_slice());
     }

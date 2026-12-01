@@ -25,7 +25,7 @@ pub mod fixture;
 pub use error::{ExecutionError, LoadError, ThreadError};
 pub use execution::{
     DEFAULT_MAX_STEPS, ExecutionReport, EXIT_SENTINEL, GRAPHICS_COMMAND_BYTES, GRAPHICS_OPCODE_DRAW,
-    GraphicsCommand, GuestMachine, HaltReason, MAX_GRAPHICS_COMMANDS_PER_CALL,
+    GraphicsCommand, GuestMachine, HaltReason, MAX_GRAPHICS_COMMANDS_PER_CALL, ExecutionHost,
     fixture_bytes as execution_fixture_bytes, load_fixture,
 };
 pub use hle::{CatalogResolver, HleCatalog, HleDispatcher, HleFunction, HleId};

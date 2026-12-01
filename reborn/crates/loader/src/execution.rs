@@ -12,22 +12,21 @@
 //! is decoded from guest memory and handed to the application-owned runtime
 //! boundary, preserving the independent renderer and UnifiedRegistry.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use iced_x86::{
-    Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register,
-};
 use crate::error::{ExecutionError, LoadError, ThreadError};
+use crate::hle::{CatalogResolver, HleCatalog};
 use crate::hle::{HleFunction, HleId};
-use crate::legacy_compat::manifest::TitleManifest;
+use crate::image::{HLE_BINDING_TAG, LoadConfig, load};
 use crate::legacy_compat::console_insn::{
     ConsoleOnly, decode as decode_console, extrq as legacy_extrq, insertq as legacy_insertq,
 };
-use crate::image::{HLE_BINDING_TAG, LoadConfig, load};
+use crate::legacy_compat::manifest::TitleManifest;
 use crate::runtime::{LifecycleState, ThreadState, TitleRuntime};
-use crate::hle::{CatalogResolver, HleCatalog};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 pub const EXIT_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_0001;
 pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;
@@ -36,6 +35,25 @@ pub const MAX_GRAPHICS_COMMANDS_PER_CALL: usize = 64;
 
 const HLE_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 const MAX_CACHED_BLOCKS: usize = 16_384;
+const MAX_DIAGNOSTIC_RECORDS: usize = 4096;
+
+#[cfg(test)]
+#[path = "execution_live_tests.rs"]
+mod live_tests;
+
+/// Live application-owned boundary. No GPU object or resource ownership enters
+/// the CPU backend. Calls finish (or fail) before guest execution resumes.
+pub trait ExecutionHost {
+    fn poll_events(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn submit_frame(
+        &mut self,
+        image: &crate::LoadedImage,
+        args: [u64; 4],
+        thread: u32,
+    ) -> Result<u64, String>;
+}
 
 /// An executable-authored draw command. The interpreter only reads the
 /// structure from guest memory; the application decides how to submit it.
@@ -62,6 +80,7 @@ pub enum HaltReason {
 
 #[derive(Clone, Debug)]
 pub struct ExecutionReport {
+    pub total_hle_calls: u64,
     pub exit_code: u32,
     pub instructions: u64,
     pub hle_calls: Vec<HleId>,
@@ -145,9 +164,7 @@ impl Condition {
             Self::LessOrEqual => {
                 registers.zero_flag || registers.sign_flag != registers.overflow_flag
             }
-            Self::Greater => {
-                !registers.zero_flag && registers.sign_flag == registers.overflow_flag
-            }
+            Self::Greater => !registers.zero_flag && registers.sign_flag == registers.overflow_flag,
             Self::Sign => registers.sign_flag,
             Self::NotSign => !registers.sign_flag,
             Self::Overflow => registers.overflow_flag,
@@ -203,11 +220,7 @@ impl CachedStep {
         match self {
             Self::Iced(instruction) => matches!(
                 instruction.mnemonic(),
-                Mnemonic::Jmp
-                    | Mnemonic::Je
-                    | Mnemonic::Jne
-                    | Mnemonic::Call
-                    | Mnemonic::Ret
+                Mnemonic::Jmp | Mnemonic::Je | Mnemonic::Jne | Mnemonic::Call | Mnemonic::Ret
             ),
             Self::Fast(op) => matches!(
                 op,
@@ -220,32 +233,156 @@ impl CachedStep {
 
 #[derive(Clone, Copy, Debug)]
 enum FastOp {
-    MovRegImm { dst: u8, size: u8, value: u64, len: u8 },
-    MovRegReg { dst: u8, src: u8, dst_size: u8, src_size: u8, len: u8 },
-    AddRegImm { dst: u8, size: u8, value: u64, len: u8 },
-    AddRegReg { dst: u8, src: u8, dst_size: u8, src_size: u8, len: u8 },
-    SubRegImm { dst: u8, size: u8, value: u64, len: u8 },
-    SubRegReg { dst: u8, src: u8, dst_size: u8, src_size: u8, len: u8 },
-    XorRegImm { dst: u8, size: u8, value: u64, len: u8 },
-    XorRegReg { dst: u8, src: u8, dst_size: u8, src_size: u8, len: u8 },
-    AndRegImm { dst: u8, size: u8, value: u64, len: u8 },
-    AndRegReg { dst: u8, src: u8, dst_size: u8, src_size: u8, len: u8 },
-    OrRegImm { dst: u8, size: u8, value: u64, len: u8 },
-    OrRegReg { dst: u8, src: u8, dst_size: u8, src_size: u8, len: u8 },
-    IncDecReg { dst: u8, size: u8, dec: bool, len: u8 },
-    NegReg { dst: u8, size: u8, len: u8 },
-    NotReg { dst: u8, size: u8, len: u8 },
-    XchgRegReg { lhs: u8, rhs: u8, size: u8, len: u8 },
-    MovExtend { dst: u8, src: u8, dst_size: u8, src_size: u8, signed: bool, len: u8 },
-    Leave { len: u8 },
-    CmpRegImm { lhs: u8, size: u8, value: u64, test: bool, len: u8 },
-    CmpRegReg { lhs: u8, rhs: u8, dst_size: u8, src_size: u8, test: bool, len: u8 },
-    PushReg { src: u8, len: u8 },
-    PopReg { dst: u8, len: u8 },
-    Jmp { target: u64, len: u8 },
-    Jcc { condition: Condition, target: u64, len: u8 },
-    Ret { adjust: u64, len: u8 },
-    Nop { len: u8 },
+    MovRegImm {
+        dst: u8,
+        size: u8,
+        value: u64,
+        len: u8,
+    },
+    MovRegReg {
+        dst: u8,
+        src: u8,
+        dst_size: u8,
+        src_size: u8,
+        len: u8,
+    },
+    AddRegImm {
+        dst: u8,
+        size: u8,
+        value: u64,
+        len: u8,
+    },
+    AddRegReg {
+        dst: u8,
+        src: u8,
+        dst_size: u8,
+        src_size: u8,
+        len: u8,
+    },
+    SubRegImm {
+        dst: u8,
+        size: u8,
+        value: u64,
+        len: u8,
+    },
+    SubRegReg {
+        dst: u8,
+        src: u8,
+        dst_size: u8,
+        src_size: u8,
+        len: u8,
+    },
+    XorRegImm {
+        dst: u8,
+        size: u8,
+        value: u64,
+        len: u8,
+    },
+    XorRegReg {
+        dst: u8,
+        src: u8,
+        dst_size: u8,
+        src_size: u8,
+        len: u8,
+    },
+    AndRegImm {
+        dst: u8,
+        size: u8,
+        value: u64,
+        len: u8,
+    },
+    AndRegReg {
+        dst: u8,
+        src: u8,
+        dst_size: u8,
+        src_size: u8,
+        len: u8,
+    },
+    OrRegImm {
+        dst: u8,
+        size: u8,
+        value: u64,
+        len: u8,
+    },
+    OrRegReg {
+        dst: u8,
+        src: u8,
+        dst_size: u8,
+        src_size: u8,
+        len: u8,
+    },
+    IncDecReg {
+        dst: u8,
+        size: u8,
+        dec: bool,
+        len: u8,
+    },
+    NegReg {
+        dst: u8,
+        size: u8,
+        len: u8,
+    },
+    NotReg {
+        dst: u8,
+        size: u8,
+        len: u8,
+    },
+    XchgRegReg {
+        lhs: u8,
+        rhs: u8,
+        size: u8,
+        len: u8,
+    },
+    MovExtend {
+        dst: u8,
+        src: u8,
+        dst_size: u8,
+        src_size: u8,
+        signed: bool,
+        len: u8,
+    },
+    Leave {
+        len: u8,
+    },
+    CmpRegImm {
+        lhs: u8,
+        size: u8,
+        value: u64,
+        test: bool,
+        len: u8,
+    },
+    CmpRegReg {
+        lhs: u8,
+        rhs: u8,
+        dst_size: u8,
+        src_size: u8,
+        test: bool,
+        len: u8,
+    },
+    PushReg {
+        src: u8,
+        len: u8,
+    },
+    PopReg {
+        dst: u8,
+        len: u8,
+    },
+    Jmp {
+        target: u64,
+        len: u8,
+    },
+    Jcc {
+        condition: Condition,
+        target: u64,
+        len: u8,
+    },
+    Ret {
+        adjust: u64,
+        len: u8,
+    },
+    Nop {
+        len: u8,
+    },
 }
 
 impl FastOp {
@@ -320,8 +457,8 @@ impl Registers {
         if Self::is_high_byte(register) {
             return Err(ExecutionError::UnsupportedRegister(register as u32));
         }
-        let index = Self::slot(register)
-            .ok_or(ExecutionError::UnsupportedRegister(register as u32))?;
+        let index =
+            Self::slot(register).ok_or(ExecutionError::UnsupportedRegister(register as u32))?;
         let value = match index {
             0 => self.rax,
             1 => self.rcx,
@@ -390,8 +527,8 @@ impl Registers {
         if Self::is_high_byte(register) {
             return Err(ExecutionError::UnsupportedRegister(register as u32));
         }
-        let index = Self::slot(register)
-            .ok_or(ExecutionError::UnsupportedRegister(register as u32))?;
+        let index =
+            Self::slot(register).ok_or(ExecutionError::UnsupportedRegister(register as u32))?;
         let size = register.size();
         let target = match index {
             0 => &mut self.rax,
@@ -501,7 +638,6 @@ impl Registers {
             _ => return None,
         })
     }
-
 }
 
 fn mask(value: u64, size: usize) -> u64 {
@@ -575,6 +711,8 @@ enum HleOutcome {
 }
 
 pub struct GuestMachine {
+    execution_host: Option<Rc<RefCell<dyn ExecutionHost>>>,
+    total_hle_calls: u64,
     runtime: TitleRuntime,
     contexts: BTreeMap<u32, CpuContext>,
     main_thread: u32,
@@ -609,6 +747,8 @@ impl GuestMachine {
             .ok_or(ThreadError::UnknownThread(1))?
             .id;
         Ok(Self {
+            execution_host: None,
+            total_hle_calls: 0,
             runtime,
             contexts: BTreeMap::new(),
             main_thread,
@@ -636,6 +776,10 @@ impl GuestMachine {
     /// as the differential reference backend.
     pub fn enable_block_backend(&mut self) {
         self.block_backend = true;
+    }
+
+    pub fn set_execution_host(&mut self, host: Rc<RefCell<dyn ExecutionHost>>) {
+        self.execution_host = Some(host);
     }
 
     /// The generated fixtures write diagnostics into fixed stack slots. The
@@ -671,9 +815,7 @@ impl GuestMachine {
     }
 
     pub fn run(mut self) -> Result<ExecutionReport, ExecutionError> {
-        self.runtime
-            .begin_frame()
-            .map_err(ExecutionError::Thread)?;
+        self.runtime.begin_frame().map_err(ExecutionError::Thread)?;
         let image = &self.runtime.image;
         let entry = image.entry_va;
         let stack_top = image
@@ -681,6 +823,33 @@ impl GuestMachine {
             .checked_add(image.stack_size)
             .ok_or(ExecutionError::StackBounds)?;
         let stack_top = stack_top & !0xF;
+        // Run the parsed guest callbacks through the same checked CPU backend,
+        // in PE order, before the executable entry point. No host/native TLS
+        // rewriting or Windows code pointers are used.
+        for address in self.runtime.image.tls_callbacks.clone() {
+            let mut callback = CpuContext {
+                id: self.main_thread,
+                stack_top,
+                registers: Registers {
+                    rip: address,
+                    rsp: stack_top
+                        .checked_sub(32)
+                        .ok_or(ExecutionError::StackBounds)?,
+                    rcx: self.runtime.image.image_base,
+                    rdx: 1,
+                    r8: 0,
+                    ..Default::default()
+                },
+            };
+            self.push_sentinel(&mut callback)?;
+            if self.run_context(&mut callback)? != HaltReason::Returned {
+                return Err(ExecutionError::HostService {
+                    service: "TLS_PROCESS_ATTACH",
+                    detail: format!("callback {address:#x} terminated the process before entry"),
+                });
+            }
+            self.runtime.tls_callbacks_run += 1;
+        }
         let mut main = CpuContext {
             id: self.main_thread,
             stack_top,
@@ -710,6 +879,7 @@ impl GuestMachine {
             .exit(self.main_thread)
             .map_err(ExecutionError::Thread)?;
         Ok(ExecutionReport {
+            total_hle_calls: self.total_hle_calls,
             exit_code,
             instructions: self.steps,
             hle_calls: self.hle_calls,
@@ -738,6 +908,7 @@ impl GuestMachine {
             return self.run_context_fast(context);
         }
         loop {
+            self.poll_execution_host()?;
             if self.steps >= self.max_steps {
                 return Err(ExecutionError::StepLimit {
                     steps: self.steps,
@@ -871,32 +1042,88 @@ impl GuestMachine {
                     })
                 } else {
                     let value = Self::fast_immediate(instruction, 1)?;
-                    Some(FastOp::MovRegImm { dst, size, value, len })
+                    Some(FastOp::MovRegImm {
+                        dst,
+                        size,
+                        value,
+                        len,
+                    })
                 }
             }
-            Mnemonic::Add
-            | Mnemonic::Sub
-            | Mnemonic::Xor
-            | Mnemonic::And
-            | Mnemonic::Or => {
+            Mnemonic::Add | Mnemonic::Sub | Mnemonic::Xor | Mnemonic::And | Mnemonic::Or => {
                 let (dst, size) = Self::fast_register(instruction, 0)?;
                 let mnemonic = instruction.mnemonic();
                 if let Some((src, src_size)) = Self::fast_register(instruction, 1) {
                     Some(match mnemonic {
-                        Mnemonic::Add => FastOp::AddRegReg { dst, src, dst_size: size, src_size, len },
-                        Mnemonic::Sub => FastOp::SubRegReg { dst, src, dst_size: size, src_size, len },
-                        Mnemonic::Xor => FastOp::XorRegReg { dst, src, dst_size: size, src_size, len },
-                        Mnemonic::And => FastOp::AndRegReg { dst, src, dst_size: size, src_size, len },
-                        _ => FastOp::OrRegReg { dst, src, dst_size: size, src_size, len },
+                        Mnemonic::Add => FastOp::AddRegReg {
+                            dst,
+                            src,
+                            dst_size: size,
+                            src_size,
+                            len,
+                        },
+                        Mnemonic::Sub => FastOp::SubRegReg {
+                            dst,
+                            src,
+                            dst_size: size,
+                            src_size,
+                            len,
+                        },
+                        Mnemonic::Xor => FastOp::XorRegReg {
+                            dst,
+                            src,
+                            dst_size: size,
+                            src_size,
+                            len,
+                        },
+                        Mnemonic::And => FastOp::AndRegReg {
+                            dst,
+                            src,
+                            dst_size: size,
+                            src_size,
+                            len,
+                        },
+                        _ => FastOp::OrRegReg {
+                            dst,
+                            src,
+                            dst_size: size,
+                            src_size,
+                            len,
+                        },
                     })
                 } else {
                     let value = Self::fast_immediate(instruction, 1)?;
                     Some(match mnemonic {
-                        Mnemonic::Add => FastOp::AddRegImm { dst, size, value, len },
-                        Mnemonic::Sub => FastOp::SubRegImm { dst, size, value, len },
-                        Mnemonic::Xor => FastOp::XorRegImm { dst, size, value, len },
-                        Mnemonic::And => FastOp::AndRegImm { dst, size, value, len },
-                        _ => FastOp::OrRegImm { dst, size, value, len },
+                        Mnemonic::Add => FastOp::AddRegImm {
+                            dst,
+                            size,
+                            value,
+                            len,
+                        },
+                        Mnemonic::Sub => FastOp::SubRegImm {
+                            dst,
+                            size,
+                            value,
+                            len,
+                        },
+                        Mnemonic::Xor => FastOp::XorRegImm {
+                            dst,
+                            size,
+                            value,
+                            len,
+                        },
+                        Mnemonic::And => FastOp::AndRegImm {
+                            dst,
+                            size,
+                            value,
+                            len,
+                        },
+                        _ => FastOp::OrRegImm {
+                            dst,
+                            size,
+                            value,
+                            len,
+                        },
                     })
                 }
             }
@@ -946,7 +1173,12 @@ impl GuestMachine {
                 if size != rhs_size {
                     return None;
                 }
-                Some(FastOp::XchgRegReg { lhs, rhs, size, len })
+                Some(FastOp::XchgRegReg {
+                    lhs,
+                    rhs,
+                    size,
+                    len,
+                })
             }
             Mnemonic::Movzx | Mnemonic::Movsx => {
                 let (dst, dst_size) = Self::fast_register(instruction, 0)?;
@@ -972,7 +1204,10 @@ impl GuestMachine {
                 let (dst, _) = Self::fast_register(instruction, 0)?;
                 Some(FastOp::PopReg { dst, len })
             }
-            Mnemonic::Jmp => Some(FastOp::Jmp { target: target()?, len }),
+            Mnemonic::Jmp => Some(FastOp::Jmp {
+                target: target()?,
+                len,
+            }),
             mnemonic @ (Mnemonic::Je
             | Mnemonic::Jne
             | Mnemonic::Jb
@@ -1003,9 +1238,7 @@ impl GuestMachine {
                 };
                 Some(FastOp::Ret { adjust, len })
             }
-            _ => {
-                None
-            }
+            _ => None,
         }
     }
 
@@ -1073,19 +1306,39 @@ impl GuestMachine {
                 context.registers.set_slot(dst, size, result);
             }
             FastOp::AddRegReg {
-                dst, src, dst_size, src_size, ..
+                dst,
+                src,
+                dst_size,
+                src_size,
+                ..
             }
             | FastOp::SubRegReg {
-                dst, src, dst_size, src_size, ..
+                dst,
+                src,
+                dst_size,
+                src_size,
+                ..
             }
             | FastOp::XorRegReg {
-                dst, src, dst_size, src_size, ..
+                dst,
+                src,
+                dst_size,
+                src_size,
+                ..
             }
             | FastOp::AndRegReg {
-                dst, src, dst_size, src_size, ..
+                dst,
+                src,
+                dst_size,
+                src_size,
+                ..
             }
             | FastOp::OrRegReg {
-                dst, src, dst_size, src_size, ..
+                dst,
+                src,
+                dst_size,
+                src_size,
+                ..
             } => {
                 let left = context.registers.get_slot(dst, dst_size);
                 let right = context.registers.get_slot(src, src_size);
@@ -1116,9 +1369,7 @@ impl GuestMachine {
                 }
                 context.registers.set_slot(dst, dst_size, result);
             }
-            FastOp::IncDecReg {
-                dst, size, dec, ..
-            } => {
+            FastOp::IncDecReg { dst, size, dec, .. } => {
                 let original = context.registers.get_slot(dst, size);
                 let value = mask(
                     if dec {
@@ -1140,22 +1391,14 @@ impl GuestMachine {
             FastOp::NegReg { dst, size, .. } => {
                 let value = context.registers.get_slot(dst, size);
                 let result = mask(0u64.wrapping_sub(value), usize::from(size));
-                set_sub_flags(
-                    &mut context.registers,
-                    0,
-                    value,
-                    result,
-                    usize::from(size),
-                );
+                set_sub_flags(&mut context.registers, 0, value, result, usize::from(size));
                 context.registers.set_slot(dst, size, result);
             }
             FastOp::NotReg { dst, size, .. } => {
                 let value = mask(!context.registers.get_slot(dst, size), usize::from(size));
                 context.registers.set_slot(dst, size, value);
             }
-            FastOp::XchgRegReg {
-                lhs, rhs, size, ..
-            } => {
+            FastOp::XchgRegReg { lhs, rhs, size, .. } => {
                 let left = context.registers.get_slot(lhs, size);
                 let right = context.registers.get_slot(rhs, size);
                 context.registers.set_slot(lhs, size, right);
@@ -1193,11 +1436,7 @@ impl GuestMachine {
             } => {
                 let left = context.registers.get_slot(lhs, size);
                 if test {
-                    set_logic_flags(
-                        &mut context.registers,
-                        left & value,
-                        usize::from(size),
-                    );
+                    set_logic_flags(&mut context.registers, left & value, usize::from(size));
                 } else {
                     set_sub_flags(
                         &mut context.registers,
@@ -1219,11 +1458,7 @@ impl GuestMachine {
                 let left = context.registers.get_slot(lhs, dst_size);
                 let right = context.registers.get_slot(rhs, src_size);
                 if test {
-                    set_logic_flags(
-                        &mut context.registers,
-                        left & right,
-                        usize::from(dst_size),
-                    );
+                    set_logic_flags(&mut context.registers, left & right, usize::from(dst_size));
                 } else {
                     set_sub_flags(
                         &mut context.registers,
@@ -1294,12 +1529,12 @@ impl GuestMachine {
                 self.write_operand(context, instruction, 0, 8, address)?;
             }
             Mnemonic::Sub | Mnemonic::Add => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let left = self.read_operand(context, instruction, 0, size)?;
                 let right = self.read_operand(context, instruction, 1, size)?;
                 let value = if mnemonic == Mnemonic::Sub {
@@ -1316,12 +1551,12 @@ impl GuestMachine {
                 self.write_operand(context, instruction, 0, size, value)?;
             }
             Mnemonic::Xor => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let left = self.read_operand(context, instruction, 0, size)?;
                 let right = self.read_operand(context, instruction, 1, size)?;
                 let value = mask(left ^ right, size);
@@ -1329,12 +1564,12 @@ impl GuestMachine {
                 self.write_operand(context, instruction, 0, size, value)?;
             }
             Mnemonic::And | Mnemonic::Or => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let left = self.read_operand(context, instruction, 0, size)?;
                 let right = self.read_operand(context, instruction, 1, size)?;
                 let value = mask(
@@ -1349,12 +1584,12 @@ impl GuestMachine {
                 self.write_operand(context, instruction, 0, size, value)?;
             }
             Mnemonic::Dec | Mnemonic::Inc => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let original = self.read_operand(context, instruction, 0, size)?;
                 let value = mask(
                     if mnemonic == Mnemonic::Dec {
@@ -1374,12 +1609,12 @@ impl GuestMachine {
                 self.write_operand(context, instruction, 0, size, value)?;
             }
             Mnemonic::Cmp | Mnemonic::Test => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let left = self.read_operand(context, instruction, 0, size)?;
                 let right = self.read_operand(context, instruction, 1, size)?;
                 if mnemonic == Mnemonic::Cmp {
@@ -1395,46 +1630,46 @@ impl GuestMachine {
                 }
             }
             Mnemonic::Neg => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let value = self.read_operand(context, instruction, 0, size)?;
                 let result = mask(0u64.wrapping_sub(value), size);
                 set_sub_flags(&mut context.registers, 0, value, result, size);
                 self.write_operand(context, instruction, 0, size, result)?;
             }
             Mnemonic::Not => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let value = self.read_operand(context, instruction, 0, size)?;
                 self.write_operand(context, instruction, 0, size, mask(!value, size))?;
             }
             Mnemonic::Xchg => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let left = self.read_operand(context, instruction, 0, size)?;
                 let right = self.read_operand(context, instruction, 1, size)?;
                 self.write_operand(context, instruction, 0, size, right)?;
                 self.write_operand(context, instruction, 1, size, left)?;
             }
             Mnemonic::Xadd => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let left = self.read_operand(context, instruction, 0, size)?;
                 let right = self.read_operand(context, instruction, 1, size)?;
                 let result = mask(left.wrapping_add(right), size);
@@ -1443,12 +1678,12 @@ impl GuestMachine {
                 self.write_operand(context, instruction, 1, size, left)?;
             }
             Mnemonic::Cmpxchg => {
-                let size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let accumulator = match size {
                     1 => Register::AL,
                     2 => Register::AX,
@@ -1472,18 +1707,18 @@ impl GuestMachine {
                 }
             }
             Mnemonic::Movzx | Mnemonic::Movsx => {
-                let dst_size = self
-                    .operand_size(instruction, 0)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                let dst_size = self.operand_size(instruction, 0).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
-                let src_size = self
-                    .operand_size(instruction, 1)
-                    .ok_or(ExecutionError::UnsupportedInstruction {
+                    },
+                )?;
+                let src_size = self.operand_size(instruction, 1).ok_or(
+                    ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    })?;
+                    },
+                )?;
                 let source = self.read_operand(context, instruction, 1, src_size)?;
                 let value = if mnemonic == Mnemonic::Movsx {
                     let shift = 64 - src_size * 8;
@@ -1517,10 +1752,11 @@ impl GuestMachine {
                             let value = self.read_operand(context, instruction, 1, width)?;
                             self.simd_store(context, instruction, u128::from(value))?;
                         } else {
-                            let slot = Registers::xmm_slot(instruction.op1_register())
-                                .ok_or(ExecutionError::UnsupportedRegister(
-                                    instruction.op1_register() as u32,
-                                ))?;
+                            let slot = Registers::xmm_slot(instruction.op1_register()).ok_or(
+                                ExecutionError::UnsupportedRegister(
+                                    instruction.op1_register() as u32
+                                ),
+                            )?;
                             let value = context.registers.xmm[slot] as u64;
                             self.write_operand(context, instruction, 0, width, value)?;
                         }
@@ -1560,10 +1796,7 @@ impl GuestMachine {
                 }
                 self.simd_store(context, instruction, u128::from_le_bytes(lanes))?;
             }
-            Mnemonic::Addss
-            | Mnemonic::Subss
-            | Mnemonic::Mulss
-            | Mnemonic::Divss => {
+            Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss => {
                 let left = self.simd_operand(context, instruction, 0)?;
                 let right = self.simd_scalar_operand(context, instruction, 1)?;
                 let a = f32::from_bits(left as u32);
@@ -1577,10 +1810,7 @@ impl GuestMachine {
                 let merged = (left & !u128::from(u32::MAX)) | u128::from(value.to_bits());
                 self.simd_store(context, instruction, merged)?;
             }
-            Mnemonic::Addps
-            | Mnemonic::Subps
-            | Mnemonic::Mulps
-            | Mnemonic::Divps => {
+            Mnemonic::Addps | Mnemonic::Subps | Mnemonic::Mulps | Mnemonic::Divps => {
                 let left = self.simd_operand(context, instruction, 0)?;
                 let right = self.simd_operand(context, instruction, 1)?;
                 let mut result = [0f32; 4];
@@ -1588,12 +1818,12 @@ impl GuestMachine {
                 let right_bytes = right.to_le_bytes();
                 for (lane, output) in result.iter_mut().enumerate() {
                     let offset = lane * 4;
-                    let a = f32::from_bits(
-                        u32::from_le_bytes(left_bytes[offset..offset + 4].try_into().unwrap()),
-                    );
-                    let b = f32::from_bits(
-                        u32::from_le_bytes(right_bytes[offset..offset + 4].try_into().unwrap()),
-                    );
+                    let a = f32::from_bits(u32::from_le_bytes(
+                        left_bytes[offset..offset + 4].try_into().unwrap(),
+                    ));
+                    let b = f32::from_bits(u32::from_le_bytes(
+                        right_bytes[offset..offset + 4].try_into().unwrap(),
+                    ));
                     *output = match mnemonic {
                         Mnemonic::Addps => a + b,
                         Mnemonic::Subps => a - b,
@@ -1641,12 +1871,11 @@ impl GuestMachine {
             | Mnemonic::Jno
             | Mnemonic::Jp
             | Mnemonic::Jnp) => {
-                let condition = condition_for(mnemonic).ok_or(
-                    ExecutionError::UnsupportedInstruction {
+                let condition =
+                    condition_for(mnemonic).ok_or(ExecutionError::UnsupportedInstruction {
                         address: current,
                         mnemonic: format!("{mnemonic:?}"),
-                    },
-                )?;
+                    })?;
                 if condition.holds(&context.registers) {
                     context.registers.rip = self.direct_branch(instruction, current, mnemonic)?;
                 }
@@ -1680,10 +1909,7 @@ impl GuestMachine {
                         }
                     }
                 } else {
-                    self.write_u64(
-                        context.registers.rsp.wrapping_sub(8),
-                        next,
-                    )?;
+                    self.write_u64(context.registers.rsp.wrapping_sub(8), next)?;
                     context.registers.rsp = context.registers.rsp.wrapping_sub(8);
                     context.registers.rip = target;
                 }
@@ -1726,6 +1952,7 @@ impl GuestMachine {
             let generation = self.runtime.image.code_generation();
             let block = self.block_for(context.registers.rip, generation)?;
             for step in block.iter() {
+                self.poll_execution_host()?;
                 if self.steps >= self.max_steps {
                     return Err(ExecutionError::StepLimit {
                         steps: self.steps,
@@ -1742,6 +1969,24 @@ impl GuestMachine {
                 }
             }
         }
+    }
+
+    fn poll_execution_host(&self) -> Result<(), ExecutionError> {
+        if self.steps.is_multiple_of(65536)
+            && let Some(host) = &self.execution_host
+        {
+            host.try_borrow_mut()
+                .map_err(|_| ExecutionError::HostService {
+                    service: "desktop events",
+                    detail: "reentrant callback".into(),
+                })?
+                .poll_events()
+                .map_err(|detail| ExecutionError::HostService {
+                    service: "desktop events",
+                    detail,
+                })?;
+        }
+        Ok(())
     }
 
     fn block_for(
@@ -1882,12 +2127,8 @@ impl GuestMachine {
                 } else {
                     (len, idx)
                 };
-                let value = legacy_insertq(
-                    context.registers.xmm[dst] as u64,
-                    source as u64,
-                    len,
-                    idx,
-                );
+                let value =
+                    legacy_insertq(context.registers.xmm[dst] as u64, source as u64, len, idx);
                 context.registers.xmm[dst] =
                     (context.registers.xmm[dst] & !u128::from(u64::MAX)) | u128::from(value);
             }
@@ -1913,7 +2154,10 @@ impl GuestMachine {
         let function = HleFunction::from_id(id)
             .ok_or(ThreadError::UnknownHleFunction(id))
             .map_err(ExecutionError::Thread)?;
-        self.hle_calls.push(id);
+        self.total_hle_calls = self.total_hle_calls.saturating_add(1);
+        if self.hle_calls.len() < MAX_DIAGNOSTIC_RECORDS {
+            self.hle_calls.push(id);
+        }
         let args = [
             context.registers.rcx,
             context.registers.rdx,
@@ -1921,6 +2165,14 @@ impl GuestMachine {
             context.registers.r9,
         ];
         match function {
+            HleFunction::Memcpy
+            | HleFunction::Memmove
+            | HleFunction::Memset
+            | HleFunction::Memcmp
+            | HleFunction::Strlen => {
+                let result = self.guest_crt(function, args)?;
+                Ok(HleOutcome::Returned(result))
+            }
             HleFunction::CreateThread => {
                 // Win32 x64: RCX security attributes, RDX stack size, R8 start
                 // address, R9 parameter. This synthetic HLE service keeps that
@@ -1936,10 +2188,7 @@ impl GuestMachine {
                     .runtime
                     .start_thread(entry, base, size)
                     .map_err(ExecutionError::Thread)?;
-                let stack_top = base
-                    .checked_add(size)
-                    .ok_or(ExecutionError::StackBounds)?
-                    & !0xF;
+                let stack_top = base.checked_add(size).ok_or(ExecutionError::StackBounds)? & !0xF;
                 let mut child = CpuContext {
                     id,
                     stack_top,
@@ -1960,7 +2209,13 @@ impl GuestMachine {
                     .map_err(|_| ExecutionError::InvalidThreadHandle(args[0]))?;
                 let timeout = u32::try_from(args[1])
                     .map_err(|_| ExecutionError::InvalidThreadHandle(args[1]))?;
+                if self.runtime.scheduler.state(id).is_none() {
+                    return Err(ExecutionError::InvalidThreadHandle(args[0]));
+                }
                 if self.runtime.scheduler.state(id) == Some(ThreadState::Exited) {
+                    if !self.contexts.contains_key(&id) {
+                        return Err(ExecutionError::InvalidThreadHandle(args[0]));
+                    }
                     return Ok(HleOutcome::Returned(0));
                 }
                 if timeout == 0 {
@@ -1968,15 +2223,32 @@ impl GuestMachine {
                     // WAIT_TIMEOUT result when the thread is still live.
                     return Ok(HleOutcome::Returned(258));
                 }
+                if timeout != u32::MAX {
+                    return Err(ExecutionError::HostService {
+                        service: "WaitForSingleObject",
+                        detail: format!(
+                            "finite timeout {timeout} ms is unsupported by the cooperative guest scheduler"
+                        ),
+                    });
+                }
                 self.run_thread(id, context.id)?;
                 Ok(HleOutcome::Returned(0))
             }
             HleFunction::SubmitGraphics => {
+                if self.execution_host.is_some() {
+                    return Err(ExecutionError::HostService { service: "SubmitGraphics", detail: "legacy fixture records have no asset bindings or frame boundary; use reborn.dll!SubmitFrame protocol v1; native D3D12.X translation is unavailable".into() });
+                }
                 let pointer = args[0];
                 let count = usize::try_from(args[1])
                     .map_err(|_| ExecutionError::InvalidGraphicsCount(args[1]))?;
                 if count == 0 || count > MAX_GRAPHICS_COMMANDS_PER_CALL {
                     return Err(ExecutionError::InvalidGraphicsCount(args[1]));
+                }
+                if self.graphics.len() + count > MAX_DIAGNOSTIC_RECORDS {
+                    return Err(ExecutionError::HostService {
+                        service: "SubmitGraphics",
+                        detail: "unconsumed graphics record limit reached".into(),
+                    });
                 }
                 for index in 0..count {
                     let address = pointer
@@ -1991,6 +2263,27 @@ impl GuestMachine {
                     self.graphics.push(command);
                 }
                 Ok(HleOutcome::Returned(count as u64))
+            }
+            HleFunction::SubmitFrame => {
+                let host =
+                    self.execution_host
+                        .as_ref()
+                        .ok_or_else(|| ExecutionError::HostService {
+                            service: "SubmitFrame",
+                            detail: "no live renderer session is attached".into(),
+                        })?;
+                let value = host
+                    .try_borrow_mut()
+                    .map_err(|_| ExecutionError::HostService {
+                        service: "SubmitFrame",
+                        detail: "reentrant session submission rejected".into(),
+                    })?
+                    .submit_frame(&self.runtime.image, args, context.id)
+                    .map_err(|detail| ExecutionError::HostService {
+                        service: "SubmitFrame",
+                        detail,
+                    })?;
+                Ok(HleOutcome::Returned(value))
             }
             HleFunction::ExitProcess => {
                 let code = args[0] as u32;
@@ -2028,6 +2321,64 @@ impl GuestMachine {
                 Ok(HleOutcome::Returned(value))
             }
         }
+    }
+
+    /// Portable counterpart to legacy host CRT forwarding. Every pointer stays
+    /// a checked guest address and writes preserve code-cache invalidation.
+    fn guest_crt(&mut self, function: HleFunction, args: [u64; 4]) -> Result<u64, ExecutionError> {
+        let failure = |detail: &str| ExecutionError::HostService {
+            service: function.name(),
+            detail: detail.into(),
+        };
+        if function == HleFunction::Strlen {
+            let bytes = self.runtime.image.read_prefix(args[0], 16 << 20)?;
+            return bytes
+                .iter()
+                .position(|b| *b == 0)
+                .map(|n| n as u64)
+                .ok_or_else(|| failure("unterminated string or bounded guest mapping ended"));
+        }
+        let length =
+            usize::try_from(args[2]).map_err(|_| failure("length exceeds addressability"))?;
+        if length > 16 << 20 {
+            return Err(failure(
+                "operation exceeds bounded 16 MiB guest CRT transfer",
+            ));
+        }
+        if length == 0 {
+            return Ok(if function == HleFunction::Memcmp {
+                0
+            } else {
+                args[0]
+            });
+        }
+        let end = args[0]
+            .checked_add(length as u64)
+            .ok_or_else(|| failure("destination address overflow"))?;
+        if function == HleFunction::Memcmp {
+            let left = self.runtime.image.read(args[0], length)?;
+            let right = self.runtime.image.read(args[1], length)?;
+            let result = left
+                .iter()
+                .zip(right)
+                .find(|(a, b)| a != b)
+                .map(|(a, b)| i32::from(*a) - i32::from(*b))
+                .unwrap_or(0);
+            return Ok(result as u32 as u64);
+        }
+        let bytes = if function == HleFunction::Memset {
+            vec![args[1] as u8; length]
+        } else {
+            let source_end = args[1]
+                .checked_add(length as u64)
+                .ok_or_else(|| failure("source address overflow"))?;
+            if function == HleFunction::Memcpy && args[0] < source_end && args[1] < end {
+                return Err(failure("overlapping memcpy ranges; use memmove"));
+            }
+            self.runtime.image.read(args[1], length)?.to_vec()
+        };
+        self.runtime.image.write(args[0], &bytes)?;
+        Ok(args[0])
     }
 
     fn run_thread(&mut self, id: u32, caller: u32) -> Result<(), ExecutionError> {
@@ -2074,9 +2425,7 @@ impl GuestMachine {
         }
         match halt {
             HaltReason::Returned => Ok(()),
-            HaltReason::ExitProcess => {
-                Err(ExecutionError::ThreadRequestedProcessExit(id))
-            }
+            HaltReason::ExitProcess => Err(ExecutionError::ThreadRequestedProcessExit(id)),
         }
     }
 
@@ -2089,9 +2438,7 @@ impl GuestMachine {
             OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
                 Ok(instruction.near_branch64())
             }
-            OpKind::Register | OpKind::Memory => {
-                self.read_operand(context, instruction, 0, 8)
-            }
+            OpKind::Register | OpKind::Memory => self.read_operand(context, instruction, 0, 8),
             _ => Err(ExecutionError::UnsupportedInstruction {
                 address: context.registers.rip,
                 mnemonic: format!("{:?}", instruction.mnemonic()),
@@ -2213,8 +2560,7 @@ impl GuestMachine {
         }
         if index != Register::None {
             let scale = u64::from(instruction.memory_index_scale());
-            address = address
-                .wrapping_add(context.registers.get(index)?.wrapping_mul(scale));
+            address = address.wrapping_add(context.registers.get(index)?.wrapping_mul(scale));
         }
         if address_bits < 64 {
             address &= mask(u64::MAX, address_bits / 8);
@@ -2236,12 +2582,7 @@ impl GuestMachine {
         Ok(u64::from_le_bytes(value))
     }
 
-    fn write_uint(
-        &mut self,
-        address: u64,
-        size: usize,
-        value: u64,
-    ) -> Result<(), ExecutionError> {
+    fn write_uint(&mut self, address: u64, size: usize, value: u64) -> Result<(), ExecutionError> {
         if !(1..=8).contains(&size) {
             return Err(ExecutionError::UnsupportedWidth(size));
         }
@@ -2442,10 +2783,7 @@ mod tests {
         assert_eq!(report.graphics_commands[0].tint[0], 1.0);
         assert_eq!(report.graphics_commands[1].texture_slot, 0);
         assert_eq!(report.graphics_commands[1].source_thread, 2);
-        assert_eq!(
-            report.fixture_main_marker,
-            Some(0x1122_3344_5566_7788)
-        );
+        assert_eq!(report.fixture_main_marker, Some(0x1122_3344_5566_7788));
         assert_eq!(report.fixture_thread_markers, vec![(2, 0xCAFE)]);
         assert_eq!(report.active_threads, 0);
         assert_eq!(report.lifecycle, LifecycleState::Stopped);
@@ -2560,7 +2898,10 @@ mod tests {
             assert_eq!(fast.threads_finished, reference.threads_finished);
             assert_eq!(fast.console_instructions, reference.console_instructions);
             assert_eq!(fast.fixture_main_marker, reference.fixture_main_marker);
-            assert_eq!(fast.fixture_thread_markers, reference.fixture_thread_markers);
+            assert_eq!(
+                fast.fixture_thread_markers,
+                reference.fixture_thread_markers
+            );
             assert!(fast.block_backend);
             assert!(fast.block_cache_misses > 0);
         }
@@ -2593,9 +2934,7 @@ mod tests {
             0x00, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3,
         ];
         // push/pop preserve the full 64-bit stack value.
-        let stack = [
-            0xB8, 0x34, 0x12, 0x00, 0x00, 0x50, 0x59, 0x89, 0xC8, 0xC3,
-        ];
+        let stack = [0xB8, 0x34, 0x12, 0x00, 0x00, 0x50, 0x59, 0x89, 0xC8, 0xC3];
         for code in [&zero, &borrow, &sign] {
             for fast in [false, true] {
                 assert_eq!(run_text(code, fast).exit_code, 42);
@@ -2615,7 +2954,11 @@ mod tests {
         let generation = machine.runtime.image.code_generation();
         let first = machine.block_for(entry, generation).unwrap();
         let misses = machine.block_cache.misses;
-        machine.runtime.image.write(entry, &[0xB8, 9, 0, 0, 0]).unwrap();
+        machine
+            .runtime
+            .image
+            .write(entry, &[0xB8, 9, 0, 0, 0])
+            .unwrap();
         let changed = machine.runtime.image.code_generation();
         assert_ne!(changed, generation);
         let second = machine.block_for(entry, changed).unwrap();
@@ -2735,14 +3078,10 @@ mod tests {
         let mut bytes = fixture_bytes();
         let code = [
             // mov eax, 0xFFFF_FFFF
-            0xB8, 0xFF, 0xFF, 0xFF, 0xFF,
-            // inc eax -> 0
-            0xFF, 0xC0,
-            // jne fail
-            0x75, 0x03,
-            // xor eax, eax; ret
-            0x31, 0xC0, 0xC3,
-            // fail: mov eax, 1; ret
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // inc eax -> 0
+            0xFF, 0xC0, // jne fail
+            0x75, 0x03, // xor eax, eax; ret
+            0x31, 0xC0, 0xC3, // fail: mov eax, 1; ret
             0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
         ];
         bytes[0x400..0x400 + code.len()].copy_from_slice(&code);
@@ -2808,11 +3147,7 @@ mod tests {
             },
         };
         machine
-            .execute_console(
-                &mut context,
-                ConsoleOnly::ClzeroLoop { end_reg: 1 },
-                0,
-            )
+            .execute_console(&mut context, ConsoleOnly::ClzeroLoop { end_reg: 1 }, 0)
             .unwrap();
         assert_eq!(machine.runtime.image.read(base, 128).unwrap(), &[0; 128]);
         assert_eq!(context.registers.rax, base + 128);

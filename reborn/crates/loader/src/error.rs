@@ -5,8 +5,14 @@ use crate::hle::HleId;
 #[derive(Debug)]
 pub enum LoadError {
     Pe(PeError),
-    ImageTooLarge { bytes: u64, limit: u64 },
-    GuestBudget { required: u64, limit: u64 },
+    ImageTooLarge {
+        bytes: u64,
+        limit: u64,
+    },
+    GuestBudget {
+        required: u64,
+        limit: u64,
+    },
     Unsupported(&'static str),
     InvalidImageBase(u64),
     InvalidEntryPoint,
@@ -102,7 +108,9 @@ impl From<ThreadError> for LoadError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ThreadError {
     ZeroThreadLimit,
-    ThreadLimit { limit: usize },
+    ThreadLimit {
+        limit: usize,
+    },
     ZeroStack,
     UnknownThread(u32),
     DuplicateThread(u32),
@@ -139,21 +147,36 @@ impl std::error::Error for ThreadError {}
 
 #[derive(Debug)]
 pub enum ExecutionError {
+    HostService {
+        service: &'static str,
+        detail: String,
+    },
     Load(LoadError),
     Thread(ThreadError),
     Guest(victory_reborn_runtime::GuestMemoryError),
     RuntimeNotReady(&'static str),
-    InvalidInstruction { address: u64 },
-    UnsupportedInstruction { address: u64, mnemonic: String },
+    InvalidInstruction {
+        address: u64,
+    },
+    UnsupportedInstruction {
+        address: u64,
+        mnemonic: String,
+    },
     UnsupportedOperand(u32),
     UnsupportedRegister(u32),
     UnsupportedWidth(usize),
-    StepLimit { steps: u64, limit: u64 },
+    StepLimit {
+        steps: u64,
+        limit: u64,
+    },
     StackBounds,
     AddressOverflow,
     InvalidThreadHandle(u64),
     UnknownGuestThread(u32),
-    Deadlock { thread: u32, waiting_on: u32 },
+    Deadlock {
+        thread: u32,
+        waiting_on: u32,
+    },
     ThreadRequestedProcessExit(u32),
     InvalidGraphicsCount(u64),
     InvalidGraphicsCommand {
@@ -166,6 +189,7 @@ pub enum ExecutionError {
 impl core::fmt::Display for ExecutionError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::HostService { service, detail } => write!(f, "guest service {service}: {detail}"),
             Self::Load(error) => write!(f, "load failed: {error}"),
             Self::Thread(error) => write!(f, "thread/runtime failed: {error}"),
             Self::Guest(error) => write!(f, "guest memory fault: {error}"),

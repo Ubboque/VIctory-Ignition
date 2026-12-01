@@ -9,3 +9,4 @@
 
 pub mod console_insn;
 pub mod manifest;
+pub mod api_sets;

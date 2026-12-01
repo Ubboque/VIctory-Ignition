@@ -1,5 +1,24 @@
 # Reborn standalone application launch interface
 
+## CP42 current status
+
+The same verified launch interface now connects an execution-host callback to
+one persistent Reborn renderer. Explicit `reborn.dll!SubmitFrame` v1 calls
+carry guest resources and frame boundaries; native Xbox D3D12.X translation
+remains unsupported. Guest main-image PROCESS_ATTACH callbacks execute before
+entry; static TLS and companion DLL lifecycle remain unfinished.
+
+The supplied application's read-only review is **12 implemented / 575
+unsupported imports across 68 modules**. It was not executed and has produced
+no game frame or menu. See [CP42 compatibility and exact blockers](CP42_BOOT_COMPATIBILITY.md)
+and the complete [import ledger](CP42_IMPORTS.csv). Baseline details below
+describe **CP41 historically** and are superseded by that report where noted.
+
+CP42 has 259 default passing tests and three opt-in regressions, all separately
+passed. Legacy fixture-only graphics records now produce a missing-binding
+diagnostic through the standalone live host; they are not counted as successful
+rendering. The separate CP40 fixture entry remains available unchanged in scope.
+
 ## What the legacy host does
 
 The original `victory.exe` is a console host, not the game renderer. Its

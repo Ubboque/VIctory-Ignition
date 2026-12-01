@@ -4,6 +4,8 @@ mod bench;
 mod execution_smoke;
 mod integrated_boot;
 mod loader_smoke;
+mod live_frame;
+mod live_session;
 mod runtime_bridge;
 mod scene;
 mod scene_textures;

@@ -449,3 +449,34 @@ production behavior.
   CPU/GPU-only loop and must be labeled as such. It is never a presented or
   displayed-FPS measurement. `DrawTimings` reports CPU submit and GPU fence
   wait separately from command recording and Present.
+
+## 13. Live standalone execution and compatibility (CP42)
+
+- The launcher retains executable verification and explicit symbolic import
+  resolution. Unknown imports block before entry. It never substitutes a
+  fixture, returns native legacy function pointers or clears integrity flags.
+- A live execution host receives bounded guest frame declarations while the
+  cached CPU is paused at an explicit HLE call; the CPU resumes only after
+  success or precise failure. Recursive guest-thread execution uses the same
+  boundary. Periodic desktop event service holds no registry/queue lock.
+- `reborn.dll!SubmitFrame` is a documented limited Reborn application ABI. It
+  cannot be advertised as Xbox D3D12.X command translation. Existing fixture
+  records without resource addresses/frame boundaries fail on the live path.
+- `CommandTranslator` validates guest identity/usage and `ResourceTable` maps
+  identities to registry handles. `UnifiedRegistry` alone owns GPU resource
+  backing/readiness/lifetime. Bounded source digests guard immutability; they
+  never establish GPU content equality or deduplication savings.
+- Upload publication still requires COPY fence completion and full byte
+  verification. Batch admission includes alignment/pitched rows. Application
+  drawing reuses existing pins/graphics fences and disables diagnostic geometry;
+  fixture/stress rendering retains its existing verification default.
+- Main-image PROCESS_ATTACH TLS callbacks run through checked guest execution
+  before entry. Static TLS, module/DllMain and thread callback coverage remain
+  separate requirements. No parsed callback may be counted as executed.
+- Checked CRT byte/string services use only guest memory. Writes preserve code
+  generation invalidation. Bounded traces retain an exact total without growing
+  indefinitely. Unsupported waits and invalid handles do not produce success.
+- A presented regression frame is not game boot or a functional menu. Actual
+  game FPS, device-wide idle, displayed/FG FPS and the complete performance gate
+  stay unavailable without the necessary measurements. Targets remain under
+  10 GB committed RAM, sustained 30 native FPS and 60 displayed FPS with FG.

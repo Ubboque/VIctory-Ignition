@@ -2,6 +2,15 @@
 
 Architectural rebuild branch for Project 10GB.
 
+Latest: **CP42 boot compatibility** adds checked CRT services required by the
+supplied image, narrow legacy-derived API-set resolution, main-image guest TLS
+callbacks and live guest submission into the persistent Reborn renderer. The
+requested game remains **blocked before entry: 575 unsupported imports across
+68 modules**. No game frame, menu or interactive session is claimed. See the
+[exact compatibility report](docs/CP42_BOOT_COMPATIBILITY.md) and
+[full import ledger](docs/CP42_IMPORTS.csv). Changes are local; CP41 rollback
+is preserved and the legacy GPU backend remains separate.
+
 This directory is a **new Rust workspace** inside the existing repository. The
 old workspace, reference commit `64f35bdec7c21f9a7b0dc7762299fdf242bc1333`,
 tag `baseline-before-through-idle-reclaim`, and the deployed executable are

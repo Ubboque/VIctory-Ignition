@@ -38,7 +38,7 @@ pub use present::{
 pub use process::{ProcessMemory, process_memory};
 pub use queue::{QueueKind, RealCommandQueue, WaitResult, create_command_queue};
 pub use swapchain::{
-    FrameStatisticsSample, ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window,
+    FrameStatisticsSample, ProbeWindow, SwapChainProbe, SwapChainReport, create_probe_window, create_application_window,
     create_swap_chain,
 };
 pub use timing::QueueTimestampSample;

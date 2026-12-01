@@ -27,10 +27,16 @@ pub enum HleFunction {
     QueryPerformanceCounter,
     QueryPerformanceFrequency,
     CloseHandle,
+    SubmitFrame,
+    Memcpy,
+    Memmove,
+    Memset,
+    Memcmp,
+    Strlen,
 }
 
 impl HleFunction {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 17] = [
         Self::GetCurrentProcessId,
         Self::Sleep,
         Self::XGameRuntimeInitialize,
@@ -42,6 +48,12 @@ impl HleFunction {
         Self::QueryPerformanceCounter,
         Self::QueryPerformanceFrequency,
         Self::CloseHandle,
+        Self::SubmitFrame,
+        Self::Memcpy,
+        Self::Memmove,
+        Self::Memset,
+        Self::Memcmp,
+        Self::Strlen,
     ];
 
     pub const fn id(self) -> HleId {
@@ -57,11 +69,21 @@ impl HleFunction {
             Self::QueryPerformanceCounter => 9,
             Self::QueryPerformanceFrequency => 10,
             Self::CloseHandle => 11,
+            Self::SubmitFrame => 12,
+            Self::Memcpy => 13,
+            Self::Memmove => 14,
+            Self::Memset => 15,
+            Self::Memcmp => 16,
+            Self::Strlen => 17,
         })
     }
 
     pub const fn dll(self) -> &'static str {
         match self {
+            Self::SubmitFrame => "reborn.dll",
+            Self::Memcpy | Self::Memmove | Self::Memset | Self::Memcmp | Self::Strlen => {
+                "ucrtbase.dll"
+            }
             Self::GetCurrentProcessId
             | Self::Sleep
             | Self::CreateThread
@@ -89,6 +111,12 @@ impl HleFunction {
             Self::QueryPerformanceCounter => "QueryPerformanceCounter",
             Self::QueryPerformanceFrequency => "QueryPerformanceFrequency",
             Self::CloseHandle => "CloseHandle",
+            Self::SubmitFrame => "SubmitFrame",
+            Self::Memcpy => "memcpy",
+            Self::Memmove => "memmove",
+            Self::Memset => "memset",
+            Self::Memcmp => "memcmp",
+            Self::Strlen => "strlen",
         }
     }
 
@@ -108,6 +136,12 @@ impl HleFunction {
                 | Self::QueryPerformanceCounter
                 | Self::QueryPerformanceFrequency
                 | Self::CloseHandle
+                | Self::SubmitFrame
+                | Self::Memcpy
+                | Self::Memmove
+                | Self::Memset
+                | Self::Memcmp
+                | Self::Strlen
         )
     }
 
@@ -131,7 +165,13 @@ impl HleFunction {
             | Self::GetCurrentThreadId
             | Self::QueryPerformanceCounter
             | Self::QueryPerformanceFrequency
-            | Self::CloseHandle => Err("HLE function requires the execution host".into()),
+            | Self::CloseHandle
+            | Self::SubmitFrame
+            | Self::Memcpy
+            | Self::Memmove
+            | Self::Memset
+            | Self::Memcmp
+            | Self::Strlen => Err("HLE function requires the execution host".into()),
         }
     }
 
@@ -170,12 +210,15 @@ impl HleCatalog {
         let ImportSymbol::Name { name, .. } = symbol else {
             return None;
         };
-        self.functions
-            .iter()
-            .copied()
-            .find(|function| {
-                function.dll().eq_ignore_ascii_case(dll) && function.name() == name.as_str()
-            })
+        self.functions.iter().copied().find(|function| {
+            function.name() == name.as_str()
+                && (function.dll().eq_ignore_ascii_case(dll)
+                    || (function.dll() == "kernel32.dll"
+                        && *function != HleFunction::SubmitGraphics
+                        && crate::legacy_compat::api_sets::kernel_alias(dll, name))
+                    || (function.dll() == "ucrtbase.dll"
+                        && crate::legacy_compat::api_sets::crt_alias(dll)))
+        })
     }
 }
 
@@ -224,12 +267,13 @@ impl HleDispatcher {
     }
 
     pub fn dispatch(&mut self, id: HleId, args: [u64; 4]) -> Result<u64, ThreadError> {
-        let function =
-            HleFunction::from_id(id).ok_or(ThreadError::UnknownHleFunction(id))?;
+        let function = HleFunction::from_id(id).ok_or(ThreadError::UnknownHleFunction(id))?;
         if function.needs_execution_host() {
             return Err(ThreadError::HostServiceRequired(id));
         }
-        self.calls.push(id);
+        if self.calls.len() < 4096 {
+            self.calls.push(id);
+        }
         function
             .call(args)
             .map_err(|_| ThreadError::HostServiceRequired(id))
@@ -261,7 +305,10 @@ mod tests {
             ),
             Some(HleFunction::XGameRuntimeInitialize)
         );
-        assert_eq!(catalog.resolve("kernel32.dll", &ImportSymbol::Ordinal(1)), None);
+        assert_eq!(
+            catalog.resolve("kernel32.dll", &ImportSymbol::Ordinal(1)),
+            None
+        );
     }
 
     #[test]
