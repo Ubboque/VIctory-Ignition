@@ -706,6 +706,23 @@ pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
 
+/// Slots of a full buffer-view pass looked at in one frame. The first pass
+/// has no kept ranges to reuse: on a large heap it made 61,774 host slots in
+/// one 3.78 s call, and the presents behind it waited up to 6.34 s. A later
+/// full pass on a new save made 41,318 slots in one 2.47 s call and stalled a
+/// present 5.36 s. A slice keeps any full pass off the present path; the
+/// remaining slots keep their previous (normally null) descriptors until
+/// their slice runs, so no descriptor is freed or left dangling.
+const HEAP_PASS_SLICE: usize = 512;
+
+/// Takes one slice of `fresh` for this frame and leaves the rest pending.
+fn split_full_pass(mut fresh: Vec<u32>, pending: &mut Vec<u32>, slice: usize) -> Vec<u32> {
+    if fresh.len() > slice {
+        *pending = fresh.split_off(slice);
+    }
+    fresh
+}
+
 fn heap_round() -> u64 {
     static ROUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ROUND.get_or_init(|| {
@@ -751,11 +768,13 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    /// Slots of a full pass not looked at yet.
+    pending: Vec<u32>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default(), pending: Vec::new() }
     }
 }
 
@@ -1286,25 +1305,36 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     crate::stalls::observe("heap sweep lock wait", "the buffer sweep", opened.elapsed());
     let picked = std::time::Instant::now();
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, pending } = &mut *kept;
     let changed = host.buffer_changes();
     let changed_count = changed.len();
     let spread = heap_spread();
     let round = if spread { heap_round() } else { HEAP_ROUND };
-    let all = *passes == 0 || (*passes % round == 0 && !spread);
-    let slots = if all {
+    let sliced = !pending.is_empty();
+    let all = !sliced && (*passes == 0 || (*passes % round == 0 && !spread));
+    let mut slots = if sliced {
+        // The rest of a full pass split over frames.
+        let take = HEAP_PASS_SLICE.min(pending.len());
+        pending.drain(..take).collect()
+    } else if all {
         ranges.clear();
-        host.buffer_slots()
+        // Every full pass is split, not only the loading one: a new save's
+        // first gameplay pass was 41,318 slots in one 2.47 s call, and the
+        // presents behind it waited 5.36 s.
+        split_full_pass(host.buffer_slots(), pending, HEAP_PASS_SLICE)
     } else if spread {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % round) as u32, round as u32);
         ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of(part, parts);
-        slots.extend(changed);
-        slots
+        host.buffer_slots_of(part, parts)
     } else {
-        changed
+        Vec::new()
     };
+    // A slot written while a full pass was being split must not wait for its
+    // pending slice: its old descriptor may be the one the title just changed.
+    slots.extend(changed);
+    slots.sort_unstable();
+    slots.dedup();
     *passes += 1;
     crate::stalls::observe(
         "heap sweep choose slots",
@@ -6316,6 +6346,33 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
         Some(budget) if budget >= 20 * GIB => 384 * MIB,
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
+    }
+}
+
+#[cfg(test)]
+mod first_pass_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_heap_pass_is_sliced_without_losing_a_slot() {
+        let fresh: Vec<u32> = (0..10_000).collect();
+        let mut pending = Vec::new();
+        let mut seen = split_full_pass(fresh, &mut pending, HEAP_PASS_SLICE);
+        assert_eq!(seen.len(), HEAP_PASS_SLICE);
+        assert_eq!(seen, (0..HEAP_PASS_SLICE as u32).collect::<Vec<_>>());
+        while !pending.is_empty() {
+            let take = HEAP_PASS_SLICE.min(pending.len());
+            seen.extend(pending.drain(..take));
+        }
+        assert_eq!(seen, (0..10_000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_small_full_pass_is_not_split() {
+        let mut pending = Vec::new();
+        let fresh = vec![7, 9, 11];
+        assert_eq!(split_full_pass(fresh, &mut pending, HEAP_PASS_SLICE), [7, 9, 11]);
+        assert!(pending.is_empty());
     }
 }
 

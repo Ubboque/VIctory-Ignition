@@ -6,6 +6,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -Dlss balanced -FrameGen
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
+#   .\scripts\play-foxhound.ps1 -Exe ... -Warm                  make earlier runs' pipelines before the title starts
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
@@ -41,6 +42,10 @@ param(
     # Every shader and the loading pipelines made first (`victory preload`), then the game; the F1 menu's
     # PRELOAD SHADERS starts this again with it.
     [switch]$Preload,
+    # Make the pipelines earlier runs drew with before starting (off by default: a first run has no list
+    # yet, and a cold run may take minutes). After a run has written `early-pipelines.txt`, this makes the
+    # loading-screen pipelines ahead instead of during the title's load.
+    [switch]$Warm,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -69,34 +74,56 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fpsWanted = [int]$menu['VICTORY_MENU_FPS'] }
 $settings = @{
-    # Submission and copy machinery
+    # Submission and copy machinery: list calls translated by worker threads, submissions joined,
+    # card-side steps, uploads sent ahead, and the title's writes kept on the card.
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
-    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
-    # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
-    VICTORY_SOFT_VIEWS = 'copies'
-    # Textures: pool with no blocks made ahead, 16 ms a pass, no catch-up, levels not on demand (sharp)
-    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '16'; VICTORY_LEVELS_ON_DEMAND = '0'
-    VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
-    VICTORY_QUEUE_HOST_TEXTURES = '0'
+    VICTORY_SOFT_VIEWS = 'copies'; VICTORY_PLACED_ORDER = '1'; VICTORY_LAND_SKIP = '1'
+    VICTORY_STREAMLINE_PRESENT = '1'
+    # 16 GB host: bounded windows, allocator/prelude reuse, and packed budgets. These are the
+    # current `victory play` defaults, not the older 40-series profile the script grew from.
+    VICTORY_WINDOW_KB = '512'; VICTORY_WINDOW_TAILS = '1'; VICTORY_WINDOWS_BAR_MB = '1536'
+    VICTORY_ALLOCATOR_TRIM = '1'; VICTORY_PRELUDE_POOL = '1'; VICTORY_BUDGET_PACK = '1'
+    # Textures: pool, 45 ms a pass, catch-up on, levels fixed for sharpness, host copies released
+    # after the short idle rule instead of the five-minute retention rule.
+    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'
+    VICTORY_TEXTURE_CATCHUP = '1'; VICTORY_TEXTURE_STAGE_MS = '45'
+    VICTORY_TEXTURE_KEEP = '0'
+    VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'
+    VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'; VICTORY_QUEUE_HOST_TEXTURES = '0'
+    VICTORY_EARLY_TEXTURES_MS = '20'; VICTORY_BAKE_TEXTURES_MS = '40'
+    # Detiling, slot eviction and bounded staging: move CPU texture work to the card and keep
+    # the descriptor/texture queues from holding unbounded work under pressure.
+    VICTORY_GPU_DETILE = '1'; VICTORY_SLOT_EVICT = '1'; VICTORY_SAMPLE_FEEDBACK = '0'
+    VICTORY_GPU_DETILE_VERIFY = '25'; VICTORY_GPU_DETILE_RAW_MB = '256'; VICTORY_GPU_DETILE_OUT_MB = '256'
+    VICTORY_GPU_DETILE_TRIM = '1'; VICTORY_GPU_DETILE_SMALL_MB = '64'; VICTORY_GPU_DETILE_TRIM_S = '60'
+    VICTORY_WAIT_RESIDENT = '0'
+    # Pipelines: bounded waits on the frame path, and loading readiness that drains a bounded slice.
+    VICTORY_PIPELINE_WAIT_MS = '15'; VICTORY_SCREEN_WAIT_MS = '80'; VICTORY_SCENE_WAIT_MS = '150'
+    VICTORY_PIPELINE_LOWEST = '0'; VICTORY_STAGE3_READY = '1'; VICTORY_READY_SLICE_MS = '200'
+    VICTORY_READY_MAX_MS = '6000'
+    # Predictive 128 m zones: promote the next zone's pipelines/upload work, retire left-behind zones.
+    VICTORY_ZONES = '1'; VICTORY_ZONE_METERS = '128'
     # Descriptor heaps' records
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Light without the title's ray tracing: an estimate of indirect light and of reflections. The
+    # reflection estimate is held to 0.22 and follows the screen-space resolve, as in `victory play`;
+    # a full-strength estimate blows sunlit cutscenes out to white.
+    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_ONCE = '1'; VICTORY_AMBIENT_AIR = '1.5'
+    VICTORY_AMBIENT_SPECULAR = '0.22'; VICTORY_AMBIENT_REFLECT = '1'; VICTORY_REFLECT_SCREEN = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
-    # Keep constant-ring copies ordered with card steps instead of stalling submissions
-    VICTORY_PLACED_ORDER = '1'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
 }
+# On this 12-thread target, five pipeline workers keep the compiler off the title's frame threads.
+if ([Environment]::ProcessorCount -le 12) { $settings.VICTORY_PIPELINE_WORKERS = '5' }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
@@ -111,7 +138,6 @@ if ($Dlss -ne 'off') {
         # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
         # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
         # is left a fifth of the budget; ready but off, a little less is held back.
-        if ($settings.VICTORY_FRAMEGEN -eq '1') { $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' } }
     } else {
         Write-Host "No NVIDIA files in ${sl}: running without DLSS and frame generation. Get-NVIDIA-DLSS.cmd in the"
         Write-Host "repository folder fetches them from NVIDIA once (about 70 MB); VICTORY_STREAMLINE_DIR names another folder."
@@ -131,7 +157,6 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or -not $NoFrameGenReady)) {
     }
     if ($FgType -eq 'fsr') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) { $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' } }
 }
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
 foreach ($k in $menu.Keys) {
@@ -139,6 +164,9 @@ foreach ($k in $menu.Keys) {
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# A settings file saved by an older F1 menu can carry the full-strength reflection estimate that turns
+# sunlit scenes white. It is not a menu choice; -More stays the explicit override.
+if (-not $More.ContainsKey('VICTORY_AMBIENT_SPECULAR')) { $settings.VICTORY_AMBIENT_SPECULAR = '0.22' }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).
@@ -190,5 +218,23 @@ try {
 }
 finally { Pop-Location }
 Push-Location $repo
+if ($Warm) {
+    # The pipelines earlier runs drew with, made before the title starts. This is bounded to the known
+    # used set (not every pipeline the title has ever made): a first start after a rebuild pays this once,
+    # instead of making the same pipelines again inside the loading screen.
+    $early = Join-Path $env:LOCALAPPDATA 'victory\cache\pipelines\early-pipelines.txt'
+    if (-not (Test-Path -LiteralPath $early)) {
+        Write-Host "No used-pipeline list at $early yet; run once without -Warm first."
+    } else {
+        Write-Host 'Warming the pipelines earlier runs drew with ...'
+        & $victory warm --used 2>&1 | ForEach-Object {
+            $line = "$_"
+            # Keep the log to the summary: the warm command's per-device trace is not title output.
+            if ($line -match 'pipelines known|made in \d|to make|no host pipeline') { $writer.WriteLine("# warm: $line") }
+            $line
+        }
+        if ($LASTEXITCODE -ne 0) { Write-Host "Pipeline warm ended with code $LASTEXITCODE; starting the game." }
+    }
+}
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
 finally { Pop-Location; $writer.Dispose() }

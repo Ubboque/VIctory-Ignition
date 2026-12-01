@@ -75,6 +75,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
+    // Pieces an earlier fetch already holds are not fetched again. This is
+    // the copyback side of the same rule: landing 284 pieces a frame but
+    // only 3.4 MB new is wasted present-path work.
+    ("VICTORY_LAND_SKIP", "1"),
     ("VICTORY_WINDOW_KB", "512"),
     ("VICTORY_WINDOW_TAILS", "1"),
     ("VICTORY_WINDOWS_BAR_MB", "1536"),
@@ -1723,6 +1727,7 @@ mod tests {
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), None);
         assert_eq!(get("VICTORY_LEVELS_ON_DEMAND"), Some("0"));
         assert_eq!(get("VICTORY_PLACED_ORDER"), Some("1"));
+        assert_eq!(get("VICTORY_LAND_SKIP"), Some("1"));
         assert_eq!(get("VICTORY_WINDOW_KB"), Some("512"));
         assert_eq!(get("VICTORY_WINDOW_TAILS"), Some("1"));
         assert_eq!(get("VICTORY_WINDOWS_BAR_MB"), Some("1536"));
@@ -1863,6 +1868,45 @@ mod tests {
         // No frame pacing or FG change: the launcher keeps its normal 30/2x shape.
         assert_eq!(s.get("VICTORY_FRAME_INTERVAL_US").map(String::as_str), Some("33333"));
         assert_eq!(s.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
+    }
+
+    /// The direct launcher duplicates the play profile for developers. It
+    /// silently drifted to the old 40-series memory rules once; keep the
+    /// switches that bound host/GPU memory and move staging off the CPU.
+    #[test]
+    fn direct_launcher_carries_the_16gb_memory_profile() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/play-foxhound.ps1");
+        let script = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        for (key, value) in [
+            ("VICTORY_WINDOW_KB", "512"),
+            ("VICTORY_WINDOW_TAILS", "1"),
+            ("VICTORY_WINDOWS_BAR_MB", "1536"),
+            ("VICTORY_ALLOCATOR_TRIM", "1"),
+            ("VICTORY_PRELUDE_POOL", "1"),
+            ("VICTORY_BUDGET_PACK", "1"),
+            ("VICTORY_TEXTURE_CATCHUP", "1"),
+            ("VICTORY_TEXTURE_STAGE_MS", "45"),
+            ("VICTORY_TEXTURE_KEEP", "0"),
+            ("VICTORY_EARLY_TEXTURES_MS", "20"),
+            ("VICTORY_BAKE_TEXTURES_MS", "40"),
+            ("VICTORY_GPU_DETILE", "1"),
+            ("VICTORY_SLOT_EVICT", "1"),
+            ("VICTORY_LAND_SKIP", "1"),
+            ("VICTORY_WAIT_RESIDENT", "0"),
+            ("VICTORY_PIPELINE_WAIT_MS", "15"),
+            ("VICTORY_SCREEN_WAIT_MS", "80"),
+            ("VICTORY_SCENE_WAIT_MS", "150"),
+            ("VICTORY_STAGE3_READY", "1"),
+            ("VICTORY_READY_MAX_MS", "6000"),
+            ("VICTORY_ZONES", "1"),
+            ("VICTORY_AMBIENT_SPECULAR", "0.22"),
+        ] {
+            let line = format!("{key} = '{value}'");
+            assert!(script.contains(&line), "the direct launcher is missing {line}");
+        }
+        for old in ["VICTORY_TEXTURE_CATCHUP = '0'", "VICTORY_TEXTURE_STAGE_MS = '16'"] {
+            assert!(!script.contains(old), "the direct launcher kept the old {old}");
+        }
     }
 
     #[test]

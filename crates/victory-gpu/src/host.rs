@@ -1447,6 +1447,19 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refresh_intervals_are_deduplicated_and_coalesced() {
+        let mut ranges = Vec::new();
+        note_refresh(&mut ranges, 100, 200);
+        assert!(refresh_covered(&ranges, 120, 150));
+        note_refresh(&mut ranges, 200, 300);
+        assert_eq!(ranges, [(100, 300)]);
+        assert!(!refresh_covered(&ranges, 50, 150));
+        note_refresh(&mut ranges, 400, 500);
+        note_refresh(&mut ranges, 350, 450);
+        assert_eq!(ranges, [(100, 300), (350, 500)]);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -3073,9 +3086,12 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Buffer ranges refreshed since the last title copy (host copy,
-    /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Buffer ranges refreshed since the last title copy, per host copy:
+    /// refreshing a range an earlier refresh already covers would find the
+    /// same bytes. Intervals, not exact keys: a list asks for thousands of
+    /// overlapping pieces of the same buffers, and the old exact set kept
+    /// every one of them.
+    refreshed: std::collections::HashMap<usize, Vec<(usize, usize)>, std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3133,6 +3149,79 @@ impl Drop for Deferred {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
+}
+
+/// Whether `[from, to)` is already inside one of `ranges`' sorted, disjoint
+/// intervals. Binary search: a list can ask thousands of times.
+fn refresh_covered(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    let at = ranges.partition_point(|&(a, _)| a <= from);
+    at > 0 && ranges[at - 1].1 >= to
+}
+
+/// Adds `[from, to)` and keeps `ranges` sorted, disjoint and coalesced.
+fn note_refresh(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    let at = ranges.partition_point(|&(a, _)| a < from);
+    let (mut start, mut end) = (from, to);
+    let mut left = at;
+    while left > 0 && ranges[left - 1].1 >= start {
+        left -= 1;
+        start = start.min(ranges[left].0);
+        end = end.max(ranges[left].1);
+    }
+    let mut right = at;
+    while right < ranges.len() && ranges[right].0 <= end {
+        end = end.max(ranges[right].1);
+        right += 1;
+    }
+    ranges.splice(left..right, [(start, end)]);
+}
+
+/// Drops the spans of `spans` that are already up to date, on the kept
+/// worker threads when there are enough of them, and says how many went.
+///
+/// The filter used to run on the submitting thread before any worker was
+/// woken: one journal read, then every span's pages checked one after the
+/// other (7,156 of 8,086 in the loaded sample). Each chunk takes the journal
+/// once, and the spans of a chunk are independent.
+fn strip_clean(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> usize {
+    const FEW: usize = 256;
+    const CHUNK: usize = 64;
+    let all = spans.len();
+    if all < FEW {
+        let journal = crate::watch::journal();
+        spans.retain(|(shadow, from, to)| !shadow.nothing_new_j(&journal, *from, *to - *from));
+        return all - spans.len();
+    }
+    let all_spans = std::sync::Arc::new(std::mem::take(spans));
+    let keep: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> = std::sync::Arc::new(
+        (0..all).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+    );
+    let jobs = (0..all.div_ceil(CHUNK))
+        .map(|chunk| {
+            let all_spans = all_spans.clone();
+            let keep = keep.clone();
+            Box::new(move || {
+                let journal = crate::watch::journal();
+                let from = chunk * CHUNK;
+                let to = (from + CHUNK).min(all_spans.len());
+                for i in from..to {
+                    let (shadow, at, end) = &all_spans[i];
+                    keep[i].store(
+                        !shadow.nothing_new_j(&journal, *at, *end - *at),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    crate::shadow::wide_run(jobs);
+    let kept: Vec<_> = all_spans
+        .iter()
+        .enumerate()
+        .filter_map(|(i, span)| keep[i].load(std::sync::atomic::Ordering::Relaxed).then(|| span.clone()))
+        .collect();
+    *spans = kept;
+    all - spans.len()
 }
 
 /// Whether a queue's submissions go to the card without a wait for each
@@ -8384,11 +8473,16 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let end = address.saturating_add(len);
+        let covered = deferred
+            .refreshed
+            .get(&key)
+            .is_some_and(|ranges| refresh_covered(ranges, address, end));
+        if !covered {
+            deferred.copies.push(Step::Refresh(shadow.clone(), address, len));
+            let ranges = deferred.refreshed.entry(key).or_default();
+            note_refresh(ranges, address, end);
         }
     }
 
@@ -9387,7 +9481,11 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                 given[i] = part;
             }
             Touch::Part => part += 1,
-            Touch::Title | Touch::Nothing => {}
+            // A title write changes the bytes a later refresh would copy.
+            // `Batch::title_written` clears the front at runtime as well; this
+            // keeps the front pass from copying them before the write.
+            Touch::Title => break,
+            Touch::Nothing => {}
         }
     }
     spans.retain(|s| s.1 < s.2);
@@ -9462,7 +9560,7 @@ mod written_spans_tests {
             ]
             .into_iter(),
         );
-        assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
+        assert_eq!(found, [(1, 10, 25), (2, 0, 5)]);
     }
 
     #[test]
@@ -9695,6 +9793,9 @@ impl Batch {
                         self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
                     }
                     Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    // A title write ends what can be refreshed in front of it:
+                    // the bytes after it are not the bytes before it.
+                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => self.touches.push(Touch::Title),
                     Step::Texture(staging) if wide_textures() => {
                         if self.texture_due(staging) {
                             due.push(staging.clone());
@@ -9721,9 +9822,8 @@ impl Batch {
         // Strip clean ranges upfront before kernel GetWriteWatch (`ask_ahead_ranges`)
         // and worker fan-out (`wide_each`): 88% of world spans copy nothing.
         let mut spans = spans;
-        let all = spans.len();
-        spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        let stripped = strip_clean(&mut spans);
+        FLUSHES[2].fetch_add(stripped as u64, Ordering::Relaxed);
         if !spans.is_empty() || !due.is_empty() {
             let ahead = spans.len() > 1;
             if ahead {
@@ -9771,13 +9871,7 @@ impl Batch {
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
         if strip {
-            // Acquire the journal guard once for all spans (~9,500 checks)
-            // instead of once per span.
-            let journal = crate::watch::journal();
-            let stripped = {
-                due.retain(|(shadow, from, to)| !shadow.nothing_new_j(&journal, *from, *to - *from));
-                all - due.len()
-            };
+            let stripped = strip_clean(&mut due);
             FLUSHES[2].fetch_add(stripped as u64, Ordering::Relaxed);
         }
         let ran = due.len();
