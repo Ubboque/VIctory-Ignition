@@ -4287,7 +4287,7 @@ impl State {
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
-        if role == Role::Reflect {
+        if matches!(role, Role::Reflect | Role::ReflectScreen) {
             static REACHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if REACHED.fetch_add(1, Ordering::Relaxed) < 3 {
                 tracing::warn!(heap = self.heaps[0] != 0, pipeline = p.name, "reflections: the hold's hook reached");
@@ -4395,8 +4395,8 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
-            Role::Reflect if crate::ambient::reflect_screen() => REFLECTIONS_SCREEN,
             Role::Reflect => REFLECTIONS,
+            Role::ReflectScreen => REFLECTIONS_SCREEN,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -4544,7 +4544,7 @@ impl State {
                     }
                     found
                 }),
-            Role::Radiance | Role::Air | Role::Reflect => image,
+            Role::Radiance | Role::Air | Role::Reflect | Role::ReflectScreen => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4584,7 +4584,6 @@ impl State {
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = match role {
-            Role::Reflect if crate::ambient::reflect_screen() => 26,
             Role::Resolve | Role::Reflect => 42,
             _ => 26,
         };
@@ -4616,6 +4615,12 @@ impl State {
                 crate::ambient::note_miss(MissNote::NotReady);
             }
             return false;
+        }
+        // Once a run: which image the hold caps, so a wrong place in the
+        // table (the two reflection passes write at different ones) is named
+        // instead of silently capping another picture.
+        if matches!(role, Role::Reflect | Role::ReflectScreen) {
+            once!(?role, format = of.Format.0, width = of.Width, height = of.Height, "the reflection hold's image");
         }
         let ran = crate::ambient::after(list, role, &Views {
             image,
@@ -6008,7 +6013,7 @@ impl State {
             // indirectly: the reflection hold follows them here too (the
             // other roles keep to direct dispatches, as before).
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && matches!(role, crate::ambient::Role::Reflect)
+                && matches!(role, crate::ambient::Role::Reflect | crate::ambient::Role::ReflectScreen)
                 && crate::ambient::on()
                 && self.ambient(list, p, role)
             {

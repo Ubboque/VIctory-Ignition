@@ -74,6 +74,13 @@ pub(crate) enum Role {
     /// glaze far brighter than the room. They are held to a part of the light
     /// around ([`reflect`]).
     Reflect,
+    /// (Whiplash) The same hold on `CS_ResolveScreenSpace`'s reflections
+    /// (`VICTORY_REFLECT_SCREEN=1`), a typed R11G11B10_FLOAT image of a
+    /// quarter of the resolve's pixels. It is a separate role from [`Reflect`]
+    /// because its image is at another place of the table: holding both at
+    /// one place (as one role did) caps the same image twice and leaves the
+    /// other - the one the floors read - uncapped.
+    ReflectScreen,
 }
 
 /// (Whiplash) `VICTORY_REFLECT_SCREEN=1`: the reflection hold follows
@@ -88,6 +95,12 @@ pub(crate) fn reflect_screen() -> bool {
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
+    role_of(container, reflect_screen())
+}
+
+/// [`role`] with the screen-space hold chosen by the caller, so a test can
+/// name both.
+fn role_of(container: &[u8], screen: bool) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
     if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
@@ -95,8 +108,10 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
-    } else if has(b"CS_CombinedReflections") || (reflect_screen() && has(b"CS_ResolveScreenSpace_ed816b5d")) {
+    } else if has(b"CS_CombinedReflections") {
         Some(Role::Reflect)
+    } else if screen && has(b"CS_ResolveScreenSpace_ed816b5d") {
+        Some(Role::ReflectScreen)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -863,7 +878,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (level, constant) = match (role, set(), specular()) {
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
-        (Role::Reflect, _, _) => (reflect(), 0.0),
+        (Role::Reflect | Role::ReflectScreen, _, _) => (reflect(), 0.0),
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
@@ -880,10 +895,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     }
     // (Whiplash) The hold needs the estimate: not with a constant.
-    if role == Role::Reflect && (constant > 0.0 || reflect() == 0.0) {
+    if matches!(role, Role::Reflect | Role::ReflectScreen) && (constant > 0.0 || reflect() == 0.0) {
         return false;
     }
-    if role == Role::Reflect && !reflect_turn() {
+    if matches!(role, Role::Reflect | Role::ReflectScreen) && !reflect_turn() {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -922,7 +937,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Reflect => run(
-                if reflect_screen() { &pass.hold_float } else { &pass.hold },
+                &pass.hold,
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(8),
+                1,
+            ),
+            Role::ReflectScreen => run(
+                &pass.hold_float,
                 views.size[0].div_ceil(8),
                 views.size[1].div_ceil(8),
                 1,
@@ -978,6 +999,14 @@ mod tests {
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(role(b"..CS_CombinedReflections_1c2d3e4f_Wrapped.."), Some(Role::Reflect));
+        // The screen-space resolve is a separate hold, in its own image: on
+        // only when asked for, and never mistaken for the combined image.
+        assert_eq!(role_of(b"..CS_ResolveScreenSpace_ed816b5d_Wrapped..", false), None);
+        assert_eq!(
+            role_of(b"..CS_ResolveScreenSpace_ed816b5d_Wrapped..", true),
+            Some(Role::ReflectScreen)
+        );
+        assert_eq!(role_of(b"..CS_CombinedReflections_fcd8420c_Wrapped..", true), Some(Role::Reflect));
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
