@@ -1,7 +1,8 @@
 # Plan: stable native 30 fps — the measured wall, what must fall, and the proof before building
 
-Written 2026-12-01. Branch `reborn-hybrid`. **Nothing here is built yet**, by request: §6
-defines what has to be measured to *know* the target is reachable before any of it is written.
+Written 2026-12-01. Branch `reborn-hybrid`. **No lever here is built.** The measurement in
+§2b is; by request, §6 defines what has to be measured to *know* the target is reachable
+before any lever is written.
 
 Every figure names its log and timestamp; nothing is averaged across runs.
 
@@ -59,7 +60,8 @@ host copy out of the title's pages, so the 30k faults/s are part of the cost —
   The other ~5.5 ms is span gathering and queueing; the watch asking is a separate 6.0 ms in
   the preparing line.
 - Copies to the card **23.7 ms / 42.4 MB = 1.79 GB/s**. The title's own copies are only
-  6,883 / 4.6 MB; the rest is refreshed bytes going up.
+  6,883 / 4.6 MB; the rest is inferred to be refreshed bytes going up (the send path is not
+  yet read, so this is an inference the P2 copy gate must confirm).
 
 **Verdict: L1 as planned is dead.** Skipping clean spans can save at most ~2 ms, not 17.6.
 The 22.6 ms "refresh" in §2 was the copying after the filter, not the filter. The money is in
@@ -81,7 +83,8 @@ one 42 MB move to upload memory at 1.8 GB/s (23.7 ms) and the copyback (11.4 ms)
 
 ## 4. The gap and what must fall
 
-- p50 66.9 → 30 needs **36.9 ms**; p99 98.5 → 34 needs 64.5 ms.
+- p50 66.9 → 30 needs **36.9 ms** (the 17:31 scene; P1's p50 67.5 makes it 37.5); p99 98.5 →
+  34 needs 64.5 ms.
 - As first written, before P1 measured the split (kept as the record; §2b supersedes its L1 row):
 
 the three stages are serial on the submitter (refresh → copies → copyback), so their savings
@@ -124,10 +127,11 @@ the range journal once. P1 measured the whole filter at 2.2 ms of a 20.6 ms refr
 is not the cost and L1 could save ~2 ms at most. The copying after it (12.9 ms) and the 42 MB
 upload (23.7 ms) are where the time is.
 
-**L2 — copies to the card.** 45 MB at 1.84 GB/s is host-page-bound; batch contiguous ranges into
-1–4 MiB copies, copy only the front of the next submission, and keep the card-side compare so
-unchanged bytes are not re-sent. Target 24.4 → ≤ 10 ms. Risk: larger copies delay first use —
-measure the first frame after load too.
+**L2 — copies to the card.** 45 MB at 1.84 GB/s goes into upload memory; whether the cost is the
+title's pages or the write-combined destination is what the P2 copy gate must separate. Batch
+contiguous ranges into 1–4 MiB copies, copy only the front of the next submission, and keep the
+card-side compare so unchanged bytes are not re-sent. Target 23.7 → ≤ 10 ms. Risk: larger copies
+delay first use — measure the first frame after load too.
 
 **L3 — copyback.** Keep results on the card until the title reads them (`VICTORY_LAND_SKIP`
 already does part of this) and land on a worker behind a fence instead of the submitter. Target
@@ -138,52 +142,30 @@ merge pieces. Target 9.7 → ≤ 3 ms.
 
 ## 6. The proof before building (go/no-go)
 
-**Status after P1: the plan stops at this gate** (see §2b and §4). No behaviour change was
-written. The deciding measurement is the copy prototype: `VICTORY_SEND_CHANGED=1` (off today),
-a streaming-store copy into upload memory, and a single-pass update+upload. Only if their
-combined saving clears 36.9 ms does the work resume; otherwise the report is that 30 fps is not
-reachable here.
+**P1 (done 2026-12-01): failed.** The filter is 2.2 ms; L1 is out (§2b). No lever is written.
 
-No behaviour change is written until P1 and P2 pass. A diagnostics-only timer (no behaviour) is
-allowed for P1. If a gate fails, the plan stops and reports the shortfall.
+**P2 — the copy gate (now the deciding measurement).** In one house run:
+- `VICTORY_SEND_CHANGED=1` (off today): does sending written parts instead of whole pages cut
+  the 42.4 MB? Gate: copies ≤ 15 ms a frame.
+- A streaming-store copy into upload memory (the layer's own staging), and a single-pass
+  update+upload sketch. Gate: 42 MB in ≤ 10 ms (≥ 4.2 GB/s).
+- If both miss and the measured removable work stays at 25.1 of 36.9 ms, the plan stops, and
+  the answer is that native 30 is not reachable on this CPU by this layer's levers.
 
-**P0 — freeze the scene.** Three 60 s runs of the house on the current build, no ray tracing,
-pipelines warm, same save; keep the logs. The best run is the baseline; the other two show the
-spread. Every later comparison uses this scene and procedure.
+**P3 — A/B each remaining lever in the P0 scene.** L2 copies, L3 copyback, L4 lists; one
+checkpoint each, accepted only if its stage falls by ≥ 60% of target and p50 does not regress.
 
-**P1 — budget audit (diagnostics only).**
-- Split refresh into **filter** (`retain` walk) and **dirty-span update**, three runs, medians.
-  Gate: the whole refresh must be ≥ 12 ms on the median run; if the walk alone is under 5 ms,
-  L1's mechanism is wrong and the plan stops.
-- Confirm the submitter's serial sum (refresh + copies + copyback + lists' other + write watch).
-  Gate: **≥ 40 ms removable** in the median run (measured 38.9 + 6.7 on the best minute).
-- Title-thread gate: preparing + lock wait + GPU wait must be **≥ 60%** of the frame. If more
-  than 15 ms a frame is unexplained (the title's own threads on this 12-thread CPU), that share
-  is measured before any lever; if the title alone needs > 33.3 ms, the plan stops.
-
-**P2 — off-line prototypes on real traces (no layer build).**
-- Export one run's spans, their covered ranges, and the watch marks; replay the L1 sketch.
-  Gate: **≤ 5 ms** for the whole refresh at the same span volume.
-- Export the copy ranges and replay them **from cold pages** (drop caches or copy from a fresh
-  mapping) at 1–4 MiB. Gate: **≥ 4.5 GB/s** and **45 MB ≤ 10 ms**. A warm buffer passing while
-  the scene stays at 1.84 GB/s is the failure this gate exists to catch.
-
-**P3 — A/B each lever in P0's scene.** Acceptance per lever: its stage falls by ≥ 60% of the §4
-target, p50 does not regress, memory does not grow. One lever, one checkpoint tag.
-
-**P4 — acceptance.** After L1–L4: 60 s at the §1 numbers. The tail is part of the gate: the p99
-frame's largest causes (the stall attribution already names them) must be L1–L3 stages, not
-"waiting for landings" or present waits. Only then are the levers made defaults.
+**P4 — acceptance.** After the levers that pass: 60 s at the §1 numbers, the p99 frame's causes
+attributed to them. Only then are they made defaults.
 
 ## 7. Order, checkpoints, rollback
 
-1. P0 (three runs, no code) → baseline note in this file.
-2. P1 + P2 (diagnostics only) → go/no-go note. Stop here if either fails.
-3. L1 → tag `cp50-refresh-ranges`.
-4. L2 → tag `cp51-copy-batches`.
-5. L3 → tag `cp52-land-async`.
-6. L4 → tag `cp53-list-offload`.
-7. P4, then defaults and docs.
+1. P0/P1 (done 2026-12-01: P1 failed — §2b).
+2. P2 copy prototype (send-changed, streaming stores, one-pass); stop if it cannot clear 36.9 ms.
+3. L2 copies → tag `cp50-copy-batches`.
+4. L3 copyback → tag `cp51-land-async`.
+5. L4 lists only if the gate still misses → tag `cp52-list-offload`.
+6. P4, then defaults and docs.
 
 Existing tags `cp42`–`cp48` stay as rollback points; the legacy profile is never changed
 without its own switch.
@@ -200,7 +182,7 @@ without its own switch.
 
 ## 9. Immediate next actions
 
-- P0: three 60 s house runs on the current build.
-- P1: tag the refresh filter/update split and tabulate the serial sum and title-thread share.
-- P2: export spans/copy ranges and run the two prototypes.
-- Only if both pass: start L1.
+- P1 done (§2b): the filter is 2.2 ms; L1 is out.
+- P2: one house run with `VICTORY_SEND_CHANGED=1`, then a streaming-store copy prototype;
+  gate 42 MB ≤ 10 ms.
+- Only if the copy prototype clears the remaining 11.8 ms: start L2.
