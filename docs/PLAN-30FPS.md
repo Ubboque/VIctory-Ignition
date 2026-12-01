@@ -127,15 +127,16 @@ the range journal once. P1 measured the whole filter at 2.2 ms of a 20.6 ms refr
 is not the cost and L1 could save ~2 ms at most. The copying after it (12.9 ms) and the 42 MB
 upload (23.7 ms) are where the time is.
 
-**L2 — copies to the card.** 45 MB at 1.84 GB/s goes into upload memory; whether the cost is the
-title's pages or the write-combined destination is what the P2 copy gate must separate. Batch
-contiguous ranges into 1–4 MiB copies, copy only the front of the next submission, and keep the
-card-side compare so unchanged bytes are not re-sent. Target 23.7 → ≤ 10 ms. Risk: larger copies
-delay first use — measure the first frame after load too.
+**L2 — copies to the card.** 42.4 MB at 1.79 GB/s (§2b) goes into upload memory; whether the
+cost is the title's pages or the write-combined destination is what the P2 copy gate must separate.
+Batch contiguous ranges into 1–4 MiB copies, copy only the front of the next submission, and keep
+the card-side compare so unchanged bytes are not re-sent. Target 23.7 → ≤ 10 ms. Risk: larger
+copies delay first use — measure the first frame after load too.
 
 **L3 — copyback.** Keep results on the card until the title reads them (`VICTORY_LAND_SKIP`
 already does part of this) and land on a worker behind a fence instead of the submitter. Target
-10.9 → ≤ 4 ms. Risk: a read before the fence must force a wait; count those, keep under 1%.
+11.4 → ≤ 4 ms (§2b). Risk: a read before the fence must force a wait; count those, keep
+under 1%.
 
 **L4 — lists' other work.** Take the remaining per-submission list work off the submitter and
 merge pieces. Target 9.7 → ≤ 3 ms.
@@ -174,8 +175,8 @@ without its own switch.
 
 - **Title's own threads** (P1's 60% gate): the hard stop. If the title alone needs > 33.3 ms,
   no layer change reaches 30.
-- **Host memory**: 21.3 GB committed and 504 MB free is the scene's floor today; if L1/L2 cannot
-  hold it (or faults rise), the plan stops at P1 rather than trading the CPU wall for swapping.
+- **Host memory**: 21.3 GB committed and 504 MB free is the scene's floor today; if the copies
+  cannot hold it (or faults rise), the plan stops rather than trading the CPU wall for swapping.
 - **The scene is a proxy**: no mouse/movement in the HLE path; "gameplay 30" needs the user.
 - **Artifacts** (golden specks, white disc) are separate; the measurement uses the same picture.
 - **Ray tracing stays off**; it costs roughly half the frame rate.

@@ -9887,9 +9887,9 @@ impl Batch {
             if ahead {
                 crate::watch::ask_ahead_done();
             }
+            REFRESH_PARTS[1].fetch_add(started.elapsed().saturating_sub(filtered).as_nanos() as u64, Ordering::Relaxed);
+            REFRESH_FLUSHES.fetch_add(1, Ordering::Relaxed);
         }
-        REFRESH_PARTS[1].fetch_add(started.elapsed().saturating_sub(filtered).as_nanos() as u64, Ordering::Relaxed);
-        REFRESH_FLUSHES.fetch_add(1, Ordering::Relaxed);
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
@@ -9920,22 +9920,24 @@ impl Batch {
             FLUSHES[2].fetch_add(stripped as u64, Ordering::Relaxed);
         }
         let ran = due.len();
-        if ran < 4 {
-            for (shadow, from, to) in &due {
-                Self::update(shadow, *from, *to);
-            }
-        } else if ran > 0 {
-            FLUSHES[3].fetch_add(ran as u64, Ordering::Relaxed);
-            crate::shadow::wide_each(ran, move |i| {
-                let (shadow, from, to) = &due[i];
-                if !strip && shadow.nothing_new(*from, *to - *from) {
-                    return;
+        if ran > 0 {
+            if ran < 4 {
+                for (shadow, from, to) in &due {
+                    Self::update(shadow, *from, *to);
                 }
-                Self::update(shadow, *from, *to);
-            });
+            } else {
+                FLUSHES[3].fetch_add(ran as u64, Ordering::Relaxed);
+                crate::shadow::wide_each(ran, move |i| {
+                    let (shadow, from, to) = &due[i];
+                    if !strip && shadow.nothing_new(*from, *to - *from) {
+                        return;
+                    }
+                    Self::update(shadow, *from, *to);
+                });
+            }
+            REFRESH_PARTS[1].fetch_add(started.elapsed().saturating_sub(filtered).as_nanos() as u64, Ordering::Relaxed);
+            REFRESH_FLUSHES.fetch_add(1, Ordering::Relaxed);
         }
-        REFRESH_PARTS[1].fetch_add(started.elapsed().saturating_sub(filtered).as_nanos() as u64, Ordering::Relaxed);
-        REFRESH_FLUSHES.fetch_add(1, Ordering::Relaxed);
         (all - ran, ran)
     }
 
