@@ -1204,6 +1204,27 @@ mod tests {
         assert_eq!(xma::frame_at_or_after(&data[..0], 0), None);
     }
 
+    /// A packet a frame spans whole holds no frame start, and `skip` says how
+    /// many packets of other streams follow it: the walk goes to the next
+    /// packet of this stream that has one.
+    #[test]
+    fn xma_walk_skips_packets_without_frame_starts_and_other_streams() {
+        let third = 2 * xma::PACKET_BYTES * 8;
+        // Packet 0 holds no frame start and is followed by one other stream's.
+        let mut data = vec![0u8; 3 * xma::PACKET_BYTES];
+        put_bits(&mut data, 0, 1, 8);
+        put_bits(&mut data, third, 1 << 26, 32);
+        assert_eq!(xma::frame_at_or_after(&data, 0), Some(third + 32));
+        // With one 31-bit frame in packet 0, the next start is past the
+        // header and the other stream's packet too.
+        let mut data = vec![0u8; 3 * xma::PACKET_BYTES];
+        put_bits(&mut data, 0, 1 << 26, 32);
+        put_bits(&mut data, 0, 1, 8);
+        put_bits(&mut data, 32, 31, 15);
+        put_bits(&mut data, third, 1 << 26, 32);
+        assert_eq!(xma::frame_at_or_after(&data, 32 + 1), Some(third + 32));
+    }
+
     /// A frame that crosses into the next packet's header: the next frame
     /// starts after the frame's bits *and* that header, which is the bit the
     /// hand-rolled `start + bits` got wrong.

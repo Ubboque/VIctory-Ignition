@@ -113,9 +113,9 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
   command=1`, 18:19:02), the other silent path (`audio.rs`).
 - **The response is named in the log, and can be dumped.** The first activation of each distinct response prints
   `audio DSP impulse response` with its first eight values and its largest and mean magnitude. Which layout it is
-  in is **not** claimed: a room's decay in time order and a partition of its spectrum look alike in magnitude (a
-  mean step between neighbours reads ~1.04 for a decaying room response against ~1.29 interleaved and ~0.61 split,
-  so no threshold separates them), and the summary that would settle it is the response's own.
+  in is **not** claimed: a room's decay in time order and a partition of its spectrum look alike in magnitude, and
+  a mean step between neighbours was tried and does not separate them (a decaying response's neighbours are as
+  unrelated as interleaved frequencies), so it was removed; the numbers that settle it are the response's own.
   `VICTORY_DSP_IR_DUMP=<dir>` writes each response out whole (`<n>-<kind>-<floats>.ir`, f32), to settle it on one
   session's data. A response that turns out to be in time order makes a bounded convolution for mono 1,024-frame
   blocks implementable.
@@ -129,10 +129,10 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
   nothing` signature logged at 19:19:19 and 19:48:30 (`frames=0` with a non-zero `read_bit`).
 - XMA voices that produced nothing are now named at info (first 8 a run) with input packets, valid inputs, read
   bit and error (`XMA voice produced nothing`), so a silent call in a real session can be traced to its stream.
-- Tests: `cargo test --release --locked -p victory-hle --lib --features diagnostics` 178 passed, 2 ignored,
-  exit 0 (the DSP tests cover the transform pass-through, a command with no input, the dry switch and the
-  response's shape; the XMA tests cover the resume after a seek inside a frame and after a frame that crosses
-  a packet's header, and the ring's ends).
+- Tests: `cargo test --release --locked -p victory-hle --lib --features diagnostics` 179 passed, 2 ignored,
+  exit 0 (the same crate's doc test passes too; the DSP tests cover the transform pass-through, a command with no input, the dry switch and the
+  response's shape; the XMA tests cover the resume after a seek inside a frame, after a frame that crosses a
+  packet's header, past a packet with no frame starts and another stream's packet, and the ring's ends).
 - **Not verified in the title:** no run has rung a contact. If a call is still silent, the two new log lines say
   whether its stream reached us and stayed empty; SHAPE's flowgraph mixing (`audio.rs`) remains unemulated and
   is the next suspect after the DSP.

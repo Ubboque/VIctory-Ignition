@@ -127,9 +127,9 @@ architecture, not another lever.
 cost is the title's pages or the write-combined destination is what the P2 copy gate must separate.
 Batch contiguous ranges into 1–4 MiB copies, copy only the front of the next submission, and keep
 the card-side compare so unchanged bytes are not re-sent. Target 23.7 → ≤ 10 ms. Risk: larger
-copies delay first use — measure the first frame after load too. §6 narrows this: the bytes are
-read out of the title's pages whatever is sent, so a lever that only narrows the send cannot
-reach the target — the read itself has to get cheaper (larger pieces, fewer faults).
+copies delay first use — measure the first frame after load too. §6 narrows this: the host read
+of every span is the same either way, so if that read is the cost, only a cheaper read reaches
+the target — larger pieces, fewer faults.
 
 **L3 — copyback.** Keep results on the card until the title reads them (`VICTORY_LAND_SKIP`
 already does part of this) and land on a worker behind a fence instead of the submitter. Target
@@ -153,18 +153,17 @@ merge pieces. Target 9.7 → ≤ 3 ms.
   0.1 MB / 33.3 ms low end in the raw log is the menu and load frames, not the house.)
 - So the copy switch is a **wash**, not a win and not a miss: some samples beat the 23.7 ms
   baseline and some are far worse. "Proven" is not a conclusion this sample supports.
-- **The code says why the switch cannot win as written** (19:59:32; `Shadow::take` vs
-  `Shadow::copy`): the on path still reads **every page of every refreshed span** — 13.7 MB of
-  pages in that frame — and only then compares, writing the **2.1 MB** that changed into the
-  copy instead of the span's whole bytes. The off path's `copy` moves the same span in one copy.
-  So both read the same bytes; the on path adds a compare pass and saves writes into
-  host memory, and `copy_stale` returns the span's bytes either way. That is why the frame
-  line's "copies" cannot tell the two runs apart (an earlier draft read 21.5 MB / 20.7 ms on
-  against 44.6 / 24.4 off as if it could; those are different scenes). What the switch does add
-  is measured: **87,882 runs** of ~24 bytes each, one per changed stretch, where the off path
-  writes whole spans. L2's lever therefore cannot be "send fewer bytes": it has to be "read
-  fewer pages", and the write watch cannot say which dwords of a page changed without the read
-  that finds them.
+- **What the switch does and does not change** (19:59:32; `Shadow::take` vs `Shadow::copy`):
+  - **the host read is the same** — the on path reads every page of every refreshed span (13.7 MB
+    of pages in that frame), as the off path's one copy of the span does;
+  - **what goes to the card falls** — `copy` marks the whole span dirty and `take` only the runs
+    that changed (2.1 MB here), which is exactly what L2 asked for;
+  - **what it adds** — a compare pass and **87,882 runs** of ~24 bytes each, where the off path
+    stages whole spans.
+  `copy_stale` returns the span's bytes in both paths, so the frame line's "copies" cannot tell
+  the two runs apart (an earlier draft read 21.5 MB / 20.7 ms on against 44.6 / 24.4 off as if it
+  could; those are different scenes). Which of the saving and the runs dominates is the A/B's to
+  decide, and only the send's own spans (`VICTORY_TIMELINE`) show it.
 
 **Both gates are open, not failed:** L1 is out (P1), and P2 needs the controlled A/B — the same
 window spot, standing still, **three 60 s windows off, then three on** — before anything is built
@@ -204,10 +203,10 @@ without its own switch.
 ## 9. Immediate next actions
 
 - P1 done (§2b): the filter is 2.2 ms; L1 is out.
-- P2 §6 is open, and the code says why it cannot win as written: the on path reads the same
-  pages as the off path and adds a compare and 87,882 runs. Before another A/B, record the send's
-  own spans with `VICTORY_TIMELINE` rather than the frame line's copies, which `copy_stale`
-  reports the same in both paths.
+- P2 §6 is open: the switch keeps the host read, cuts what goes to the card to 2.1 MB of runs,
+  and adds a compare and 87,882 runs. The A/B decides between them, reading the send's own spans
+  (`VICTORY_TIMELINE`) rather than the frame line's copies, which `copy_stale` reports the same
+  in both paths.
 - If the batched send wins: build the switch on and keep L2/L3. If not: **no lever this plan
   knows reaches native 30 on this CPU** — the only remaining path is an upload architecture
   that does not copy the shadow at 1.8 GB/s.

@@ -342,19 +342,22 @@ fn fingerprint(ir: &[f32]) -> u64 {
     h
 }
 
-/// Names a response's shape in the log, once for each size: a room's
-/// response in time order and the hardware's partitioned layout can be told
-/// apart by it (see the module's comment).
+/// Names a response in the log once, by the bytes of its floats, and dumps
+/// it (see the module's comment).
 fn note_response(kind: u32, frames: u32, ir_floats: u32, ir: *const f32) {
-    // The longest response a connection allows: `ir_seconds` of 0x80 at the
-    // fastest rate is under a million floats, and a title that named more
-    // than this has lied about its buffer, which is not read past.
-    const MOST: u32 = 4 << 20;
+    // The longest response a connection allows: `ir_seconds` of 0x80 is 128 s,
+    // 6,144,000 samples at 48 kHz, and the partitioned layout holds two floats
+    // for each — 12,288,000 — with room to spare. Longer than that, a title
+    // has lied about its buffer, which is not read past.
+    const MOST: u32 = 16 << 20;
     if kind != CONVOLUTION || ir.is_null() || ir_floats == 0 {
         return;
     }
     if ir_floats > MOST {
-        tracing::info!(ir_floats, "audio DSP impulse response not read: longer than any response");
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(ir_floats, "audio DSP impulse response not read: longer than any response");
+        }
         return;
     }
     // SAFETY: the title's response, `ir_floats` floats long as its
