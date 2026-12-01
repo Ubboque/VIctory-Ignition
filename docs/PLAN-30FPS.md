@@ -145,19 +145,19 @@ merge pieces. Target 9.7 → ≤ 3 ms.
 
 **P1 (done 2026-12-01): failed.** The filter is 2.2 ms; L1 is out (§2b). No lever is written.
 
-**P2 (done 2026-12-01 19:47–19:52): failed.** `victory-nvidia-20261201-194109.log` with
-`VICTORY_SEND_CHANGED=1` and the fixed counter (it now prints `in 41 flushes`):
+**P2 (run 2026-12-01 19:47–19:52): inconclusive.** `victory-nvidia-20261201-194109.log` with
+`VICTORY_SEND_CHANGED=1` and the fixed counter (it prints `in 41 flushes` now):
 
-- Title screen **30.0 fps, p99 33.6**; the house/gameplay **p50 83–87, frame 80–105**.
-- The title's own copies fell to **2.9 MB** (from 4.6), but the copies to the card stayed
-  **26–38 ms / 30–64 MB**, and off-thread reclaim rose to **43–66 ms**. The refreshed bytes
-  are the wall, not the title's own copies.
-- Caveat: the player was moving, so the p50 is not a clean A/B; the byte counts are the
-  evidence (4,392 title copies vs 11,458 refreshes a frame line).
+- Title screen **30.0 fps, p99 33.6**.
+- The house scene is not a controlled sample: the player moved and the scene streamed, and over
+  19:48–19:53 the frame line spans **p50 33.3–134.9**, copies **0.3–90.7 ms / 0.1–97.9 MB**,
+  reclaim **0.66–357.5 ms**. The title's own copies fell to **2.9–3.4 MB** (from 4.6).
+- So the copy switch is a **wash**, not a win and not a miss: some samples fall below the
+  23.7 ms baseline and some far above. "Proven" is not a conclusion this sample supports.
 
-**Both gates fail, so the plan's stop is proven: native 30 is not reachable on this CPU by this
-layer's levers (L1, L2, L3, L4).** The remaining path is a different upload architecture (one
-the layer does not have today), not another lever.
+**Both gates are open, not failed:** L1 is out (P1), and P2 needs a controlled A/B — the same
+window spot, standing still, 60 s off and 60 s on — before anything is built or stopped. The
+full ranges above are the evidence; a slice of them (26–38 ms) was quoted before and was wrong.
 
 **P3 — A/B each remaining lever in the P0 scene.** L2 copies, L3 copyback, L4 lists; one
 checkpoint each, accepted only if its stage falls by ≥ 60% of target and p50 does not regress.
@@ -168,7 +168,8 @@ attributed to them. Only then are they made defaults.
 ## 7. Order, checkpoints, rollback
 
 1. P0/P1 (done 2026-12-01: P1 failed — §2b).
-2. P2 copy prototype (send-changed, streaming stores, one-pass); stop if it cannot clear 36.9 ms.
+2. P2 controlled A/B (standing still, 60 s off then 60 s on, `VICTORY_SEND_CHANGED`); stop
+   only if the on-run's copies are not below the off-run's.
 3. L2 copies → tag `cp50-copy-batches`.
 4. L3 copyback → tag `cp51-land-async`.
 5. L4 lists only if the gate still misses → tag `cp52-list-offload`.
@@ -189,9 +190,8 @@ without its own switch.
 
 ## 9. Immediate next actions
 
-- P1 done (§2b) and P2 done (§2c): both failed. L1–L4 are out; `VICTORY_SEND_CHANGED`
-  stays off.
-- What is left is not a lever: a different upload architecture (the title's changed bytes
-  reach the card without the shadow copy at 1.8 GB/s), or accepting the current frame.
-- Before either: the p50 in §2c was sampled while the player moved. A fixed-camera run would
-  make the A/B clean; it is not required for the stop, which rests on the byte counts.
+- P1 done (§2b): the filter is 2.2 ms; L1 is out.
+- P2 (§2c) is a wash: stand still in the same window spot for 60 s with the switch off, then
+  60 s with `VICTORY_SEND_CHANGED=1`, and compare the on-run's copies and p50 with the off-run's.
+- If the on-run wins: build the switch on and keep L2/L3. If not: the levers are out, and the
+  only remaining path is an upload architecture that does not copy the shadow at 1.8 GB/s.
