@@ -44,12 +44,12 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 - `strip_clean`: filters clean refresh spans on the kept worker pool in 64-span chunks, one journal guard per chunk; serial below 256.
 - `front_spans`: title-writing steps now emit `Touch::Title`; the front walk stops there, so bytes after a title write are not pre-copied.
 - `heap_buffer_pass`: every full pass is sliced at 512 slots (not only while loading), pending slots carry across frames.
-- `cap_full_pass`: changed slots are capped with the full-pass slice; overflow goes to the front of pending, so a 59k-slot title frame cannot recreate the 2 s pass.
+- `pass_slots` / `HeapPending`: changed slots wait in a capped, deduplicated queue; the rest of a split full pass waits in a lossless one, so a 59k-slot title frame cannot recreate the 2 s pass and the pass that rebuilds the ranges still covers every slot.
 - `run_deferred`: a `Step::Copy` taken on the card now flushes and clears the title-write boundary, so later refreshes are not skipped.
 - `strip_clean`: refuses `wide_run` re-entry when called from a `victory-wide-*` worker (slow serial fallback instead of deadlock).
 - `texture_keep_for`: under host reclamation the idle host-copy cache is 5 s / 256 MiB per sweep instead of 25 s / 512 MiB; the 04:43 run showed the old cache contributing to 482 MB free RAM and 40k faults/s. Only copies no list or slot names are released; they are remade from title memory.
 - Refresh tests: interval coverage/coalescing and title-boundary regression pass.
-- Heap slice tests pass, including `changed_slots_do_not_make_a_pass_unbounded`.
+- Heap slice tests pass, including the bounded changed backlog and the 100,000-slot lossless full pass.
 
 ## Overnight run 2 (05:00-05:55): memory trades and the real CPU wall
 
@@ -68,32 +68,32 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 - Visible artifact in the sunlit window scene: dense golden specks across the wall/ground and a white circular object beside the window. These are being treated as missing ray-traced/BVH effects rather than geometry loss from heap slicing: 1,217-1,613 BVH-builder dispatches are dropped per frame and 552-646 ray-resolve dispatches are intentionally omitted. No heap-slice regression was seen in the window frame (the chain-link and frames render).
 - Committed memory is now dominated by the title's own working set plus `host_tex` 2.9 GB, `pool_tex` 2.24 GB and 1.85 GB of card buffer blocks. Reaching 10 GB would require evicting active title textures; the 17.4 GB figure is the current honest floor without a re-upload storm.
 
-## Final state at handover (2026-12-01 15:50)
+## State at handover to the user (2026-12-01 16:30)
 
-- Checkpoint commit `a1e091e6`, tag `cp45-memory-budget` (branch `reborn-hybrid`; nothing pushed).
-- Full suite now **passes**: `cargo test --release --locked -p victory-gpu --lib --features diagnostics` -> 553 passed, 0 failed, 39 ignored, exit 0 (`target/cp45-full-tests3.log`).
-- The one failure in the first full run was a stale test, not a runtime defect: `host_reclaim_only_shortens_the_texture_idle_rule` still asserted the old 25 s / 512 MiB host-copy limits. The test now derives them from `HOST_IDLE_MS` / `HOST_SWEEP_BYTES`, so the defaults cannot drift out of sync again.
-- Measured configuration at checkpoint: 2,048 MB BAR / 512 KiB windows, `VICTORY_STRIP_FEW=256`, 5 s / 256 MiB host-copy cache under host reclaim, all heap passes sliced at 512 slots.
-- Best uncontended sample (window cinematic): 14.9 fps, p50 67.0 ms, p95 88.2, p99 97.1, p99.9 103.0; submit 56.3 ms, refresh 19.2 ms, card copies 14.0 ms, copyback 12.1 ms, heap 7.4 ms; committed 17.4 GB, shared GPU 1,964 MB, free 2,160 MB.
-- Menu path 30.0 fps with p99.9 34.1 ms; dream scene 28.9 fps, p95 47.9 ms. The 3.8-4.5k-draw cinematic remains 12-15 fps, gated by list translation and card-copy/refresh work.
+- Rollback points on `reborn-hybrid` (nothing pushed): `cp42`, `cp43` `62240fde`, `cp44-heap-slice` `2b34d49f`, `cp45-memory-budget` `a1e091e6`, `cp46-bounded-heap-queue` `81c0e210`, then `e0a6c5ad` and the lossless-queue follow-up on top. Every commit from `ada73f00` on is green; `cp45` alone is not (its test still expected the old host-copy limits).
+- Full suite: **556 passed, 0 failed, 39 ignored**, exit 0 (`target/cp46-tests3.log`); release build of `victory` exit 0 (`target/cp46-build2.log`).
+- Measured configuration: 2,048 MB BAR / 512 KiB windows, `VICTORY_STRIP_FEW=256`, 5 s / 256 MiB host-copy cache under host reclaim, heap passes sliced at 512 slots with bounded queues.
+- Best uncontended sample before the scheduler change (window cinematic, `054348`): 14.9 fps, p50 67.0 ms, p95 88.2, p99 97.1, **p99.9 103.0, max 109.6**; submit 53.8-56.9 ms, refresh 19.2 ms, card copies 14.0 ms, copyback 12.1 ms, heap pass 7.4 ms; committed 17.4 GB, shared GPU 1,964 MB, free 2,160 MB.
+- Menu path 30.0 fps with p99.9 34.1 ms; dream scene 28.9 fps, p95 47.9 ms. The 3.8-4.5k-draw cinematic remains 12-15 fps; the queues were the measured 104 ms cost in that path, and the fix has not yet been run in the title.
 
 ## Audit pass 1 (2026-12-01 15:55) and the heap-sweep backlog fix
 
 - The audit found the real cause of the 05:53 `heap sweep choose slots` blow-up: `BufferSweep.pending` was a plain `Vec<u32>`. Every pass took 512 from the front with `drain` (an O(n) memmove), then `cap_full_pass` spliced the changed overflow (~5-13k slots) back onto the front. `choose slots` climbed 11 -> 74 ms a call and reached **104 ms in 2 calls** in the 05:53 log (frame 8744: `buffer-view heap pass 108 ms in 2 calls`); the lowest indices were re-chosen every pass while high indices were never reached, and the round pass was blocked for as long as the queue was non-empty.
 - Fixed in `draw.rs`:
   - `HeapPending`: queue with a read cursor plus one bit per waiting slot. Insert is idempotent, take costs the slice rather than the queue, and the cursor compacts only after 4,096 taken entries.
-  - Two queues, each capped at 65,536 slots: the rest of a split full pass, and the slots the title wrote. At the cap the newest wait is refused, not the oldest dropped, so a queued slot is always reached; the round pass covers whatever is refused.
+  - Changed slots wait in a queue capped at 65,536: at the cap the newest wait is refused, not the oldest dropped, so a queued slot is always reached and the round pass covers whatever is refused.
+  - The rest of a split full pass is **not** capped: it is bounded by the heap it came from, and dropping any of it would leave the ranges a full pass rebuilds incomplete. Audit pass 2 caught that the first version capped both queues at 65,536 and would have lost ~6k slots on a 72k-slot heap.
   - `sweep_slots` chooses the round's part (or a split full pass) **independently of the backlog**, so every slot is looked at within `VICTORY_HEAP_ROUND` passes even under a changed storm. This removes the starvation of high-index slots.
-  - Per pass: the round's part (bounded by slots/round) + 512 of the full-pass rest + 512 changed, instead of an unbounded merged list.
-- New tests (`draw::heap_pass_tests`, 5/5): dedup, bounded backlog under 10,000 changed slots/pass for 1,000 passes, and a simulation of two rounds over 80,000 slots with a 10,000-slot/pass storm asserting every slot is looked at and a pass stays <=2,400 slots.
-- Full suite at this commit: **555 passed, 0 failed, 39 ignored**, exit 0 (`target/cp46-tests.log`); release build of `victory` exit 0 (`target/cp46-build.log`).
+  - Per pass: the round's part (bounded by slots/round) + 512 of the full-pass rest + 512 changed, instead of an unbounded merged list. `pass_slots` is the single owner of that assembly, and the tests call it rather than a copy.
+- New tests (`draw::heap_pass_tests`, 6/6): dedup; bounded backlog under 10,000 changed slots/pass for 1,000 passes; a full pass over 100,000 slots that queues every remaining slot and drains without loss or duplication; and two rounds over 80,000 slots under a 10,000-slot/pass storm asserting every slot is looked at and a pass stays <=2,300 slots.
+- Full suite: **556 passed, 0 failed, 39 ignored**, exit 0 (`target/cp46-tests3.log`); release build of `victory` exit 0 (`target/cp46-build2.log`).
 - Not yet measured in the title: the fix is unit-tested and compiles, but no game run has been made since it landed, so no FPS/p99.9 change is claimed yet. Expected effect: the ~100 ms `choose slots` cost and its growing memory disappear; whether list translation then dominates is an open question.
-- Report corrections from the audit: the window's worst frame was 109.6 ms (not <=103); the 39,213 calls/frame figure belongs to the 04:43 log (05:53: 34,976-35,042); submit is 53.8-56.9 ms in that sample. The tag `cp45-memory-budget` predates the test fix and is not green on its own; `cp46-bounded-heap-queue` is the green handover point.
+- Report corrections from the audits: the window's worst frame was 109.6 ms (not <=103); the 39,213 calls/frame figure belongs to the 04:43 log (05:53: 34,976-35,042); submit is 53.8-56.9 ms in that sample. The tag `cp45-memory-budget` predates the test fix and is not green on its own; `cp46-bounded-heap-queue` is the green checkpoint from audit pass 1, with the lossless-queue follow-up green on top.
 
 ## Open questions / risks
 
-- ~~Full test suite never completed within the command window~~ — resolved: 553 passed at `ada73f00`, 555 passed at the `cp46` commit, exit 0.
-- The heap queue's runtime effect is unmeasured; the first run on the new build should compare `heap sweep choose slots` (was 11-74 ms/call) and p99.9 in the same window scene.
+- ~~Full test suite never completed within the command window~~ — resolved: 553 passed at `ada73f00`, 555 at `81c0e210`, 556 at the lossless-queue commit, exit 0.
+- The heap queue's runtime effect is unmeasured; the first run on the new build should compare `heap sweep choose slots` (was 11-74 ms/call) and p99.9 in the same window scene, and check whether a pass of ~2.1k slots costs less than the storm it replaced.
 - Worker-pool reentrancy: guarded against `victory-wide-*` re-entry; audit found no current violating call path.
 - Slicing every full pass can leave stale buffer-view descriptors across the pending frames; first-pass slicing already accepted this, but visual/artifact checks are needed.
 - `Step::Placed` only clears `Batch::ahead` when `free`; the taken `Step::Copy` case is now handled, but a card-copy test with `VICTORY_CARD_STEPS=2 VICTORY_RELAY=2` is still needed.
@@ -105,7 +105,7 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 
 1. Relaunch and load the existing save; capture a 30–60 s steady gameplay window (not intro), including p50/p95/p99/p99.9, submit split, GPU idle, copyback, RAM/shared.
 2. Eliminate remaining >100 ms stalls (present/async line, pipeline waits, heap sweep, texture sweep).
-3. Reduce submission below 25 ms: card-copy upkeep, refresh front, descriptor mirroring, list translation (39,213 calls/frame across six `victory-list` workers was the measured wall; ten workers were worse).
+3. Reduce submission below 25 ms: card-copy upkeep, refresh front, descriptor mirroring, and list translation (34,976-35,042 calls/frame across six `victory-list` workers in the 05:53 log; a candidate wall, not yet proven against the fixed heap sweep; ten workers were worse).
 4. Reduce copyback/landing cost and GPU idle-behind-us.
 5. Memory: committed <=10 GB, shared <2 GB; host_tex/pool/scratch/buffer blocks.
 6. GPU: keep under 33.3 ms; inspect detile, texture uploads, copy queue.
