@@ -2320,8 +2320,12 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// memory on the next use.
 #[cfg(windows)]
 fn texture_keep_for(memory: Option<[u64; 4]>, keep: bool, host_reclaim: bool) -> (u64, u64) {
-    const HOST_IDLE_MS: u64 = 25_000;
-    const HOST_SWEEP_BYTES: u64 = 512 << 20;
+    // A tight host cannot afford a 25 s cache: the 2026-12-01 04:43 run had
+    // 16,610 host copies (3,013 MB), 482 MB of free RAM and 40k page faults/s.
+    // Five seconds and a 256 MiB sweep still keep the hot set, but let the
+    // cache follow the title's working set instead of paging.
+    const HOST_IDLE_MS: u64 = 5_000;
+    const HOST_SWEEP_BYTES: u64 = 256 << 20;
     let vram = match memory {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())

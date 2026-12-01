@@ -3184,14 +3184,25 @@ fn note_refresh(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
 /// other (7,156 of 8,086 in the loaded sample). Each chunk takes the journal
 /// once, and the spans of a chunk are independent.
 fn strip_clean(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> usize {
-    const FEW: usize = 256;
+    // Most flushes carry around a hundred spans. At 256 they all filtered on
+    // the submitting thread (40 flushes, 22 ms in the 04:56 cutscene); the
+    // switch lets that be measured against the worker filter.
+    fn few() -> usize {
+        static FEW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *FEW.get_or_init(|| std::env::var("VICTORY_STRIP_FEW").ok().and_then(|v| v.parse().ok()).unwrap_or(256))
+    }
     const CHUNK: usize = 64;
     let all = spans.len();
-    if all < FEW {
+    // `wide_run` must not be entered from one of its own workers: a job that
+    // calls back into `Host::submit` would wait for itself. No current call
+    // path does, but the fallback makes that a slow frame, not a deadlock.
+    let on_worker = std::thread::current().name().is_some_and(|name| name.starts_with("victory-wide-"));
+    if all < few() || on_worker {
         let journal = crate::watch::journal();
         spans.retain(|(shadow, from, to)| !shadow.nothing_new_j(&journal, *from, *to - *from));
         return all - spans.len();
     }
+
     let all_spans = std::sync::Arc::new(std::mem::take(spans));
     let keep: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>> = std::sync::Arc::new(
         (0..all).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -8954,7 +8965,15 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
-            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+            // A copy done on the card still changes title memory. It used to
+            // skip this place entirely, leaving `ahead` set across a write; a
+            // later refresh inside that span could then be skipped.
+            if matches!(step, Step::Copy(..)) && taken(i) {
+                batch.fill();
+                batch.title_written();
+                continue;
+            }
+            if matches!(step, Step::Fill(..)) && taken(i) {
                 continue;
             }
             let (started, copied) = match step {

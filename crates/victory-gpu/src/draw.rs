@@ -723,6 +723,17 @@ fn split_full_pass(mut fresh: Vec<u32>, pending: &mut Vec<u32>, slice: usize) ->
     fresh
 }
 
+/// Keeps one pass to `slice` slots, putting the overflow at the front of the
+/// next pass. `changed` slots are joined before this: a title frame can mark
+/// thousands, and without the cap they would recreate the multi-second pass
+/// the slice exists to prevent.
+fn cap_full_pass(slots: &mut Vec<u32>, pending: &mut Vec<u32>, slice: usize) {
+    if slots.len() > slice {
+        let rest = slots.split_off(slice);
+        pending.splice(0..0, rest);
+    }
+}
+
 fn heap_round() -> u64 {
     static ROUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ROUND.get_or_init(|| {
@@ -1335,6 +1346,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     slots.extend(changed);
     slots.sort_unstable();
     slots.dedup();
+    cap_full_pass(&mut slots, pending, HEAP_PASS_SLICE);
     *passes += 1;
     crate::stalls::observe(
         "heap sweep choose slots",
@@ -6350,7 +6362,7 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 }
 
 #[cfg(test)]
-mod first_pass_tests {
+mod heap_pass_tests {
     use super::*;
 
     #[test]
@@ -6373,6 +6385,16 @@ mod first_pass_tests {
         let fresh = vec![7, 9, 11];
         assert_eq!(split_full_pass(fresh, &mut pending, HEAP_PASS_SLICE), [7, 9, 11]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn changed_slots_do_not_make_a_pass_unbounded() {
+        let mut slots: Vec<u32> = (0..4_000).collect();
+        let mut pending = vec![9_000, 9_001];
+        cap_full_pass(&mut slots, &mut pending, 512);
+        assert_eq!(slots, (0..512).collect::<Vec<_>>());
+        assert_eq!(&pending[..2], &[512, 513]);
+        assert_eq!(pending.len(), 4_000 - 512 + 2);
     }
 }
 

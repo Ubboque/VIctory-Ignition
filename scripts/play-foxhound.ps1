@@ -77,6 +77,7 @@ $settings = @{
     # Submission and copy machinery: list calls translated by worker threads, submissions joined,
     # card-side steps, uploads sent ahead, and the title's writes kept on the card.
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    VICTORY_STRIP_FEW = '256'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
@@ -85,7 +86,7 @@ $settings = @{
     VICTORY_STREAMLINE_PRESENT = '1'
     # 16 GB host: bounded windows, allocator/prelude reuse, and packed budgets. These are the
     # current `victory play` defaults, not the older 40-series profile the script grew from.
-    VICTORY_WINDOW_KB = '512'; VICTORY_WINDOW_TAILS = '1'; VICTORY_WINDOWS_BAR_MB = '1536'
+    VICTORY_WINDOW_KB = '512'; VICTORY_WINDOW_TAILS = '1'; VICTORY_WINDOWS_BAR_MB = '2048'
     VICTORY_ALLOCATOR_TRIM = '1'; VICTORY_PRELUDE_POOL = '1'; VICTORY_BUDGET_PACK = '1'
     # Textures: pool, 45 ms a pass, catch-up on, levels fixed for sharpness, host copies released
     # after the short idle rule instead of the five-minute retention rule.

@@ -18,6 +18,20 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
   - first gameplay-scale window: no frames >=50 ms, p99.9 42.4 ms
   - preparing 27.0 ms; card-copy upkeep 22.8 ms in a low-draw intro window
   - no `buffer-view heap pass` stall in that window
+- Live new-save load, 2026-12-01 04:23 (candidate5, before the changed-slot cap):
+  - frame 6296.0 ms; 59,625-slot `buffer-view heap pass` took 2,031 ms on `victory-aside`
+  - 5,385 copies, 1,388,948,006 bytes; `heap sweep look views` 2,028 ms in 233 parts
+  - the title's presents waited 4,515 ms; 42 frames >=50 ms in the window
+  - this is the audit's `changed`-slots hole: all changed slots were merged into the sliced pass
+  - the held Enter/A fix (180 ms keydown) advanced the controller-only picker; instantaneous SendKeys was missed by the 8 ms GameInput poll
+  - after loading, steady title/menu was 30.0 fps / 33.3 ms; gameplay lines reached 12.6-19.0 fps with submit 29-38 ms
+- Rebuild with `cap_full_pass` + taken-copy boundary, 2026-12-01 04:31:
+  - new-save load reached gameplay/first cutscene with worst frame 278.9 ms at 04:36, not 6.3 s; 512-slot heap passes cost 4-26 ms
+  - opening cutscene at 04:39-04:41: 15-18 fps, 55-66 ms; submit 43-56 ms (lists 20-23, refreshes 12-13, card copies 12-17), copyback 10-13 ms, GPU 0 ms idle
+  - 10-min run end 04:43: 6.6 fps, 151.7 ms, p99.9 1487.7 ms; host had 482 MB free, 19,471 MB committed, 40,062 page faults/s
+  - 1,092 ms present wait; reclaim 51.8 ms with 214 requests deferred; `bake_wait` 22.6 ms; 5.0M placed texture slots, 13,610 MB uploaded
+  - host copies 16,610 / 3,013 MB; pool_tex 2,496 MB; buffers 1,509 MB (shadow.rs:596) + 861 MB (shadow.rs:5525)
+  - test process stopped at the user's 10-minute limit; this was cutscene/streaming, not steady gameplay
 - Remaining large costs:
   - steady submission often 28–38 ms; card-copy upkeep 5.7–22.8 ms
   - GPU busy at/near 33.3 ms; frame 48–61 ms in the new-save intro
@@ -30,15 +44,39 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 - `strip_clean`: filters clean refresh spans on the kept worker pool in 64-span chunks, one journal guard per chunk; serial below 256.
 - `front_spans`: title-writing steps now emit `Touch::Title`; the front walk stops there, so bytes after a title write are not pre-copied.
 - `heap_buffer_pass`: every full pass is sliced at 512 slots (not only while loading), pending slots carry across frames.
+- `cap_full_pass`: changed slots are capped with the full-pass slice; overflow goes to the front of pending, so a 59k-slot title frame cannot recreate the 2 s pass.
+- `run_deferred`: a `Step::Copy` taken on the card now flushes and clears the title-write boundary, so later refreshes are not skipped.
+- `strip_clean`: refuses `wide_run` re-entry when called from a `victory-wide-*` worker (slow serial fallback instead of deadlock).
+- `texture_keep_for`: under host reclamation the idle host-copy cache is 5 s / 256 MiB per sweep instead of 25 s / 512 MiB; the 04:43 run showed the old cache contributing to 482 MB free RAM and 40k faults/s. Only copies no list or slot names are released; they are remade from title memory.
 - Refresh tests: interval coverage/coalescing and title-boundary regression pass.
-- Heap slice tests pass.
+- Heap slice tests pass, including `changed_slots_do_not_make_a_pass_unbounded`.
+
+## Overnight run 2 (05:00-05:55): memory trades and the real CPU wall
+
+- `VICTORY_STRIP_FEW=64` was measured and rejected: refresh stayed 19.9-22.7 ms, the extra worker dispatches offset the shorter serial filter, and the scene was slower (12.6 fps). The default is back to **256** in both code and `scripts/play-foxhound.ps1`.
+- `VICTORY_LEVELS_ON_DEMAND=1` was measured and rejected: 9.1 fps, p99 711 ms, max 4.35 s, copies 40.8 ms, pool_tex grew to 3.9 GB. Reverted to `0`.
+- Window/BAR sweep (same window scene, uncontended except where noted):
+  - 1,536 MB BAR: shared 2.59 GB, committed 18.4 GB, 14.7 fps, p50 66.1 ms.
+  - 512 MB BAR + 256 KiB windows: shared **4.07 GB**, committed 19.0 GB, 10.7 fps. Rejected; smaller mapped windows push more traffic into shared/driver allocations.
+  - **2,048 MB BAR + 512 KiB windows: shared 1,964 MB, committed 17.4 GB, 14.9 fps, p50 67.0 ms, 2,160 MB free** after removing a duplicate instance. This is the first configuration to meet the <2 GB shared target; kept.
+- Two `victory run` instances were accidentally live for part of the window-scene sample because the earlier launch was duplicated. They shared GPU and host memory and made the first numbers pessimistic. The menu instance (11 draws, 30 fps) was killed; the interactive instance (3,858-4,469 draws, 12-15 fps) is the retained sample.
+- Uncontended steady window scene (2,048 MB BAR): submit 56.3 ms, refresh 19.2 ms in 40 flushes of 5,104 spans (4,386 known clean), card copies 14.0 ms, planning 5.1 ms, copyback 12.1 ms, heap pass 7.4 ms, 14.9 fps, p50 67.0, p95 88.2, p99 97.1, p99.9 103.0 (no multi-second stall in this window).
+- The remaining CPU wall is **list translation**: 39,213 calls/frame, 316.9 ms across six `victory-list` workers, 205 lists and 321 chunks; 22 submissions/frame. Ten translation workers were tried and were worse (13.2 fps, 170 MB free) from CPU contention; reverted to six.
+- `VICTORY_JOIN_PARTS=16` and `VICTORY_LAND_THREADS=6` showed no reproducible win over 8 parts / 3 landing threads; both reverted. Floating the landing threads added contention rather than shortening copyback.
+- Native 30 fps is reached in the title/menu path (11 draws, 30.0 fps, p99.9 34.1 ms) and in the 457-draw dream scene (28.9 fps, p50 33.7 ms, p95 47.9 ms). The 3,858-4,469-draw window cinematic remains 12-15 fps; no movement/mouse input is mapped by the HLE keyboard path, so the interactive world could not be reached in these runs.
+- First-load/transition stalls remain: one 3.1-5.7 s frame while shader pipelines compiled (`compiling 441`, `pipe_wait 89.7 ms`, deferred reclaim 233 ms). Once compilation drained, the window scene had no >103 ms frame.
+- Visible artifact in the sunlit window scene: dense golden specks across the wall/ground and a white circular object beside the window. These are being treated as missing ray-traced/BVH effects rather than geometry loss from heap slicing: 1,217-1,613 BVH-builder dispatches are dropped per frame and 552-646 ray-resolve dispatches are intentionally omitted. No heap-slice regression was seen in the window frame (the chain-link and frames render).
+- Committed memory is now dominated by the title's own working set plus `host_tex` 2.9 GB, `pool_tex` 2.24 GB and 1.85 GB of card buffer blocks. Reaching 10 GB would require evicting active title textures; the 17.4 GB figure is the current honest floor without a re-upload storm.
 
 ## Open questions / risks
 
 - Full `cargo test -p victory-gpu --lib --features diagnostics` has not completed within the 5-minute command window; it must be run in the background and its real exit status recorded.
-- Worker-pool reentrancy: `strip_clean` calls `shadow::wide_run` from the submitting thread; no wide worker calls `Host::submit`, but this needs an audit.
+- Worker-pool reentrancy: guarded against `victory-wide-*` re-entry; audit found no current violating call path.
 - Slicing every full pass can leave stale buffer-view descriptors across the pending frames; first-pass slicing already accepted this, but visual/artifact checks are needed.
-- `STEP::Placed` only clears `Batch::ahead` when `free`; refresh ordering around card copies needs audit.
+- `Step::Placed` only clears `Batch::ahead` when `free`; the taken `Step::Copy` case is now handled, but a card-copy test with `VICTORY_CARD_STEPS=2 VICTORY_RELAY=2` is still needed.
+- Host RAM is the binding constraint, not VRAM: `pool_tex` was 2.5 GB and host copies 3.0 GB while the OS had 482 MB free. The 5 s host-copy cache helped in early load, but the active working set still puts `os_committed` at 17.4 GB in the window scene. A hard host-copy cap would trade RAM for re-upload cost and has not been attempted.
+- The 2,048 MB BAR solves shared memory but not host memory; dedicated VRAM was 7.7/11.3 GB, so there is still headroom to test 3,072 MB if shared ever rises again.
+- `VICTORY_INDIRECT_MERGE=1` cannot help this workload yet: the 04:43 line counted 1,960 indirect executions/frame and **0** joinable (1,139 had changed bindings).
 
 ## Next stages (in order)
 
