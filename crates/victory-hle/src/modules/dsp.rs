@@ -156,6 +156,22 @@ pub extern "system" fn XDspActivate(
         return E_INVALIDARG;
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
+    // (packed: copied out before it reaches a record)
+    let ir_floats = desc.ir_floats;
+    // The first activation of each kind at info: a feature that sounds silent can
+    // be checked against whether its stream reached us at all, in a release log.
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let bit = 1u64 << kind.min(63);
+    if SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+        tracing::info!(
+            kind,
+            options,
+            frames,
+            channels,
+            ir_floats,
+            "audio DSP stream activated (first of its kind)"
+        );
+    }
     tracing::debug!(
         kind,
         options,
@@ -259,11 +275,9 @@ pub extern "system" fn XDspSubmitCommand(
 /// title's feature that sounds silent can be traced to whether its stream
 /// reached us at all.
 fn note_transform(kind: u32, frames: u32, channels: u32, gains: &[f32; 2]) {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    let bit = 1u64 << (kind.min(63));
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if *seen & bit == 0 {
-        *seen |= bit;
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let bit = 1u64 << kind.min(63);
+    if SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
         tracing::info!(
             kind,
             frames,

@@ -27,8 +27,8 @@ What is known to be wrong:
 
 - **No ray tracing.** The title traces its indirect light, reflections and lamp shadows in its own compute
   shaders. They are off (`VICTORY_BVH_BUILDER=1`, or `-RayTracing` in `scripts/play-foxhound.ps1`, turns them
-  on: 5.6-8.1 fps against 10.6-17.6 in the same streaming scene on the RTX 4070 SUPER, and a broken picture
-  today). An
+  on: 5.6-8.1 fps in a streaming scene that was still compiling its pipelines (234 in flight), against
+  10.6-17.6 without it on the RTX 4070 SUPER, and a broken picture today). An
   estimate stands in for indirect light and for reflections of opaque surfaces: rooms are lit, but reflections
   are blurry, and in cutscenes they can still show the sky's bright colour.
 - **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal

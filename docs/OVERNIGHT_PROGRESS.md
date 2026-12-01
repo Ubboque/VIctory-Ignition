@@ -94,12 +94,18 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 
 ### The phone's audio path
 
-- The one place a single feature can go silent while the rest of the mix works is `chad.dll` (the audio DSP):
-  `XDspSubmitCommand` wrote zeros into every stream's output block, so a voice routed through a transform came
-  out silent. Fixed: a stream of any kind but `CONVOLUTION` now returns its input block with the command's gains
-  (mono `gains[0]`, stereo per interleaved channel), keeping an earpiece/radio effect audible. A convolution's
-  output stays silent: the hardware's partitioned frequency-domain impulse-response layout is still unknown.
-  The first command of each kind is logged at info (`audio DSP transform command passed through`).
+- One of the paths a single feature can go silent through is `chad.dll` (the audio DSP): `XDspSubmitCommand`
+  wrote zeros into every stream's output block, so a voice routed through a transform came out silent. Fixed:
+  a stream of any kind but `CONVOLUTION` now returns its input block with the command's gains (mono
+  `gains[0]`, stereo per interleaved channel), keeping an earpiece/radio effect audible. A convolution's
+  output stays silent: the module's comment says the hardware takes partitioned frequency-domain impulse
+  responses, and no run has shown whether `ir_floats` is that or a time-domain response. The first command of
+  each kind is logged at info (`audio DSP transform command passed through`).
+- **The evidence a call would settle** is now in the log at info: the first activation of each DSP stream kind
+  (kind, options, frames, channels, `ir_floats`), the first flowgraph command (`first coprocessor command of
+  this kind command=1`, already there), an APU connect for a kind other than Opus (a warning, already there),
+  and silent XMA voices (below). No run so far has rung a contact, and the two logs on hand contain no DSP
+  activation line at debug and no flowgraph command, so which path a call takes is still open.
 - XMA voices that produced nothing are now named at info (first 8 a run) with input packets, valid inputs, read
   bit and error (`XMA voice produced nothing`), so a silent call in a real session can be traced to its stream.
 - Tests: `cargo test --release --locked -p victory-hle --lib` 173 passed, 2 ignored, exit 0 (the DSP test now
@@ -115,7 +121,9 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
   builder draw dropped), the ray-resolve dispatches are no longer omitted (`ray resolve 0` against 552-905
   omitted a frame with the builder off), and the title loaded its BVH packs (`story000_bvh4.rpf`). No rest, no
   quarantine, no crash in the ~7 minutes it ran.
-- Cost, same streaming class of scene: **5.6-8.1 fps**, p50 168.9-182.8 ms, p95 303-318, p99 390-541,
+- Cost, a streaming scene of the same class but still making pipelines when stopped (234 in flight,
+  `pipe_wait` 56.9-113.0 ms in every sample), so this is a compiling-state comparison, not steady state:
+  **5.6-8.1 fps**, p50 168.9-182.8 ms, p95 303-318, p99 390-541,
   p99.9 518-1083; preparing 103.5-139.0 ms (pipe_wait 56.9-113.0 ms with 234 pipelines being made, copies
   47.0-56.4 ms for 81-95 MB, reclaim 49.9-68.3 ms off-thread), copying back 16.7-31.9 ms. Without the builder
   the same scene ran 10.6-17.6 fps, p50 60.5-70.7 ms. First gameplay frame 15,193.5 ms.
