@@ -9175,6 +9175,13 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: nanoseconds of the refreshes' two parts on
+/// the submitting thread - the clean filter, and the updates it kept - and
+/// the flushes they were in (diagnostics; the frame line's refreshes number
+/// is their sum).
+pub(crate) static REFRESH_PARTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -9285,6 +9292,15 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    let r: [f64; 3] = std::array::from_fn(|i| REFRESH_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    if r[2] > 0.0 {
+        tracing::info!(
+            "refreshes per frame, the filter and the updates it kept: {:.1} ms filtering, {:.1} ms updating, in {:.0} flushes",
+            r[0],
+            r[1],
+            r[2]
+        );
+    }
     if e[0] > 0.0 {
         tracing::info!(
             "asked early by a thread of its own per frame: {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
@@ -9842,6 +9858,8 @@ impl Batch {
         // and worker fan-out (`wide_each`): 88% of world spans copy nothing.
         let mut spans = spans;
         let stripped = strip_clean(&mut spans);
+        let filtered = started.elapsed();
+        REFRESH_PARTS[0].fetch_add(filtered.as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[2].fetch_add(stripped as u64, Ordering::Relaxed);
         if !spans.is_empty() || !due.is_empty() {
             let ahead = spans.len() > 1;
@@ -9868,6 +9886,8 @@ impl Batch {
                 crate::watch::ask_ahead_done();
             }
         }
+        REFRESH_PARTS[1].fetch_add(started.elapsed().saturating_sub(filtered).as_nanos() as u64, Ordering::Relaxed);
+        REFRESH_PARTS[2].fetch_add(1, Ordering::Relaxed);
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
@@ -9887,10 +9907,14 @@ impl Batch {
         strip: bool,
     ) -> (usize, usize) {
         let all = due.len();
+        let started = std::time::Instant::now();
+        let mut filtered = std::time::Duration::ZERO;
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
         if strip {
             let stripped = strip_clean(&mut due);
+            filtered = started.elapsed();
+            REFRESH_PARTS[0].fetch_add(filtered.as_nanos() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add(stripped as u64, Ordering::Relaxed);
         }
         let ran = due.len();
@@ -9908,6 +9932,8 @@ impl Batch {
                 Self::update(shadow, *from, *to);
             });
         }
+        REFRESH_PARTS[1].fetch_add(started.elapsed().saturating_sub(filtered).as_nanos() as u64, Ordering::Relaxed);
+        REFRESH_PARTS[2].fetch_add(1, Ordering::Relaxed);
         (all - ran, ran)
     }
 
@@ -9941,6 +9967,7 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         let _ = self.refresh_due(due, crate::watch::light() && crate::watch::once());
+        REFRESH_PARTS[2].fetch_add(1, Ordering::Relaxed);
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
