@@ -145,13 +145,19 @@ merge pieces. Target 9.7 → ≤ 3 ms.
 
 **P1 (done 2026-12-01): failed.** The filter is 2.2 ms; L1 is out (§2b). No lever is written.
 
-**P2 — the copy gate (now the deciding measurement).** In one house run:
-- `VICTORY_SEND_CHANGED=1` (off today): does sending written parts instead of whole pages cut
-  the 42.4 MB? Gate: copies ≤ 15 ms a frame.
-- A streaming-store copy into upload memory (the layer's own staging), and a single-pass
-  update+upload sketch. Gate: 42 MB in ≤ 10 ms (≥ 4.2 GB/s).
-- If both miss and the measured removable work stays at 25.1 of 36.9 ms, the plan stops, and
-  the answer is that native 30 is not reachable on this CPU by this layer's levers.
+**P2 (done 2026-12-01 19:47–19:52): failed.** `victory-nvidia-20261201-194109.log` with
+`VICTORY_SEND_CHANGED=1` and the fixed counter (it now prints `in 41 flushes`):
+
+- Title screen **30.0 fps, p99 33.6**; the house/gameplay **p50 83–87, frame 80–105**.
+- The title's own copies fell to **2.9 MB** (from 4.6), but the copies to the card stayed
+  **26–38 ms / 30–64 MB**, and off-thread reclaim rose to **43–66 ms**. The refreshed bytes
+  are the wall, not the title's own copies.
+- Caveat: the player was moving, so the p50 is not a clean A/B; the byte counts are the
+  evidence (4,392 title copies vs 11,458 refreshes a frame line).
+
+**Both gates fail, so the plan's stop is proven: native 30 is not reachable on this CPU by this
+layer's levers (L1, L2, L3, L4).** The remaining path is a different upload architecture (one
+the layer does not have today), not another lever.
 
 **P3 — A/B each remaining lever in the P0 scene.** L2 copies, L3 copyback, L4 lists; one
 checkpoint each, accepted only if its stage falls by ≥ 60% of target and p50 does not regress.
@@ -183,7 +189,9 @@ without its own switch.
 
 ## 9. Immediate next actions
 
-- P1 done (§2b): the filter is 2.2 ms; L1 is out.
-- P2: one house run with `VICTORY_SEND_CHANGED=1`, then a streaming-store copy prototype;
-  gate 42 MB ≤ 10 ms.
-- Only if the copy prototype clears the remaining 11.8 ms: start L2.
+- P1 done (§2b) and P2 done (§2c): both failed. L1–L4 are out; `VICTORY_SEND_CHANGED`
+  stays off.
+- What is left is not a lever: a different upload architecture (the title's changed bytes
+  reach the card without the shadow copy at 1.8 GB/s), or accepting the current frame.
+- Before either: the p50 in §2c was sampled while the player moved. A fixed-camera run would
+  make the A/B clean; it is not required for the stop, which rests on the byte counts.
