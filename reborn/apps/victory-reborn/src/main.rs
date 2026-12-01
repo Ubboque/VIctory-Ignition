@@ -8,7 +8,9 @@ mod runtime_bridge;
 mod scene;
 mod scene_textures;
 mod shader_stress;
+mod sha256;
 mod stress_scene;
+mod title_launch;
 mod title_adapter_smoke;
 
 use victory_reborn_core::{config::Preset, hw::HardwareProfile};
@@ -20,6 +22,13 @@ use victory_reborn_core::{FenceSerial, FrameId, ResourceId, id::Range64, state::
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.first().is_some_and(|arg| arg == "--help" || arg == "-h") {
+        if let Err(error) = title_launch::run(&args) {
+            eprintln!("cp41_launch_failure={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args
         .iter()
         .any(|arg| arg == "--render-scene" || arg == "--render-textured-scene")
@@ -47,6 +56,13 @@ fn main() {
     if args.iter().any(|arg| arg == "--integrated-boot") {
         if let Err(error) = integrated_boot::run(&args) {
             eprintln!("cp40_boot_result=cp40_failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if title_launch::is_launch_invocation(&args) {
+        if let Err(error) = title_launch::run(&args) {
+            eprintln!("cp41_launch_failure={error}");
             std::process::exit(1);
         }
         return;
@@ -162,6 +178,11 @@ fn main() {
     if args.iter().any(|arg| arg == "--hw-runtime-present") {
         bench::run_hw_runtime_present();
         return;
+    }
+
+    if !args.is_empty() {
+        eprintln!("unrecognised option {}", args[0]);
+        std::process::exit(1);
     }
 
     let profile = HardwareProfile::primary_target();

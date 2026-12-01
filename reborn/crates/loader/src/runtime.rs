@@ -224,10 +224,9 @@ impl TitleRuntime {
     pub fn initialize(&mut self) -> Result<(), ThreadError> {
         self.expect(LifecycleState::Loaded, "loaded")?;
         self.scheduler.initialize_main()?;
-        // TLS callbacks are validated addresses; this lifecycle boundary does
-        // not execute them. Recording the count keeps that distinction explicit
-        // instead of pretending callbacks ran outside the guest machine.
-        self.tls_callbacks_run = self.image.tls_callbacks.len();
+        // TLS callbacks are validated addresses, but this host does not yet
+        // execute them. Never record parsed callbacks as executed.
+        self.tls_callbacks_run = 0;
         self.lifecycle = LifecycleState::Initialized;
         Ok(())
     }

@@ -137,6 +137,22 @@ the run is not a game loop. See [CP40 integration](docs/CP40_INTEGRATION.md),
 CP39 remains a local rollback point at `d5e31480`. CP38 remains available as
 `cp38-checkpoint` at `56f9ea6f`.
 
+## CP41 standalone application launch
+
+`victory-reborn.exe --launch <application.exe> --authorised-sha256 <digest>`
+is the standalone host interface: it verifies the exact image digest, reviews
+every import against Reborn's symbolic runtime, loads the PE through Reborn's
+loader, initialises the runtime, creates one persistent D3D12
+renderer/registry/transfer session, and executes the entry through the cached
+CPU backend. Missing imports, unsupported instructions and unavailable title
+graphics/assets are reported individually; no generated fixture is substituted
+for the requested path, and no DRM or licensing check is bypassed.
+
+The launch path does not yet implement the legacy title companion-DLL loader,
+D3D12.X command/asset translation, guest TLS callback execution or the full
+AVX/SSE4 instruction surface, so it reports `frame_presented=false` rather than
+claiming a title frame. See [the launch interface](docs/LAUNCH_INTERFACE.md).
+
 ## Runtime integration fixture
 
 `--runtime-smoke` drives a guarded runtime path rather than the stress-only

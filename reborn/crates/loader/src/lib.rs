@@ -17,6 +17,7 @@ mod execution;
 mod hle;
 mod image;
 mod legacy_compat;
+mod review;
 mod runtime;
 
 pub mod fixture;
@@ -34,6 +35,7 @@ pub use image::{
 pub use fixture::{console_fixture_bytes, loop_fixture_bytes};
 pub use legacy_compat::console_insn::{ConsoleOnly as LegacyConsoleInstruction, decode as decode_legacy_console_instruction};
 pub use legacy_compat::manifest::TitleManifest;
+pub use review::{ExecutableReview, ImportReview, review_executable};
 pub use runtime::{
     COMPATIBILITY_LEDGER, CompatibilityEntry, CompatibilityStatus, GuestScheduler, GuestThread,
     LifecycleState, ThreadState, TitleRuntime, compatibility_ledger,

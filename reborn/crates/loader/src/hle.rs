@@ -111,6 +111,13 @@ impl HleFunction {
         )
     }
 
+    /// Whether the execution host implements this symbolic service. Catalog
+    /// membership alone is not enough: unresolved host services must be
+    /// reported as unsupported before an image is mapped.
+    pub const fn is_execution_supported(self) -> bool {
+        !matches!(self, Self::Sleep | Self::XGameRuntimeInitialize)
+    }
+
     pub fn call(self, _args: [u64; 4]) -> Result<u64, String> {
         match self {
             Self::GetCurrentProcessId => Ok(u64::from(std::process::id())),
@@ -276,5 +283,13 @@ mod tests {
                 .dispatch(HleFunction::XGameRuntimeInitialize.id(), [0; 4])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn host_support_excludes_services_that_fail_closed_at_dispatch() {
+        assert!(HleFunction::GetCurrentProcessId.is_execution_supported());
+        assert!(HleFunction::SubmitGraphics.is_execution_supported());
+        assert!(!HleFunction::Sleep.is_execution_supported());
+        assert!(!HleFunction::XGameRuntimeInitialize.is_execution_supported());
     }
 }
