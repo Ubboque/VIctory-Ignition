@@ -90,6 +90,40 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 - Not yet measured in the title: the fix is unit-tested and compiles, but no game run has been made since it landed, so no FPS/p99.9 change is claimed yet. Expected effect: the ~100 ms `choose slots` cost and its growing memory disappear; whether list translation then dominates is an open question.
 - Report corrections from the audits: the window's worst frame was 109.6 ms (not <=103); the 39,213 calls/frame figure belongs to the 04:43 log (05:53: 34,976-35,042); submit is 53.8-56.9 ms in that sample. The tag `cp45-memory-budget` predates the test fix and is not green on its own; `cp46-bounded-heap-queue` is the green checkpoint from audit pass 1, with the lossless-queue follow-up green on top.
 
+## Phone audio and the ray-tracing attempt (2026-12-01 17:45-17:53)
+
+### The phone's audio path
+
+- The one place a single feature can go silent while the rest of the mix works is `chad.dll` (the audio DSP):
+  `XDspSubmitCommand` wrote zeros into every stream's output block, so a voice routed through a transform came
+  out silent. Fixed: a stream of any kind but `CONVOLUTION` now returns its input block with the command's gains
+  (mono `gains[0]`, stereo per interleaved channel), keeping an earpiece/radio effect audible. A convolution's
+  output stays silent: the hardware's partitioned frequency-domain impulse-response layout is still unknown.
+  The first command of each kind is logged at info (`audio DSP transform command passed through`).
+- XMA voices that produced nothing are now named at info (first 8 a run) with input packets, valid inputs, read
+  bit and error (`XMA voice produced nothing`), so a silent call in a real session can be traced to its stream.
+- Tests: `cargo test --release --locked -p victory-hle --lib` 173 passed, 2 ignored, exit 0 (the DSP test now
+  covers the transform pass-through and a command with no input); release build of `victory` exit 0.
+- **Not verified in the title:** no run has rung a contact. If a call is still silent, the two new log lines say
+  whether its stream reached us and stayed empty; SHAPE's flowgraph mixing (`audio.rs`) remains unemulated and
+  is the next suspect after the DSP.
+
+### Ray tracing, tried on this card
+
+- Launched with `VICTORY_BVH_BUILDER=1` (log `victory-nvidia-20261201-174455.log`). The builder ran: "the
+  ray-tracing structure builder runs: all of its programs have host pipelines pipelines=53"; `bvh_off 0` (no
+  builder draw dropped), the ray-resolve dispatches are no longer omitted (`ray resolve 0` against 552-905
+  omitted a frame with the builder off), and the title loaded its BVH packs (`story000_bvh4.rpf`). No rest, no
+  quarantine, no crash in the ~7 minutes it ran.
+- Cost, same streaming class of scene: **5.6-8.1 fps**, p50 168.9-182.8 ms, p95 303-318, p99 390-541,
+  p99.9 518-1083; preparing 103.5-139.0 ms (pipe_wait 56.9-113.0 ms with 234 pipelines being made, copies
+  47.0-56.4 ms for 81-95 MB, reclaim 49.9-68.3 ms off-thread), copying back 16.7-31.9 ms. Without the builder
+  the same scene ran 10.6-17.6 fps, p50 60.5-70.7 ms. First gameplay frame 15,193.5 ms.
+- Kept **off**: nothing enables it by accident (`pipeline::builder_runs` requires `VICTORY_BVH_BUILDER=1`; no
+  `victory-settings.txt` carries it). `scripts/play-foxhound.ps1` gained an opt-in `-RayTracing` switch for
+  trying it, and `docs/README-foxhound.md` now carries the measured figure. At the user's request the
+  experiment was stopped and ray tracing left disabled.
+
 ## Open questions / risks
 
 - ~~Full test suite never completed within the command window~~ — resolved: 553 passed at `ada73f00`, 555 at `81c0e210`, 556 at the lossless-queue commit, exit 0.

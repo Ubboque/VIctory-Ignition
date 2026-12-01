@@ -26,7 +26,9 @@ own count, in the opening scenes unless noted.
 What is known to be wrong:
 
 - **No ray tracing.** The title traces its indirect light, reflections and lamp shadows in its own compute
-  shaders. They are off (`VICTORY_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
+  shaders. They are off (`VICTORY_BVH_BUILDER=1`, or `-RayTracing` in `scripts/play-foxhound.ps1`, turns them
+  on: 5.6-8.1 fps against 10.6-17.6 in the same streaming scene on the RTX 4070 SUPER, and a broken picture
+  today). An
   estimate stands in for indirect light and for reflections of opaque surfaces: rooms are lit, but reflections
   are blurry, and in cutscenes they can still show the sky's bright colour.
 - **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal
@@ -141,7 +143,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
 | `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
-| `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+| `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken; `-RayTracing` in `scripts/play-foxhound.ps1`) |
 
 ## How it works, and the findings
 

@@ -9,11 +9,18 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed: the hardware takes impulse
-//! responses already in its own partitioned frequency-domain layout, which
-//! is not known. Outputs are silence, so reverb returns are dry.
-// shortcut: no convolution or block transform; outputs are zeros. Needs the
-// coprocessor's impulse response and spectrum layouts to do better.
+//! A convolution stream's impulse response is in the hardware's own
+//! partitioned frequency-domain layout, which is not known, so its output is
+//! silence (reverb returns are dry).
+//!
+//! A stream of any other kind is a block transform: the title hands it an
+//! input block and reads an output one. Its exact math is not documented
+//! either, but its purpose is an effect on a signal that is already there
+//! (the phone's earpiece filter, a radio's band limit), so the input is
+//! passed through with the command's gains. That keeps such a voice audible
+//! instead of silent; it is not the transform's own response.
+// shortcut: no convolution or exact block transform. The pass-through is
+// audible but unfiltered; replace it when a title's transform is known.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -59,6 +66,7 @@ pub struct Status {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    kind: u32,
     frames: u32,
     channels: u32,
     status: Box<Status>,
@@ -166,6 +174,7 @@ pub extern "system" fn XDspActivate(
     }
     let new = Box::new(Stream {
         dsp,
+        kind,
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
@@ -195,7 +204,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Completes the command at once: a convolution's output is silence, a block
+/// transform's is its input with the command's gains.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -208,8 +218,27 @@ pub extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        if command.input.is_null() {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        } else if stream.kind == CONVOLUTION {
+            // The partitioned frequency-domain impulse response is not known.
+            // SAFETY: as above.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        } else {
+            note_transform(stream.kind, stream.frames, stream.channels, &command.gains);
+            // SAFETY: both buffers hold one block of the stream, and the
+            // output does not overlap the input (the title's command names
+            // separate ones).
+            unsafe {
+                let (input, output) = (command.input, command.output);
+                let channels = stream.channels as usize;
+                for i in 0..samples {
+                    let gain = command.gains[i % channels.min(2)];
+                    output.add(i).write(input.add(i).read() * gain);
+                }
+            }
+        }
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
@@ -224,6 +253,25 @@ pub extern "system" fn XDspSubmitCommand(
         unsafe { ticket.write(next) };
     }
     S_OK
+}
+
+/// The first transform command of each stream kind is named in the log: a
+/// title's feature that sounds silent can be traced to whether its stream
+/// reached us at all.
+fn note_transform(kind: u32, frames: u32, channels: u32, gains: &[f32; 2]) {
+    static SEEN: Mutex<u64> = Mutex::new(0);
+    let bit = 1u64 << (kind.min(63));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if *seen & bit == 0 {
+        *seen |= bit;
+        tracing::info!(
+            kind,
+            frames,
+            channels,
+            gains = ?gains,
+            "audio DSP transform command passed through"
+        );
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -308,6 +356,30 @@ mod tests {
             XDspActivate(dsp, &transform, &mut status, &mut stream),
             S_OK
         );
+        // A transform's block comes back with the command's gains, not silence:
+        // a feature routed through it (a phone call's earpiece, say) stays audible.
+        let mut mono_out = vec![7f32; transform.frames as usize];
+        let mono_in: Vec<f32> = (0..transform.frames as usize)
+            .map(|i| i as f32 / transform.frames as f32)
+            .collect();
+        let command = Command {
+            gains: [0.5, 0.5],
+            input: mono_in.as_ptr(),
+            output: mono_out.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for (i, (&got, &want)) in mono_out.iter().zip(mono_in.iter()).enumerate() {
+            assert_eq!(got, want * 0.5, "sample {i}");
+        }
+        // A transform asked for without input still writes its whole block.
+        let silent = Command {
+            input: std::ptr::null(),
+            ..command
+        };
+        assert_eq!(XDspSubmitCommand(stream, &silent, &mut ticket), S_OK);
+        assert!(mono_out.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }

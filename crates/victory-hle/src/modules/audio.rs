@@ -454,6 +454,12 @@ impl Xma {
             return;
         };
         let t = &voice.trace;
+        // A voice that produced nothing is how a feature goes silent without a
+        // single error: name the first few at info, so a title's silent call
+        // (or any other silent source) can be traced to its stream.
+        static SILENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let silent =
+            t.produced == 0 && SILENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8;
         tracing::debug!(
             index,
             ms = t.since.elapsed().as_millis(),
@@ -470,6 +476,20 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        if silent {
+            tracing::info!(
+                index,
+                ms = t.since.elapsed().as_millis(),
+                produced = t.produced,
+                frames = t.frames,
+                bad_frames = t.bad_frames,
+                input_packets = context.field(0, 0, 12),
+                valid_inputs = context.field(0, 20, 2),
+                read_bit = context.field(2, 0, 26),
+                error = context.field(2, 26, 5),
+                "XMA voice produced nothing"
+            );
+        }
     }
 
     /// Moves the title's read block on, which frees output space.

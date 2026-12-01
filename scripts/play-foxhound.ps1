@@ -7,6 +7,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Warm                  make earlier runs' pipelines before the title starts
+#   .\scripts\play-foxhound.ps1 -Exe ... -RayTracing             the title's own ray tracing (slow, experimental)
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
@@ -46,6 +47,10 @@ param(
     # yet, and a cold run may take minutes). After a run has written `early-pipelines.txt`, this makes the
     # loading-screen pipelines ahead instead of during the title's load.
     [switch]$Warm,
+    # The title's own ray tracing: its structure builder and trace programs run, so rooms get their
+    # indirect light and lamp shadows from rays. About twice the frame time in a streaming scene and
+    # structures can still overlap (docs/fork-ray-tracing.md); the light estimate is then off.
+    [switch]$RayTracing,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -122,6 +127,10 @@ $settings = @{
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
+}
+if ($RayTracing) {
+    # Also unskips the title's ray-resolve and ray-activation programs (see pipeline/make.rs).
+    $settings.VICTORY_BVH_BUILDER = '1'
 }
 # On this 12-thread target, five pipeline workers keep the compiler off the title's frame threads.
 if ([Environment]::ProcessorCount -le 12) { $settings.VICTORY_PIPELINE_WORKERS = '5' }
