@@ -151,20 +151,23 @@ merge pieces. Target 9.7 → ≤ 3 ms.
   0.1 MB / 33.3 ms low end in the raw log is the menu and load frames, not the house.)
 - So the copy switch is a **wash**, not a win and not a miss: some samples beat the 23.7 ms
   baseline and some are far worse. "Proven" is not a conclusion this sample supports.
-- **The send line says why** (19:59:32, switch on): of **13.7 MB of pages read** from title
-  memory a frame, 4.8 MB held nothing new, and only **2.1 MB had changed** — sent up in
-  **87,882 runs** of ~24 bytes each. So the bytes the card must receive fell from the 13.7 MB
-  the switch reads (42.4 MB copied whole in P1's frame), while the copies went from ~3,400
-  pages to tens of thousands of ranges: the saving moved from bytes into per-copy cost, and that
-  is the whole of the wash. As §5's L2 says, the runs have to be batched before the byte saving
-  can reach the frame. Joining a run across a gap is not safe here without knowing the ranges
-  shaders write: bytes between two changed dwords are the copy's older value, and sending them
-  would undo a shader's write.
+- **The send line measures the runs, not the verdict** (19:59:32, switch on): of **13.7 MB of
+  pages read** from title memory in that frame, 4.8 MB held nothing new and **2.1 MB had
+  changed** — sent up in **87,882 runs** of ~24 bytes each. So where it changes anything, the
+  switch's own copy volume is small and its copies are tens of thousands. It settles the A/B
+  neither way: the frame line's "copies" is **every** title-memory copy, not only the switch's,
+  and the two runs are different scenes — their frame-line medians are **21.5 MB / 20.7 ms**
+  with the switch on (207 lines, `…-194109`) against **44.6 MB / 24.4 ms** off (163 lines,
+  `…-191147`). Directional, no decision. Batched into 1–4 MiB copies (§5, L2) the runs would
+  cost less per byte; joining across a gap is not safe without knowing the ranges shaders write
+  (bytes between two changed dwords are the copy's older value, and sending them would undo a
+  shader's write).
 
 **Both gates are open, not failed:** L1 is out (P1), and P2 needs the controlled A/B — the same
 window spot, standing still, **three 60 s windows off, then three on** — before anything is built
 or stopped. A single sample of a metric that spans 15.9–90.7 ms in one scene cannot decide it.
-The send line now says what to change first: batch the runs, then measure again.
+The send line adds one measured cause — the runs are tens of thousands — and leaves the decision
+where it was: with the controlled windows.
 
 **P3/P4 — only after P2 passes.** A/B L2 copies, L3 copyback and L4 lists in the P0 scene, one
 checkpoint each, then 60 s at the §1 numbers with the p99 frame's causes attributed to them.
@@ -196,9 +199,10 @@ without its own switch.
 ## 9. Immediate next actions
 
 - P1 done (§2b): the filter is 2.2 ms; L1 is out.
-- P2 §6 is a wash **and now explained**: the switch sends 2.1 MB a frame in 87,882 runs
-  (19:59:32), so its byte saving is spent on per-copy cost. Nothing is built from it until
-  the runs are batched (L2); the controlled A/B is only worth running after that.
+- P2 §6 is **open, with one measured cause named**: 2.1 MB a frame in 87,882 runs (19:59:32),
+  while the run's frame lines median 21.5 MB / 20.7 ms against 44.6 / 24.4 off in a different
+  scene. The controlled A/B still decides; batching the runs (L2) is the next lever and is not
+  built.
 - If the batched send wins: build the switch on and keep L2/L3. If not: **no lever this plan
   knows reaches native 30 on this CPU** — the only remaining path is an upload architecture
   that does not copy the shadow at 1.8 GB/s.

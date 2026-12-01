@@ -333,7 +333,7 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
-| `VICTORY_DSP_IR_DUMP=<dir>` | saves each audio DSP convolution stream's impulse response (`<n>-<kind>.ir`, f32 little-endian) with its size (`<n>-<kind>.txt`); the log names each response's shape once either way |
+| `VICTORY_DSP_IR_DUMP=<dir>` | saves each distinct audio DSP convolution response (`<n>-<kind>-<floats>.ir`, f32 little-endian); the log names its shape (first values, largest and mean magnitude, mean step between neighbours) either way |
 | `VICTORY_DSP_DRY=1` | a DSP convolution stream passes its input through with the command's gains instead of silencing it: a feature routed through one (a phone call's voice, say) is heard unfiltered, where silence would lose it |
 
 Every build appends crashes and host GPU failures to `crashes.log` in the

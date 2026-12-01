@@ -15,14 +15,13 @@
 //! one altogether (a phone call's voice, say), so `VICTORY_DSP_DRY=1` passes
 //! the input through with the command's gains instead: audible, unfiltered.
 //!
-//! Each response's shape is named in the log once, when a stream of its size
-//! is activated: its first eight values, its largest and mean magnitude, and
-//! the mean magnitude of each of its first four blocks of 2,048 floats. A
-//! room's response in time order falls from its first block on; the
-//! hardware's layout starts every partition of 2,048 floats with its lowest
-//! frequencies, the loudest of a room's spectrum too, so its blocks' means
-//! stay alike. `VICTORY_DSP_IR_DUMP=<dir>` writes each response out whole
-//! (`<n>-<kind>.ir`, f32 little-endian), to settle the layout on one
+//! Each response is named in the log once, when its stream is activated: its
+//! first eight values, its largest and mean magnitude, and its mean step
+//! between neighbours over that mean. A response in time order is smooth —
+//! its neighbours are close, so the step is well under 1 — where frequencies
+//! side by side are unrelated to their neighbours (a step of 0.7 to 1.3).
+//! `VICTORY_DSP_IR_DUMP=<dir>` writes each response out whole
+//! (`<n>-<kind>-<floats>.ir`, f32 little-endian), to try its layout on one
 //! session's own data.
 //!
 //! A stream of any other kind is a block transform: the title hands it an
@@ -50,9 +49,7 @@ const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
-/// Floats in a block of the hardware's partitioned layout: a 1,024-frame
-/// block's 512 frequencies, twice each.
-const PARTITION: usize = 2048;
+
 
 pub struct Dsp {
     max_streams: u32,
@@ -309,10 +306,23 @@ fn dry() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_DRY").is_some_and(|v| v != "0"))
 }
 
-/// An impulse response's shape: its first eight values, its largest and mean
-/// magnitude, and the mean magnitude of each of its first four blocks of
-/// [`PARTITION`] floats.
-fn profile(ir: &[f32]) -> ([f32; 8], f32, f32, [f32; 4]) {
+/// An impulse response's shape, as the log names it.
+#[derive(Debug)]
+struct Shape {
+    /// Its first eight values.
+    first: [f32; 8],
+    /// Its largest magnitude.
+    max: f32,
+    /// Its mean magnitude.
+    mean: f32,
+    /// Its mean step between neighbours over `mean`: well under 1 for a
+    /// response in time order, 0.7 to 1.3 for frequencies side by side (see
+    /// the module's comment).
+    step: f32,
+}
+
+/// [`Shape`] of an impulse response.
+fn profile(ir: &[f32]) -> Shape {
     let first = std::array::from_fn(|i| ir.get(i).copied().unwrap_or(0.0));
     let max = ir.iter().fold(0.0, |m: f32, &v| m.max(v.abs()));
     let mean = if ir.is_empty() {
@@ -320,15 +330,31 @@ fn profile(ir: &[f32]) -> ([f32; 8], f32, f32, [f32; 4]) {
     } else {
         ir.iter().map(|v| v.abs()).sum::<f32>() / ir.len() as f32
     };
-    let blocks = std::array::from_fn(|b| {
-        let block = &ir[(b * PARTITION).min(ir.len())..((b + 1) * PARTITION).min(ir.len())];
-        if block.is_empty() {
-            0.0
-        } else {
-            block.iter().map(|v| v.abs()).sum::<f32>() / block.len() as f32
+    let step = if ir.len() < 2 || mean == 0.0 {
+        0.0
+    } else {
+        ir.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f32>() / (ir.len() - 1) as f32 / mean
+    };
+    Shape {
+        first,
+        max,
+        mean,
+        step,
+    }
+}
+
+/// A response's fingerprint: the bytes of its floats, hashed. A second stream
+/// with the same response is not named twice; one with another response of
+/// the same size is.
+fn fingerprint(ir: &[f32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in ir {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-    });
-    (first, max, mean, blocks)
+    }
+    h
 }
 
 /// Names a response's shape in the log, once for each size: a room's
@@ -346,37 +372,36 @@ fn note_response(kind: u32, frames: u32, ir_floats: u32, ir: *const f32) {
         tracing::info!(ir_floats, "audio DSP impulse response not read: longer than any response");
         return;
     }
-    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-    {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.contains(&ir_floats) {
-            return;
-        }
-        seen.push(ir_floats);
-    }
     // SAFETY: the title's response, `ir_floats` floats long as its
     // description says, read while its stream is activated.
     let ir = unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) };
-    let (first, max, mean, blocks) = profile(ir);
+    let id = fingerprint(ir);
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&id) {
+            return;
+        }
+        seen.push(id);
+    }
+    let shape = profile(ir);
     tracing::info!(
         kind,
         frames,
         ir_floats,
-        first = ?first,
-        max,
-        mean,
-        blocks = ?blocks,
+        ?shape,
         "audio DSP impulse response"
     );
     #[cfg(feature = "diagnostics")]
-    dump_response(kind, frames, ir_floats, ir);
+    dump_response(kind, ir_floats, ir);
 }
 
 /// `VICTORY_DSP_IR_DUMP=<dir>`: writes each response out whole
-/// (`<n>-<kind>.ir`: f32, little-endian) and what describes it
-/// (`<n>-<kind>.txt`), to try its layout on the session's own data.
+/// (`<n>-<kind>-<floats>.ir`: f32, little-endian), to try its layout on the
+/// session's own data. Its size and kind are in the name, and its shape is in
+/// the log line above.
 #[cfg(feature = "diagnostics")]
-fn dump_response(kind: u32, frames: u32, ir_floats: u32, ir: &[f32]) {
+fn dump_response(kind: u32, ir_floats: u32, ir: &[f32]) {
     let Some(dir) = std::env::var_os("VICTORY_DSP_IR_DUMP") else {
         return;
     };
@@ -385,14 +410,9 @@ fn dump_response(kind: u32, frames: u32, ir_floats: u32, ir: &[f32]) {
     let dir = std::path::PathBuf::from(dir);
     let _ = std::fs::create_dir_all(&dir);
     let bytes: Vec<u8> = ir.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let wrote = std::fs::write(dir.join(format!("{n:02}-{kind}.ir")), &bytes).and_then(|()| {
-        std::fs::write(
-            dir.join(format!("{n:02}-{kind}.txt")),
-            format!("kind {kind}\nframes {frames}\nir_floats {ir_floats}\n"),
-        )
-    });
-    if let Err(e) = wrote {
-        tracing::info!(dir = %dir.display(), %e, "audio DSP impulse response not dumped");
+    let path = dir.join(format!("{n:02}-{kind}-{ir_floats}.ir"));
+    if let Err(e) = std::fs::write(&path, &bytes) {
+        tracing::info!(path = %path.display(), %e, "audio DSP impulse response not dumped");
     }
 }
 
@@ -443,19 +463,38 @@ mod tests {
         assert!(passes(2));
     }
 
-    /// A room's response in time order falls from its first block on; the
-    /// hardware's layout starts every block with its lowest frequencies, so
-    /// its blocks' means stay alike.
+    /// A deterministic value in [0, 1) for a test: no random generator, so a
+    /// failure is always the same failure.
+    fn noise(mut x: u32) -> f32 {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^= x >> 16;
+        (x >> 8) as f32 / 16_777_216.0
+    }
+
+    /// A response in time order has neighbours that are close; frequencies
+    /// side by side do not. The step between neighbours is what tells the two
+    /// layouts apart, so its meaning is pinned here rather than assumed.
     #[test]
-    fn a_room_response_falls_from_its_first_block_on() {
-        let falling: Vec<f32> = (0..4 * PARTITION).map(|i| 1.0 / (i + 1) as f32).collect();
-        let (_, max, _, blocks) = profile(&falling);
-        assert!(max > 0.9);
-        assert!(blocks[0] > blocks[1] && blocks[1] > blocks[2] && blocks[2] > blocks[3]);
-        let spectrum: Vec<f32> = (0..4 * PARTITION).map(|i| 1.0 + (i % 64) as f32 / 64.0).collect();
-        let (_, _, _, blocks) = profile(&spectrum);
-        assert!(blocks.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01));
-        assert_eq!(profile(&[]), ([0.0; 8], 0.0, 0.0, [0.0; 4]));
+    fn a_response_in_time_order_is_smoother_than_frequencies_side_by_side() {
+        let timed: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                (t * 880.0).sin() * (-t * 8.0).exp()
+            })
+            .collect();
+        let shape = profile(&timed);
+        assert!(shape.step < 0.2, "time order: step {}", shape.step);
+        assert!(shape.max > 0.5);
+        let mixed: Vec<f32> = (0..4096).map(|i| noise(i as u32) * 2.0 - 1.0).collect();
+        let shape = profile(&mixed);
+        assert!(shape.step > 0.5, "unrelated neighbours: step {}", shape.step);
+        assert_ne!(fingerprint(&timed), fingerprint(&mixed));
+        assert_eq!(profile(&[]).mean, 0.0);
+        assert_eq!(profile(&[1.0]).step, 0.0);
+        assert_eq!(fingerprint(&[]), 0xcbf2_9ce4_8422_2325);
     }
 
     #[test]

@@ -1176,6 +1176,14 @@ mod tests {
         assert!(ring[0x200..].iter().all(|&b| b == 0x55));
     }
 
+    /// Writes bits MSB first, as a packet's header and frames have them.
+    fn put_bits(data: &mut [u8], at: usize, value: u32, width: usize) {
+        for i in 0..width {
+            let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+            data[p / 8] = (data[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+        }
+    }
+
     /// A read position the title sought to that is inside a frame (the
     /// hardware's own pointer must be a frame start) resumes at the next one:
     /// the voice used to produce nothing at all, its whole input lost.
@@ -1187,9 +1195,29 @@ mod tests {
         assert_eq!(xma::frame_at_or_after(&data, 32), Some(32));
         assert_eq!(xma::frame_at_or_after(&data, 32 + 1), Some(32 + 31));
         assert_eq!(xma::frame_at_or_after(&data, 32 + 31), Some(32 + 31));
-        // Past the packet's last frame (its third), and no packet at all.
-        assert_eq!(xma::frame_at_or_after(&data, 32 + 3 * 31), None);
+        assert_eq!(xma::frame_at_or_after(&data, 32 + 62), Some(32 + 62));
+        // After the packet's third frame: the next packet's first, not none.
+        assert_eq!(
+            xma::frame_at_or_after(&data, 32 + 3 * 31),
+            Some(xma::PACKET_BYTES * 8 + 32)
+        );
         assert_eq!(xma::frame_at_or_after(&data[..0], 0), None);
+    }
+
+    /// A frame that crosses into the next packet's header: the next frame
+    /// starts after the frame's bits *and* that header, which is the bit the
+    /// hand-rolled `start + bits` got wrong.
+    #[test]
+    fn xma_frame_crossing_a_packet_resumes_after_its_header() {
+        const BITS: usize = 16_400;
+        let mut data = vec![0u8; 2 * xma::PACKET_BYTES];
+        // One frame in each packet; packet 0's is longer than its payload.
+        put_bits(&mut data, 0, 1 << 26, 32);
+        put_bits(&mut data, 32, BITS as u32, 15);
+        put_bits(&mut data, xma::PACKET_BYTES * 8, 1 << 26, 32);
+        let next = 32 + BITS + 32;
+        assert_eq!(xma::frame_at_or_after(&data, 100), Some(next));
+        assert_ne!(next, 32 + BITS, "the header between the packets counts");
     }
 
     #[test]
