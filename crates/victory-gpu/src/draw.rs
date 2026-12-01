@@ -4616,11 +4616,21 @@ impl State {
             }
             return false;
         }
-        // Once a run: which image the hold caps, so a wrong place in the
-        // table (the two reflection passes write at different ones) is named
-        // instead of silently capping another picture.
+        // Once a run for each role: which image the hold caps, so a wrong
+        // place in the table (the two reflection passes write at different
+        // ones) is named instead of silently capping another picture.
         if matches!(role, Role::Reflect | Role::ReflectScreen) {
-            once!(?role, format = of.Format.0, width = of.Width, height = of.Height, "the reflection hold's image");
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let bit = 1u32 << if role == Role::Reflect { 0 } else { 1 };
+            if SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                tracing::info!(
+                    ?role,
+                    format = of.Format.0,
+                    width = of.Width,
+                    height = of.Height,
+                    "the reflection hold's image"
+                );
+            }
         }
         let ran = crate::ambient::after(list, role, &Views {
             image,

@@ -79,7 +79,8 @@ pub(crate) enum Role {
     /// quarter of the resolve's pixels. It is a separate role from [`Reflect`]
     /// because its image is at another place of the table: holding both at
     /// one place (as one role did) caps the same image twice and leaves the
-    /// other - the one the floors read - uncapped.
+    /// other image uncapped. Which of the two a surface samples is a
+    /// question for a run's picture, not for this comment.
     ReflectScreen,
 }
 
