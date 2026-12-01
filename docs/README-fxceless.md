@@ -201,7 +201,7 @@ What each part does today and what it still needs:
 | Network | Offline by design: the title cannot reach the network | – |
 | Files and streaming | Archives and streamed data read, zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
 | Input | XInput pads, native GameInput keyboard/mouse, keyboard stand-in pad | Reading callbacks, trigger rumble |
-| Audio | Menu, video and loading sound; XMA voices and Opus streams decode; a DSP transform stream is passed through dry | Reverb is silent (convolution); Opus results unverified against the title |
+| Audio | Menu, video and loading sound; XMA voices and Opus streams decode (a voice whose read position is inside a frame resumes at the next), a DSP transform stream is passed through dry, a convolution stream's response is named in the log and can be dumped, and `VICTORY_DSP_DRY=1` passes a convolution through too | Reverb is silent (convolution) unless the switch is on; Opus results unverified against the title |
 | GPU: menus | Draws, compute and presentation on host D3D12; only changed title memory is copied | Frame pacing drifts on one screen in release builds |
 | GPU: world | The scene is drawn and presented: mesh pipelines, indirect execution, views the shaders pick from the heap themselves, title memory read by address (ray-tracing structures), depth written from compute, pipelines pre-built or made by worker threads and kept on disk | Lighting (surfaces are unlit) and some missing geometry; frames take 1-2 s; draws of untranslated shaders are dropped; real queries, depth bounds, HDR and scaling are missing |
 | Shaders | Console GPU code recompiled to DXIL, ahead of time (`translate --cache`) or at first use, cached on disk. Menus: all. World: mesh 8,765 of 8,765, vertex/pixel 12,550 of 12,592, compute 2,579 of 2,637 | Merged geometry stages (195 programs) and about 100 others; fused multiply-adds follow the host GPU; some compute programs need a GPU with 64-lane waves |
@@ -333,6 +333,8 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
+| `VICTORY_DSP_IR_DUMP=<dir>` | saves each audio DSP convolution stream's impulse response (`<n>-<kind>.ir`, f32 little-endian) with its size (`<n>-<kind>.txt`); the log names each response's shape once either way |
+| `VICTORY_DSP_DRY=1` | a DSP convolution stream passes its input through with the command's gains instead of silencing it: a feature routed through one (a phone call's voice, say) is heard unfiltered, where silence would lose it |
 
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.

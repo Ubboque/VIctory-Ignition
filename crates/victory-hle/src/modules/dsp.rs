@@ -11,7 +11,19 @@
 //!
 //! A convolution stream's impulse response is in the hardware's own
 //! partitioned frequency-domain layout, which is not known, so its output is
-//! silence (reverb returns are dry).
+//! silence (reverb returns are dry). Silence loses a feature routed through
+//! one altogether (a phone call's voice, say), so `VICTORY_DSP_DRY=1` passes
+//! the input through with the command's gains instead: audible, unfiltered.
+//!
+//! Each response's shape is named in the log once, when a stream of its size
+//! is activated: its first eight values, its largest and mean magnitude, and
+//! the mean magnitude of each of its first four blocks of 2,048 floats. A
+//! room's response in time order falls from its first block on; the
+//! hardware's layout starts every partition of 2,048 floats with its lowest
+//! frequencies, the loudest of a room's spectrum too, so its blocks' means
+//! stay alike. `VICTORY_DSP_IR_DUMP=<dir>` writes each response out whole
+//! (`<n>-<kind>.ir`, f32 little-endian), to settle the layout on one
+//! session's own data.
 //!
 //! A stream of any other kind is a block transform: the title hands it an
 //! input block and reads an output one. Its exact math is not documented
@@ -38,6 +50,9 @@ const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
+/// Floats in a block of the hardware's partitioned layout: a 1,024-frame
+/// block's 512 frequencies, twice each.
+const PARTITION: usize = 2048;
 
 pub struct Dsp {
     max_streams: u32,
@@ -158,6 +173,8 @@ pub extern "system" fn XDspActivate(
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     // (packed: copied out before it reaches a record)
     let ir_floats = desc.ir_floats;
+    // Before the stream is made: the title's response, `ir_floats` floats.
+    note_response(kind, frames, ir_floats, desc.ir);
     // The first activation of each kind at info: a feature that sounds silent can
     // be checked against whether its stream reached us at all, in a release log.
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -220,7 +237,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: a convolution's output is silence, a block
+/// Completes the command at once: a convolution's output is silence (its
+/// input with the command's gains with `VICTORY_DSP_DRY=1`), a block
 /// transform's is its input with the command's gains.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
@@ -237,7 +255,7 @@ pub extern "system" fn XDspSubmitCommand(
         if command.input.is_null() {
             // SAFETY: the title's output buffer holds one block of the stream.
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
-        } else if stream.kind == CONVOLUTION {
+        } else if !passes(stream.kind) {
             // The partitioned frequency-domain impulse response is not known.
             // SAFETY: as above.
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -269,6 +287,113 @@ pub extern "system" fn XDspSubmitCommand(
         unsafe { ticket.write(next) };
     }
     S_OK
+}
+
+/// Whether a command on a stream of `kind` passes its input through with the
+/// command's gains: a block transform's always, a convolution's only with
+/// `VICTORY_DSP_DRY=1`.
+///
+/// The response's partitioned frequency-domain layout is not known here, so a
+/// convolution's output is silence by default: right for a reverb send,
+/// whose return is mixed beside the dry signal, and wrong for a feature that
+/// is routed through the stream alone (a phone call's voice, say), which the
+/// switch makes audible instead, unfiltered.
+fn passes(kind: u32) -> bool {
+    kind != CONVOLUTION || dry()
+}
+
+/// `VICTORY_DSP_DRY=1`: convolution streams pass their input through (off
+/// by default: silence, as before).
+fn dry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_DRY").is_some_and(|v| v != "0"))
+}
+
+/// An impulse response's shape: its first eight values, its largest and mean
+/// magnitude, and the mean magnitude of each of its first four blocks of
+/// [`PARTITION`] floats.
+fn profile(ir: &[f32]) -> ([f32; 8], f32, f32, [f32; 4]) {
+    let first = std::array::from_fn(|i| ir.get(i).copied().unwrap_or(0.0));
+    let max = ir.iter().fold(0.0, |m: f32, &v| m.max(v.abs()));
+    let mean = if ir.is_empty() {
+        0.0
+    } else {
+        ir.iter().map(|v| v.abs()).sum::<f32>() / ir.len() as f32
+    };
+    let blocks = std::array::from_fn(|b| {
+        let block = &ir[(b * PARTITION).min(ir.len())..((b + 1) * PARTITION).min(ir.len())];
+        if block.is_empty() {
+            0.0
+        } else {
+            block.iter().map(|v| v.abs()).sum::<f32>() / block.len() as f32
+        }
+    });
+    (first, max, mean, blocks)
+}
+
+/// Names a response's shape in the log, once for each size: a room's
+/// response in time order and the hardware's partitioned layout can be told
+/// apart by it (see the module's comment).
+fn note_response(kind: u32, frames: u32, ir_floats: u32, ir: *const f32) {
+    // The longest response a connection allows: `ir_seconds` of 0x80 at the
+    // fastest rate is under a million floats, and a title that named more
+    // than this has lied about its buffer, which is not read past.
+    const MOST: u32 = 4 << 20;
+    if kind != CONVOLUTION || ir.is_null() || ir_floats == 0 {
+        return;
+    }
+    if ir_floats > MOST {
+        tracing::info!(ir_floats, "audio DSP impulse response not read: longer than any response");
+        return;
+    }
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&ir_floats) {
+            return;
+        }
+        seen.push(ir_floats);
+    }
+    // SAFETY: the title's response, `ir_floats` floats long as its
+    // description says, read while its stream is activated.
+    let ir = unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) };
+    let (first, max, mean, blocks) = profile(ir);
+    tracing::info!(
+        kind,
+        frames,
+        ir_floats,
+        first = ?first,
+        max,
+        mean,
+        blocks = ?blocks,
+        "audio DSP impulse response"
+    );
+    #[cfg(feature = "diagnostics")]
+    dump_response(kind, frames, ir_floats, ir);
+}
+
+/// `VICTORY_DSP_IR_DUMP=<dir>`: writes each response out whole
+/// (`<n>-<kind>.ir`: f32, little-endian) and what describes it
+/// (`<n>-<kind>.txt`), to try its layout on the session's own data.
+#[cfg(feature = "diagnostics")]
+fn dump_response(kind: u32, frames: u32, ir_floats: u32, ir: &[f32]) {
+    let Some(dir) = std::env::var_os("VICTORY_DSP_IR_DUMP") else {
+        return;
+    };
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let bytes: Vec<u8> = ir.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let wrote = std::fs::write(dir.join(format!("{n:02}-{kind}.ir")), &bytes).and_then(|()| {
+        std::fs::write(
+            dir.join(format!("{n:02}-{kind}.txt")),
+            format!("kind {kind}\nframes {frames}\nir_floats {ir_floats}\n"),
+        )
+    });
+    if let Err(e) = wrote {
+        tracing::info!(dir = %dir.display(), %e, "audio DSP impulse response not dumped");
+    }
 }
 
 /// The first transform command of each stream kind is named in the log: a
@@ -305,6 +430,33 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A convolution is silent by default (a reverb send), and a block
+    /// transform passes its input through.
+    #[test]
+    fn a_convolution_is_silent_unless_it_is_to_pass_through() {
+        // A test must not set the switch for the whole process: other tests
+        // here run at the same time.
+        if std::env::var_os("VICTORY_DSP_DRY").is_none_or(|v| v == "0") {
+            assert!(!passes(CONVOLUTION));
+        }
+        assert!(passes(2));
+    }
+
+    /// A room's response in time order falls from its first block on; the
+    /// hardware's layout starts every block with its lowest frequencies, so
+    /// its blocks' means stay alike.
+    #[test]
+    fn a_room_response_falls_from_its_first_block_on() {
+        let falling: Vec<f32> = (0..4 * PARTITION).map(|i| 1.0 / (i + 1) as f32).collect();
+        let (_, max, _, blocks) = profile(&falling);
+        assert!(max > 0.9);
+        assert!(blocks[0] > blocks[1] && blocks[1] > blocks[2] && blocks[2] > blocks[3]);
+        let spectrum: Vec<f32> = (0..4 * PARTITION).map(|i| 1.0 + (i % 64) as f32 / 64.0).collect();
+        let (_, _, _, blocks) = profile(&spectrum);
+        assert!(blocks.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01));
+        assert_eq!(profile(&[]), ([0.0; 8], 0.0, 0.0, [0.0; 4]));
+    }
 
     #[test]
     fn convolution_stream_as_the_title_drives_it() {

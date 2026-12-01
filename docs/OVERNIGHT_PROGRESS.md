@@ -111,13 +111,26 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
   at 48 kHz). That is the path that still outputs silence, so the transform pass-through is not the one to
   judge the phone by. The same session loaded a coprocessor flowgraph (`first coprocessor command of this kind
   command=1`, 18:19:02), the other silent path (`audio.rs`).
-- **Next:** dump the 40,960-float response (a `VICTORY_DSP_IR_DUMP` still to be added) to settle whether it is
-  time domain — then a bounded convolution for mono 1024-frame blocks is implementable — or the hardware's
-  frequency-domain layout; and note whether a call adds a DSP activation or a new flowgraph.
+- **The response's shape is named in the log, and can be dumped.** At each distinct size the first activation
+  prints `audio DSP impulse response` with the response's first eight values, its largest and mean magnitude, and
+  the mean magnitude of each of its first four 2,048-float blocks: a room's response in time order falls from its
+  first block on, while the hardware's layout starts every block with its lowest frequencies, which are the
+  loudest of a room's spectrum too, so its blocks' means stay alike. A time-ordered response makes a bounded
+  convolution for mono 1,024-frame blocks implementable; the layout one does not. `VICTORY_DSP_IR_DUMP=<dir>`
+  writes the response out whole (`<n>-<kind>.ir`, f32) when the log's summary is not enough.
+- **A convolution can be heard without the layout.** `VICTORY_DSP_DRY=1` passes the command's input through with
+  its gains, as a block transform already does, so a feature routed through a convolution stream (a call's voice,
+  say) is heard unfiltered instead of not at all. Off by default: silence is right for a reverb send, whose
+  return is mixed beside the dry signal, so the switch is the one-launch test for a call, not a new default.
+- **An XMA voice no longer loses its whole input to a read position that is not a frame start.** The title can
+  seek to a bit inside a frame (the hardware's own pointer is always a frame start); the decoder now resumes at
+  the next frame (`xma::frame_at_or_after`) instead of producing nothing — the exact `XMA voice produced
+  nothing` signature logged at 19:19:19 and 19:48:30 (`frames=0` with a non-zero `read_bit`).
 - XMA voices that produced nothing are now named at info (first 8 a run) with input packets, valid inputs, read
   bit and error (`XMA voice produced nothing`), so a silent call in a real session can be traced to its stream.
-- Tests: `cargo test --release --locked -p victory-hle --lib` 173 passed, 2 ignored, exit 0 (the DSP test now
-  covers the transform pass-through and a command with no input); release build of `victory` exit 0.
+- Tests: `cargo test --release --locked -p victory-hle --lib --features diagnostics` 177 passed, 2 ignored,
+  exit 0 (the DSP tests cover the transform pass-through, a command with no input, the dry switch and the
+  response's shape; the XMA tests cover the resume at a frame after a seek inside one and the ring's ends).
 - **Not verified in the title:** no run has rung a contact. If a call is still silent, the two new log lines say
   whether its stream reached us and stayed empty; SHAPE's flowgraph mixing (`audio.rs`) remains unemulated and
   is the next suspect after the DSP.

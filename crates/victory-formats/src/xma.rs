@@ -150,6 +150,30 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     })
 }
 
+/// The first frame at or after bit `at` of `data` (a buffer of whole packets
+/// of one stream), for a read position the title sought to that is not a
+/// frame start: the hardware's own read pointer must be one, so it resumes at
+/// the next. `None` when no frame begins at or after `at` in its packet.
+pub fn frame_at_or_after(data: &[u8], at: usize) -> Option<usize> {
+    let index = at / PACKET_BITS;
+    let header = packet(data, index)?;
+    let mut start = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+    for _ in 0..header.frames {
+        if start >= at {
+            return Some(start);
+        }
+        let mut cursor = Cursor { data, pos: start };
+        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        // The same rule as `read_frame`: a length that does not cover its
+        // own field is not a frame.
+        if bits <= LENGTH_BITS as usize {
+            return None;
+        }
+        start += bits;
+    }
+    None
+}
+
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
 /// packet is padding.

@@ -649,7 +649,12 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    // A read position the title sought to need not be a frame start: the
+    // hardware's own pointer must be one, so the voice resumes at the next
+    // frame rather than losing its whole input (it used to produce nothing).
+    let Some(frame) = xma::read_frame(data, at)
+        .or_else(|| xma::frame_at_or_after(data, at).and_then(|start| xma::read_frame(data, start)))
+    else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -1169,6 +1174,22 @@ mod tests {
         assert_eq!((write, writable), (2, 0));
         assert!(ring[..0x200].iter().all(|&b| b == 0));
         assert!(ring[0x200..].iter().all(|&b| b == 0x55));
+    }
+
+    /// A read position the title sought to that is inside a frame (the
+    /// hardware's own pointer must be a frame start) resumes at the next one:
+    /// the voice used to produce nothing at all, its whole input lost.
+    #[test]
+    fn xma_read_position_inside_a_frame_resumes_at_the_next() {
+        let data = silent_stream();
+        // Packet 0's first frame starts at bit 32; each is 31 bits long here.
+        assert_eq!(xma::frame_at_or_after(&data, 0), Some(32));
+        assert_eq!(xma::frame_at_or_after(&data, 32), Some(32));
+        assert_eq!(xma::frame_at_or_after(&data, 32 + 1), Some(32 + 31));
+        assert_eq!(xma::frame_at_or_after(&data, 32 + 31), Some(32 + 31));
+        // Past the packet's last frame (its third), and no packet at all.
+        assert_eq!(xma::frame_at_or_after(&data, 32 + 3 * 31), None);
+        assert_eq!(xma::frame_at_or_after(&data[..0], 0), None);
     }
 
     #[test]
