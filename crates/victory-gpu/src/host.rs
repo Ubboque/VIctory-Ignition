@@ -8965,15 +8965,15 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
-            // A copy done on the card still changes title memory. It used to
-            // skip this place entirely, leaving `ahead` set across a write; a
-            // later refresh inside that span could then be skipped.
-            if matches!(step, Step::Copy(..)) && taken(i) {
-                batch.fill();
-                batch.title_written();
-                continue;
-            }
-            if matches!(step, Step::Fill(..)) && taken(i) {
+            if taken(i) {
+                // A copy done on the card still changes title memory. It used
+                // to skip this place entirely, leaving `ahead` set across a
+                // write; a later refresh inside that span could then be
+                // skipped. A taken fill writes no title memory.
+                if matches!(step, Step::Copy(..)) {
+                    batch.fill();
+                    batch.title_written();
+                }
                 continue;
             }
             let (started, copied) = match step {
