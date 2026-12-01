@@ -60,8 +60,8 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
   - 512 MB BAR + 256 KiB windows: shared **4.07 GB**, committed 19.0 GB, 10.7 fps. Rejected; smaller mapped windows push more traffic into shared/driver allocations.
   - **2,048 MB BAR + 512 KiB windows: shared 1,964 MB, committed 17.4 GB, 14.9 fps, p50 67.0 ms, 2,160 MB free** after removing a duplicate instance. This is the first configuration to meet the <2 GB shared target; kept.
 - Two `victory run` instances were accidentally live for part of the window-scene sample because the earlier launch was duplicated. They shared GPU and host memory and made the first numbers pessimistic. The menu instance (11 draws, 30 fps) was killed; the interactive instance (3,858-4,469 draws, 12-15 fps) is the retained sample.
-- Uncontended steady window scene (2,048 MB BAR): submit 56.3 ms, refresh 19.2 ms in 40 flushes of 5,104 spans (4,386 known clean), card copies 14.0 ms, planning 5.1 ms, copyback 12.1 ms, heap pass 7.4 ms, 14.9 fps, p50 67.0, p95 88.2, p99 97.1, p99.9 103.0 (no multi-second stall in this window).
-- The remaining CPU wall is **list translation**: 39,213 calls/frame, 316.9 ms across six `victory-list` workers, 205 lists and 321 chunks; 22 submissions/frame. Ten translation workers were tried and were worse (13.2 fps, 170 MB free) from CPU contention; reverted to six.
+- Uncontended steady window scene (2,048 MB BAR, log `victory-nvidia-20261201-054348.log`): submit 53.8-56.9 ms, refresh 19.2 ms in 40 flushes of 5,104 spans (4,386 known clean), card copies 14.0 ms, planning 5.1 ms, copyback 12.1 ms, heap pass 7.4 ms, 14.9 fps, p50 67.0, p95 88.2, p99 97.1, p99.9 103.0. The window's worst frame was 109.6 ms; there was no multi-second stall, but it was not a sub-103 ms window.
+- List translation looked like the remaining CPU wall: 39,213 calls/frame and 316.9 ms across six `victory-list` workers in the 04:43 log (205 lists, 321 chunks, 22 submissions/frame); the 05:53 sample counted 34,976-35,042 calls/frame. Ten translation workers were tried and were worse (13.2 fps, 170 MB free) from CPU contention; reverted to six. The 15:55 audit showed this attribution was premature: in the 05:53 sample the buffer sweep's `choose slots` alone took 104 ms in 2 calls (see below), more than any single list cost, so translation is a candidate wall, not a proven one.
 - `VICTORY_JOIN_PARTS=16` and `VICTORY_LAND_THREADS=6` showed no reproducible win over 8 parts / 3 landing threads; both reverted. Floating the landing threads added contention rather than shortening copyback.
 - Native 30 fps is reached in the title/menu path (11 draws, 30.0 fps, p99.9 34.1 ms) and in the 457-draw dream scene (28.9 fps, p50 33.7 ms, p95 47.9 ms). The 3,858-4,469-draw window cinematic remains 12-15 fps; no movement/mouse input is mapped by the HLE keyboard path, so the interactive world could not be reached in these runs.
 - First-load/transition stalls remain: one 3.1-5.7 s frame while shader pipelines compiled (`compiling 441`, `pipe_wait 89.7 ms`, deferred reclaim 233 ms). Once compilation drained, the window scene had no >103 ms frame.
@@ -77,9 +77,23 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 - Best uncontended sample (window cinematic): 14.9 fps, p50 67.0 ms, p95 88.2, p99 97.1, p99.9 103.0; submit 56.3 ms, refresh 19.2 ms, card copies 14.0 ms, copyback 12.1 ms, heap 7.4 ms; committed 17.4 GB, shared GPU 1,964 MB, free 2,160 MB.
 - Menu path 30.0 fps with p99.9 34.1 ms; dream scene 28.9 fps, p95 47.9 ms. The 3.8-4.5k-draw cinematic remains 12-15 fps, gated by list translation and card-copy/refresh work.
 
+## Audit pass 1 (2026-12-01 15:55) and the heap-sweep backlog fix
+
+- The audit found the real cause of the 05:53 `heap sweep choose slots` blow-up: `BufferSweep.pending` was a plain `Vec<u32>`. Every pass took 512 from the front with `drain` (an O(n) memmove), then `cap_full_pass` spliced the changed overflow (~5-13k slots) back onto the front. `choose slots` climbed 11 -> 74 ms a call and reached **104 ms in 2 calls** in the 05:53 log (frame 8744: `buffer-view heap pass 108 ms in 2 calls`); the lowest indices were re-chosen every pass while high indices were never reached, and the round pass was blocked for as long as the queue was non-empty.
+- Fixed in `draw.rs`:
+  - `HeapPending`: queue with a read cursor plus one bit per waiting slot. Insert is idempotent, take costs the slice rather than the queue, and the cursor compacts only after 4,096 taken entries.
+  - Two queues, each capped at 65,536 slots: the rest of a split full pass, and the slots the title wrote. At the cap the newest wait is refused, not the oldest dropped, so a queued slot is always reached; the round pass covers whatever is refused.
+  - `sweep_slots` chooses the round's part (or a split full pass) **independently of the backlog**, so every slot is looked at within `VICTORY_HEAP_ROUND` passes even under a changed storm. This removes the starvation of high-index slots.
+  - Per pass: the round's part (bounded by slots/round) + 512 of the full-pass rest + 512 changed, instead of an unbounded merged list.
+- New tests (`draw::heap_pass_tests`, 5/5): dedup, bounded backlog under 10,000 changed slots/pass for 1,000 passes, and a simulation of two rounds over 80,000 slots with a 10,000-slot/pass storm asserting every slot is looked at and a pass stays <=2,400 slots.
+- Full suite at this commit: **555 passed, 0 failed, 39 ignored**, exit 0 (`target/cp46-tests.log`); release build of `victory` exit 0 (`target/cp46-build.log`).
+- Not yet measured in the title: the fix is unit-tested and compiles, but no game run has been made since it landed, so no FPS/p99.9 change is claimed yet. Expected effect: the ~100 ms `choose slots` cost and its growing memory disappear; whether list translation then dominates is an open question.
+- Report corrections from the audit: the window's worst frame was 109.6 ms (not <=103); the 39,213 calls/frame figure belongs to the 04:43 log (05:53: 34,976-35,042); submit is 53.8-56.9 ms in that sample. The tag `cp45-memory-budget` predates the test fix and is not green on its own; `cp46-bounded-heap-queue` is the green handover point.
+
 ## Open questions / risks
 
-- ~~Full test suite never completed within the command window~~ — resolved above: 553 pass, exit 0.
+- ~~Full test suite never completed within the command window~~ — resolved: 553 passed at `ada73f00`, 555 passed at the `cp46` commit, exit 0.
+- The heap queue's runtime effect is unmeasured; the first run on the new build should compare `heap sweep choose slots` (was 11-74 ms/call) and p99.9 in the same window scene.
 - Worker-pool reentrancy: guarded against `victory-wide-*` re-entry; audit found no current violating call path.
 - Slicing every full pass can leave stale buffer-view descriptors across the pending frames; first-pass slicing already accepted this, but visual/artifact checks are needed.
 - `Step::Placed` only clears `Batch::ahead` when `free`; the taken `Step::Copy` case is now handled, but a card-copy test with `VICTORY_CARD_STEPS=2 VICTORY_RELAY=2` is still needed.

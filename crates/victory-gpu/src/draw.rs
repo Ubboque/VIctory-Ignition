@@ -715,22 +715,135 @@ const HEAP_ROUND: u64 = 16;
 /// their slice runs, so no descriptor is freed or left dangling.
 const HEAP_PASS_SLICE: usize = 512;
 
-/// Takes one slice of `fresh` for this frame and leaves the rest pending.
-fn split_full_pass(mut fresh: Vec<u32>, pending: &mut Vec<u32>, slice: usize) -> Vec<u32> {
+/// Most slots a changed backlog holds. 65,536 slots are 256 KiB of indices
+/// and 8 KiB of bits, and drain within 128 passes at [`HEAP_CHANGED_SLICE`].
+/// A title that marks more than that every pass is covered by the round
+/// pass, which no backlog can now starve.
+const HEAP_PENDING_MAX: usize = 1 << 16;
+
+/// Slots one pass takes from the rest of an unfinished full pass.
+const HEAP_PENDING_SLICE: usize = HEAP_PASS_SLICE;
+
+/// Slots one pass takes from the slots the title wrote.
+const HEAP_CHANGED_SLICE: usize = HEAP_PASS_SLICE;
+
+/// Slots still to look at: a queue with a read cursor and a bit per slot, so
+/// a slot already waiting is not queued twice and taking the next slice
+/// costs the slice, not the queue.
+///
+/// A plain queue of the slots the title wrote grew without bound and was
+/// spliced to the front of every pass: in the 05:43-05:53 run `choose slots`
+/// rose from 11 ms to 74 ms a call, all of it draining and moving that
+/// backlog, while the lowest indices were chosen again and again.
+struct HeapPending {
+    slots: Vec<u32>,
+    /// The first slot not taken yet.
+    head: usize,
+    /// Bit `slot` is set while `slot` waits in `slots`.
+    waiting: Vec<u64>,
+}
+
+impl Default for HeapPending {
+    fn default() -> Self {
+        Self { slots: Vec::new(), head: 0, waiting: Vec::new() }
+    }
+}
+
+impl HeapPending {
+    fn is_empty(&self) -> bool {
+        self.head >= self.slots.len()
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len() - self.head
+    }
+
+    fn word(slot: u32) -> (usize, u64) {
+        (slot as usize / 64, 1u64 << (slot as usize % 64))
+    }
+
+    /// Queues a slot unless it is already waiting. At the cap the newest
+    /// wait is refused rather than dropping an older one: the round pass
+    /// looks at every slot anyway, so a refused slot is not lost, while a
+    /// dropped oldest slot would be.
+    fn push(&mut self, slot: u32) {
+        let (word, bit) = Self::word(slot);
+        if self.waiting.len() <= word {
+            self.waiting.resize(word + 1, 0);
+        }
+        if self.waiting[word] & bit != 0 || self.len() >= HEAP_PENDING_MAX {
+            return;
+        }
+        self.waiting[word] |= bit;
+        self.slots.push(slot);
+    }
+
+    fn extend(&mut self, slots: impl IntoIterator<Item = u32>) {
+        for slot in slots {
+            self.push(slot);
+        }
+    }
+
+    /// The next `most` slots, oldest first; they leave the queue.
+    fn take(&mut self, most: usize) -> Vec<u32> {
+        let take = most.min(self.len());
+        let end = self.head + take;
+        let taken = self.slots[self.head..end].to_vec();
+        for &slot in &taken {
+            let (word, bit) = Self::word(slot);
+            self.waiting[word] &= !bit;
+        }
+        self.head = end;
+        if self.is_empty() {
+            self.slots.clear();
+            self.head = 0;
+        } else if self.head >= 4096 && self.head * 2 >= self.slots.len() {
+            let head = self.head;
+            self.slots.drain(..head);
+            self.head = 0;
+        }
+        taken
+    }
+}
+
+/// Takes one slice of `fresh` for this pass and leaves the rest waiting.
+fn split_full_pass(mut fresh: Vec<u32>, pending: &mut HeapPending, slice: usize) -> Vec<u32> {
     if fresh.len() > slice {
-        *pending = fresh.split_off(slice);
+        pending.extend(fresh.split_off(slice));
     }
     fresh
 }
 
-/// Keeps one pass to `slice` slots, putting the overflow at the front of the
-/// next pass. `changed` slots are joined before this: a title frame can mark
-/// thousands, and without the cap they would recreate the multi-second pass
-/// the slice exists to prevent.
-fn cap_full_pass(slots: &mut Vec<u32>, pending: &mut Vec<u32>, slice: usize) {
-    if slots.len() > slice {
-        let rest = slots.split_off(slice);
-        pending.splice(0..0, rest);
+/// What a pass looks at besides the slots the title wrote.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SweepChoice {
+    /// A full pass, split over the passes that follow.
+    Full,
+    /// This part of the round's slots.
+    Part(u32, u32),
+    /// None of the title's slots this pass.
+    None,
+}
+
+/// Which of the title's slots a pass looks at: a full pass when none is
+/// being split and one is due, else this pass's part of the round. It does
+/// not depend on the changed backlog, so a backlog cannot stop the round
+/// from looking at every slot.
+fn sweep_slots(
+    passes: u64,
+    round: u64,
+    spread: bool,
+    pending_empty: bool,
+    all: impl FnOnce() -> Vec<u32>,
+    part_of: impl FnOnce(u32, u32) -> Vec<u32>,
+) -> (Vec<u32>, SweepChoice) {
+    if pending_empty && (passes == 0 || (passes % round == 0 && !spread)) {
+        (all(), SweepChoice::Full)
+    } else if spread {
+        let (n, parts) = ((passes % round) as u32, round as u32);
+        (part_of(n, parts), SweepChoice::Part(n, parts))
+    } else {
+        (Vec::new(), SweepChoice::None)
     }
 }
 
@@ -780,12 +893,20 @@ pub(crate) struct BufferSweep {
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     /// Slots of a full pass not looked at yet.
-    pending: Vec<u32>,
+    pending: HeapPending,
+    /// Slots the title wrote that no pass has looked at yet.
+    changed: HeapPending,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default(), pending: Vec::new() }
+        Self {
+            passes: 0,
+            ranges: HeapRanges::default(),
+            unwatched: Default::default(),
+            pending: HeapPending::default(),
+            changed: HeapPending::default(),
+        }
     }
 }
 
@@ -1316,41 +1437,54 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     crate::stalls::observe("heap sweep lock wait", "the buffer sweep", opened.elapsed());
     let picked = std::time::Instant::now();
-    let BufferSweep { passes, ranges, unwatched, pending } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, pending, changed: changed_waiting } = &mut *kept;
     let changed = host.buffer_changes();
     let changed_count = changed.len();
     let spread = heap_spread();
     let round = if spread { heap_round() } else { HEAP_ROUND };
-    let sliced = !pending.is_empty();
-    let all = !sliced && (*passes == 0 || (*passes % round == 0 && !spread));
-    let mut slots = if sliced {
-        // The rest of a full pass split over frames.
-        let take = HEAP_PASS_SLICE.min(pending.len());
-        pending.drain(..take).collect()
-    } else if all {
-        ranges.clear();
-        // Every full pass is split, not only the loading one: a new save's
-        // first gameplay pass was 41,318 slots in one 2.47 s call, and the
-        // presents behind it waited 5.36 s.
-        split_full_pass(host.buffer_slots(), pending, HEAP_PASS_SLICE)
-    } else if spread {
-        // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % round) as u32, round as u32);
-        ranges.forget_part(part, parts);
-        host.buffer_slots_of(part, parts)
-    } else {
-        Vec::new()
-    };
-    // A slot written while a full pass was being split must not wait for its
-    // pending slice: its old descriptor may be the one the title just changed.
-    slots.extend(changed);
+    // A full pass is split over the passes that follow; its rest waits in
+    // `pending`. The round's part is looked at whatever waits, so every slot
+    // is looked at within a round even while a full pass or a changed
+    // backlog drains.
+    let (mut slots, choice) = sweep_slots(
+        *passes,
+        round,
+        spread,
+        pending.is_empty(),
+        || host.buffer_slots(),
+        |n, parts| host.buffer_slots_of(n, parts),
+    );
+    match choice {
+        SweepChoice::Full => {
+            ranges.clear();
+            // Every full pass is split, not only the loading one: a new save's
+            // first gameplay pass was 41,318 slots in one 2.47 s call, and the
+            // presents behind it waited 5.36 s.
+            slots = split_full_pass(slots, pending, HEAP_PASS_SLICE);
+        }
+        SweepChoice::Part(n, parts) => ranges.forget_part(n, parts),
+        SweepChoice::None => {}
+    }
+    if !matches!(choice, SweepChoice::Full) {
+        slots.extend(pending.take(HEAP_PENDING_SLICE));
+    }
+    // The slots the title wrote wait in a queue of their own: a frame can
+    // mark thousands, more than a pass may look at, and queueing them to the
+    // front of the next pass every frame grew that queue without bound.
+    changed_waiting.extend(changed);
+    slots.extend(changed_waiting.take(HEAP_CHANGED_SLICE));
     slots.sort_unstable();
     slots.dedup();
-    cap_full_pass(&mut slots, pending, HEAP_PASS_SLICE);
     *passes += 1;
     crate::stalls::observe(
         "heap sweep choose slots",
-        &format!("{} slots, {} changed", slots.len(), changed_count),
+        &format!(
+            "{} slots, {} changed, {} waiting, {} of a pass left",
+            slots.len(),
+            changed_count,
+            changed_waiting.len(),
+            pending.len()
+        ),
         picked.elapsed(),
     );
     // Whether the device was there before the pass: a view that removes
@@ -1419,7 +1553,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         ranges.set(index, range);
     }
     if crate::picked::on() {
-        crate::picked::shown(unordered, all);
+        crate::picked::shown(unordered, matches!(choice, SweepChoice::Full));
     }
     crate::stalls::observe(
         "heap sweep look views",
@@ -6368,33 +6502,92 @@ mod heap_pass_tests {
     #[test]
     fn a_full_heap_pass_is_sliced_without_losing_a_slot() {
         let fresh: Vec<u32> = (0..10_000).collect();
-        let mut pending = Vec::new();
+        let mut pending = HeapPending::default();
         let mut seen = split_full_pass(fresh, &mut pending, HEAP_PASS_SLICE);
         assert_eq!(seen.len(), HEAP_PASS_SLICE);
         assert_eq!(seen, (0..HEAP_PASS_SLICE as u32).collect::<Vec<_>>());
         while !pending.is_empty() {
-            let take = HEAP_PASS_SLICE.min(pending.len());
-            seen.extend(pending.drain(..take));
+            seen.extend(pending.take(HEAP_PASS_SLICE));
         }
         assert_eq!(seen, (0..10_000).collect::<Vec<_>>());
     }
 
     #[test]
     fn a_small_full_pass_is_not_split() {
-        let mut pending = Vec::new();
+        let mut pending = HeapPending::default();
         let fresh = vec![7, 9, 11];
         assert_eq!(split_full_pass(fresh, &mut pending, HEAP_PASS_SLICE), [7, 9, 11]);
         assert!(pending.is_empty());
     }
 
     #[test]
-    fn changed_slots_do_not_make_a_pass_unbounded() {
-        let mut slots: Vec<u32> = (0..4_000).collect();
-        let mut pending = vec![9_000, 9_001];
-        cap_full_pass(&mut slots, &mut pending, 512);
-        assert_eq!(slots, (0..512).collect::<Vec<_>>());
-        assert_eq!(&pending[..2], &[512, 513]);
-        assert_eq!(pending.len(), 4_000 - 512 + 2);
+    fn a_slot_already_waiting_is_not_queued_twice() {
+        let mut pending = HeapPending::default();
+        pending.extend([4, 9, 4, 4]);
+        pending.push(9);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.take(10), [4, 9]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_changed_backlog_is_bounded_while_the_title_writes_more_than_a_pass_looks_at() {
+        let mut waiting = HeapPending::default();
+        let mut most = 0;
+        for pass in 0..1_000u32 {
+            waiting.extend((0..10_000u32).map(|i| (pass * 7 + i) % 20_000));
+            let taken = waiting.take(HEAP_CHANGED_SLICE);
+            most = most.max(waiting.len());
+            assert!(taken.len() <= HEAP_CHANGED_SLICE);
+            let mut sorted = taken.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), taken.len(), "a slot is looked at once a pass");
+        }
+        assert!(most <= HEAP_PENDING_MAX, "the backlog stays bounded: {most}");
+    }
+
+    fn part_of(slots: u32) -> impl Fn(u32, u32) -> Vec<u32> {
+        move |n, parts| {
+            let per = slots / parts;
+            (n * per..(n + 1) * per).collect()
+        }
+    }
+
+    #[test]
+    fn the_round_looks_at_every_slot_while_a_full_pass_drains() {
+        const SLOTS: u32 = 80_000;
+        let round = 64;
+        let mut pending = HeapPending::default();
+        let mut waiting = HeapPending::default();
+        let mut seen = vec![false; SLOTS as usize];
+        let mut most = 0;
+        for pass in 0..round * 2 {
+            let (mut slots, choice) = sweep_slots(
+                pass,
+                round,
+                true,
+                pending.is_empty(),
+                || (0..SLOTS).collect(),
+                part_of(SLOTS),
+            );
+            if matches!(choice, SweepChoice::Full) {
+                slots = split_full_pass(slots, &mut pending, HEAP_PASS_SLICE);
+            } else {
+                slots.extend(pending.take(HEAP_PENDING_SLICE));
+            }
+            // A title that marks ten thousand slots every pass.
+            waiting.extend((0..10_000u32).map(|i| (pass as u32 * 977 + i) % SLOTS));
+            slots.extend(waiting.take(HEAP_CHANGED_SLICE));
+            slots.sort_unstable();
+            slots.dedup();
+            most = most.max(slots.len());
+            for slot in slots {
+                seen[slot as usize] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "every slot looked at within two rounds");
+        assert!(most <= 2_400, "a pass stays bounded: {most} slots");
     }
 }
 
