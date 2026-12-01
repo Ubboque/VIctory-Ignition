@@ -112,13 +112,14 @@ best sample so the plan cannot pass on a lucky frame.
 | refresh updates | 12 ms | ≤ 8 ms | 4.0 |
 | **total** | | | **25.1 ms** against a 36.9 ms gap |
 
-That is **11.8 ms short**, so the plan's own rule says stop: 30 fps is not reachable by these
-levers as stated. The remaining question is the 42 MB itself: `VICTORY_SEND_CHANGED` is off, and
-the copy path writes 42 MB a frame into write-combined upload memory at 1.79 GB/s, then the
-shadow already holds the same bytes. If sending only changed ranges cuts the 42 MB, or a
-streaming-store copy takes 1.79 GB/s to ≥4 GB/s, or the shadow update and the upload become one
-pass, the gap can close. If not, 30 fps native is out of reach on this CPU and the honest next
-step is a lower target or a different upload architecture, not another lever.
+That is **11.8 ms short of 36.9 on paper**, so the copy gate (§6) has to pass before anything
+is built: 30 fps is not reachable by these levers as stated. The remaining question is the 42 MB
+itself: `VICTORY_SEND_CHANGED` is off, and the copy path writes 42 MB a frame into
+write-combined upload memory at 1.79 GB/s, then the shadow already holds the same bytes. If
+sending only changed ranges cuts the 42 MB, or a streaming-store copy takes 1.79 GB/s to ≥4 GB/s,
+or the shadow update and the upload become one pass, the gap can close. If not, 30 fps native
+is out of reach on this CPU and the honest next step is a lower target or a different upload
+architecture, not another lever.
 
 ## 5. The levers
 
@@ -151,7 +152,7 @@ merge pieces. Target 9.7 → ≤ 3 ms.
 - Title screen **30.0 fps, p99 33.6**.
 - The house scene is not a controlled sample: the player moved and the scene streamed, and over
   19:48–19:53 the frame line spans **p50 33.3–134.9**, copies **0.3–90.7 ms / 0.1–97.9 MB**,
-  reclaim **0.66–357.5 ms**. The title's own copies fell to **2.9–3.4 MB** (from 4.6).
+  reclaim **0.66–357.5 ms**. The title's own copies fell to **1.4–3.4 MB** (from 4.6).
 - So the copy switch is a **wash**, not a win and not a miss: some samples fall below the
   23.7 ms baseline and some far above. "Proven" is not a conclusion this sample supports.
 
@@ -168,8 +169,9 @@ attributed to them. Only then are they made defaults.
 ## 7. Order, checkpoints, rollback
 
 1. P0/P1 (done 2026-12-01: P1 failed — §2b).
-2. P2 controlled A/B (standing still, 60 s off then 60 s on, `VICTORY_SEND_CHANGED`); stop
-   only if the on-run's copies are not below the off-run's.
+2. P2 controlled A/B (standing still, three 60 s windows off, then three on,
+   `VICTORY_SEND_CHANGED`); stop only if every on-run's copies and p50 are below every
+   off-run's by a margin.
 3. L2 copies → tag `cp50-copy-batches`.
 4. L3 copyback → tag `cp51-land-async`.
 5. L4 lists only if the gate still misses → tag `cp52-list-offload`.
