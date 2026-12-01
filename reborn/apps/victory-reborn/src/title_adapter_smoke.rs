@@ -36,7 +36,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Guest-driven draw shader. Unlike the native colour-only scene shader, this
 /// samples the bound SRV so a guest texture-slot change is visible in readback.
-const GUEST_SHADER: &str = r#"
+pub(crate) const GUEST_SHADER: &str = r#"
 struct Input { float2 position : POSITION; float4 color : COLOR; };
 struct Varying { float4 position : SV_Position; float4 color : COLOR; };
 Varying vs_main(Input v) { Varying o; o.position = float4(v.position, 0, 1); o.color = v.color; return o; }

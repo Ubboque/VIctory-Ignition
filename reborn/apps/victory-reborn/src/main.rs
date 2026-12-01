@@ -2,6 +2,7 @@
 
 mod bench;
 mod execution_smoke;
+mod integrated_boot;
 mod loader_smoke;
 mod runtime_bridge;
 mod scene;
@@ -39,6 +40,13 @@ fn main() {
     if args.iter().any(|arg| arg == "--execution-smoke") {
         if let Err(error) = execution_smoke::run(&args) {
             eprintln!("execution_result=failed error={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--integrated-boot") {
+        if let Err(error) = integrated_boot::run(&args) {
+            eprintln!("cp40_boot_result=cp40_failed error={error}");
             std::process::exit(1);
         }
         return;

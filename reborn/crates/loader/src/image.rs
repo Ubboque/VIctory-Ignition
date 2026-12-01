@@ -69,6 +69,8 @@ pub struct LoadedImage {
     pub mapped_bytes: u64,
     next_stack_base: u64,
     guest: GuestMemoryMap,
+    code_ranges: Vec<(u64, u64)>,
+    code_generation: u64,
 }
 
 impl LoadedImage {
@@ -85,9 +87,24 @@ impl LoadedImage {
     }
 
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), LoadError> {
-        self.guest
+        let result = self.guest
             .write(address, bytes)
-            .map_err(LoadError::Guest)
+            .map_err(LoadError::Guest);
+        if result.is_ok() && !bytes.is_empty() {
+            let end = address.saturating_add(bytes.len() as u64);
+            if self
+                .code_ranges
+                .iter()
+                .any(|(start, region_end)| address < *region_end && *start < end)
+            {
+                self.code_generation = self.code_generation.wrapping_add(1);
+            }
+        }
+        result
+    }
+
+    pub fn code_generation(&self) -> u64 {
+        self.code_generation
     }
 
     /// Adds a zeroed, non-overlapping guest stack for an executable-created
@@ -201,6 +218,17 @@ pub fn load(
         LoadError::Unsupported("stack size does not fit the host")
     })?])?;
 
+    let code_ranges = info
+        .sections
+        .iter()
+        .filter(|section| section.characteristics & 0x2000_0000 != 0)
+        .filter_map(|section| {
+            let start = info.image_base.checked_add(u64::from(section.rva))?;
+            let end = start.checked_add(u64::from(section.virtual_size.max(section.file_size)))?;
+            (end > start).then_some((start, end))
+        })
+        .collect();
+
     Ok(LoadedImage {
         entry_va: info
             .image_base
@@ -215,6 +243,8 @@ pub fn load(
         next_stack_base: stack_base.saturating_add(config.stack_bytes),
         info,
         guest,
+        code_ranges,
+        code_generation: 0,
     })
 }
 
@@ -414,6 +444,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, LoadError::MissingImport { .. }));
+    }
+
+    #[test]
+    fn executable_writes_advance_code_generation_but_data_writes_do_not() {
+        let catalog = HleCatalog::default();
+        let resolver = CatalogResolver::new(&catalog);
+        let mut loaded = load(
+            &fixture::execution_fixture_bytes(),
+            &LoadConfig::default(),
+            &resolver,
+        )
+        .unwrap();
+        let before = loaded.code_generation();
+        loaded.write(loaded.entry_va, &[0x90]).unwrap();
+        assert_eq!(loaded.code_generation(), before + 1);
+        let data_section = loaded
+            .info
+            .sections
+            .iter()
+            .find(|section| section.name == ".data")
+            .expect("fixture data section");
+        let data = loaded.image_base + u64::from(data_section.rva);
+        loaded.write(data, &[0x90]).unwrap();
+        assert_eq!(loaded.code_generation(), before + 1);
     }
 
     #[test]

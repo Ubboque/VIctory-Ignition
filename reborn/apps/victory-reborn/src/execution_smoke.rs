@@ -35,22 +35,36 @@ fn summarize_hle(report: &ExecutionReport) -> String {
 /// loop. This is a CPU-backend throughput probe, never a title/gameplay claim.
 pub fn bench() -> Result<()> {
     let bytes = loop_fixture_bytes();
-    let started = Instant::now();
-    let report = load_fixture(&bytes, 4_000_000)?.run()?;
-    let elapsed = started.elapsed();
-    let seconds = elapsed.as_secs_f64();
-    let per_second = report.instructions as f64 / seconds;
-    println!(
-        "interpreter_bench instructions={} elapsed_ms={:.3} ns_per_instruction={:.2} instructions_per_second={:.0} exit_code={} class=measured source=guest-loop",
-        report.instructions,
-        seconds * 1000.0,
-        seconds * 1_000_000_000.0 / report.instructions as f64,
-        per_second,
-        report.exit_code
-    );
-    println!(
-        "interpreter_bench_scope=self-authored-loop not-title-not-gameplay class=contract"
-    );
+    let measure = |fast: bool| -> Result<(ExecutionReport, f64)> {
+        let mut machine = load_fixture(&bytes, 4_000_000)?;
+        if fast {
+            machine.enable_block_backend();
+        }
+        let started = Instant::now();
+        let report = machine.run()?;
+        Ok((report, started.elapsed().as_secs_f64()))
+    };
+    let (reference, reference_seconds) = measure(false)?;
+    let (fast, fast_seconds) = measure(true)?;
+    if reference.instructions != fast.instructions || reference.exit_code != fast.exit_code {
+        return Err("block backend diverged from the interpreter on the benchmark".into());
+    }
+    for (backend, report, seconds) in [
+        ("reference", &reference, reference_seconds),
+        ("block-cache", &fast, fast_seconds),
+    ] {
+        println!(
+            "interpreter_bench backend={backend} instructions={} elapsed_ms={:.3} ns_per_instruction={:.2} instructions_per_second={:.0} exit_code={} cache_hits={} cache_misses={} class=measured source=guest-loop",
+            report.instructions,
+            seconds * 1000.0,
+            seconds * 1_000_000_000.0 / report.instructions as f64,
+            report.instructions as f64 / seconds,
+            report.exit_code,
+            report.block_cache_hits,
+            report.block_cache_misses
+        );
+    }
+    println!("interpreter_bench_scope=self-authored-loop not-title-not-gameplay class=contract");
     Ok(())
 }
 
@@ -150,7 +164,7 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
     println!(
-        "execution_supported=mov,lea,add,sub,xor,inc,dec,cmp,test,push,pop,call,ret,nop,jmp,je,jne console_only=clzero,rdpid,rdpru,clwb,monitorx,mwaitx,sse4a execution_unsupported=all-other-x86-64-encodings class=contract"
+        "execution_supported=mov,lea,add,sub,xor,and,or,inc,dec,neg,not,cmp,test,xchg,xadd,cmpxchg,push,pop,call,ret,leave,nop,jmp,jcc-family,sse2-subset console_only=clzero,rdpid,rdpru,clwb,monitorx,mwaitx,sse4a execution_unsupported=avx_vex_ymm,general_shifts,seh,apcs,tls-callbacks class=contract"
     );
 
     // The executable's records, not the harness, select the SRV slot, tint,

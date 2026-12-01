@@ -148,13 +148,13 @@ pub fn loop_fixture_bytes() -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 const EXEC_IMAGE_SIZE: u32 = 0x4000;
-const EXEC_FILE_SIZE: usize = 0x1A00;
+const EXEC_FILE_SIZE: usize = 0x1C00;
 const EXEC_TEXT_RAW: usize = 0x400;
 const EXEC_TEXT_SIZE: usize = 0x200;
 const EXEC_IDATA_RAW: usize = 0x1400;
 const EXEC_IDATA_SIZE: usize = 0x400;
 const EXEC_DATA_RAW: usize = 0x1800;
-const EXEC_DATA_SIZE: usize = 0x200;
+const EXEC_DATA_SIZE: usize = 0x400;
 const EXEC_TEXT_RVA: u32 = 0x1000;
 const EXEC_IDATA_RVA: u32 = 0x2000;
 const EXEC_DATA_RVA: u32 = 0x3000;
@@ -163,6 +163,14 @@ const EXEC_ILT: u32 = 0x2080;
 const EXEC_DLL_NAME: u32 = 0x2060;
 const EXEC_COMMAND_1: u32 = 0x3000;
 const EXEC_COMMAND_2: u32 = 0x3020;
+pub const EXEC_GUEST_VERTICES: u32 = 0x3040;
+pub const EXEC_GUEST_INDICES: u32 = 0x30B0;
+pub const EXEC_GUEST_TEXTURE: u32 = 0x30C0;
+pub const EXEC_GUEST_TEXTURE2: u32 = 0x31C0;
+pub const EXEC_GUEST_VERTEX_BYTES: usize = 3 * 9 * 4;
+pub const EXEC_GUEST_INDEX_BYTES: usize = 3 * 4;
+pub const EXEC_GUEST_TEXTURE_BYTES: usize = 8 * 8 * 4;
+pub const EXEC_GUEST_TEXTURE2_BYTES: usize = 8 * 8 * 4;
 
 #[derive(Clone, Copy)]
 enum Target {
@@ -374,6 +382,7 @@ fn execution_code() -> Vec<u8> {
     code.mov_rax_iat(EXEC_IAT + 24);
     code.call_rax();
     code.mov_rcx_r12();
+    code.mov_edx_imm(0xFFFF_FFFF);
     code.mov_rax_iat(EXEC_IAT + 16);
     code.call_rax();
     code.mov_ecx_imm(42);
@@ -402,9 +411,63 @@ fn execution_code() -> Vec<u8> {
     code.finish()
 }
 
+/// Geometry, indices and an RGBA8 texture live inside the generated guest
+/// image. The integrated boot reads these bytes through the loader, never from
+/// a benchmark scene generator.
+pub fn guest_asset_bytes() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut vertices = Vec::with_capacity(EXEC_GUEST_VERTEX_BYTES);
+    let points = [
+        ([-0.8f32, -0.8, 0.0], [0.0f32, 1.0], [1.0f32, 0.2, 0.1, 1.0]),
+        ([0.8, -0.8, 0.0], [1.0, 1.0], [0.1, 1.0, 0.2, 1.0]),
+        ([0.0, 0.9, 0.0], [0.5, 0.0], [0.1, 0.3, 1.0, 1.0]),
+    ];
+    for (position, uv, color) in points {
+        for value in position.into_iter().chain(uv).chain(color) {
+            vertices.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let indices = (0u32..3)
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<u8>>();
+    let mut texture = Vec::with_capacity(EXEC_GUEST_TEXTURE_BYTES);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            texture.extend_from_slice(&[
+                (32 + x * 20) as u8,
+                (16 + y * 24) as u8,
+                (96 + (x ^ y) * 12) as u8,
+                255,
+            ]);
+        }
+    }
+    (vertices, indices, texture)
+}
+
+pub fn guest_texture_two_bytes() -> Vec<u8> {
+    let mut texture = Vec::with_capacity(EXEC_GUEST_TEXTURE2_BYTES);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            texture.extend_from_slice(&[
+                (16 + y * 22) as u8,
+                (128 + x * 13) as u8,
+                (48 + (x.wrapping_mul(3) ^ y) * 9) as u8,
+                255,
+            ]);
+        }
+    }
+    texture
+}
+
 /// Builds a PE32+ executable whose code drives process/thread HLE calls,
 /// stack memory writes and two guest graphics command records.
 pub fn execution_fixture_bytes() -> Vec<u8> {
+    execution_fixture_with_code(execution_code())
+}
+
+/// Builds the same validated PE container with caller-supplied text. This is
+/// used by differential CPU tests; the import table remains the audited HLE
+/// fixture table and no host code pointer is ever accepted.
+pub fn execution_fixture_with_code(code: Vec<u8>) -> Vec<u8> {
     let mut bytes = vec![0u8; EXEC_FILE_SIZE];
     bytes[0..2].copy_from_slice(b"MZ");
     put32(&mut bytes, 0x3C, PE_OFFSET as u32);
@@ -458,9 +521,20 @@ pub fn execution_fixture_bytes() -> Vec<u8> {
     put32(&mut bytes, data + 20, EXEC_DATA_RAW as u32);
     put32(&mut bytes, data + 36, 0xC000_0040);
 
-    let code = execution_code();
     assert!(code.len() <= EXEC_TEXT_SIZE, "execution fixture code overflow");
     bytes[EXEC_TEXT_RAW..EXEC_TEXT_RAW + code.len()].copy_from_slice(&code);
+
+    let (vertices, indices, texture) = guest_asset_bytes();
+    let data_start = EXEC_DATA_RAW + (EXEC_GUEST_VERTICES - EXEC_DATA_RVA) as usize;
+    bytes[data_start..data_start + vertices.len()].copy_from_slice(&vertices);
+    let index_start = EXEC_DATA_RAW + (EXEC_GUEST_INDICES - EXEC_DATA_RVA) as usize;
+    bytes[index_start..index_start + indices.len()].copy_from_slice(&indices);
+    let texture_start = EXEC_DATA_RAW + (EXEC_GUEST_TEXTURE - EXEC_DATA_RVA) as usize;
+    bytes[texture_start..texture_start + texture.len()].copy_from_slice(&texture);
+    let texture_two = guest_texture_two_bytes();
+    let texture_two_start = EXEC_DATA_RAW + (EXEC_GUEST_TEXTURE2 - EXEC_DATA_RVA) as usize;
+    bytes[texture_two_start..texture_two_start + texture_two.len()]
+        .copy_from_slice(&texture_two);
 
     let idata_base = EXEC_IDATA_RAW;
     put32(&mut bytes, idata_base, EXEC_ILT);
@@ -523,5 +597,19 @@ mod tests {
             info.imports[0].entries[0].symbol.to_string(),
             "GetCurrentProcessId"
         );
+    }
+
+    #[test]
+    fn guest_texture_slots_are_distinct_and_inside_the_image() {
+        let bytes = execution_fixture_bytes();
+        let first = guest_asset_bytes().2;
+        let second = guest_texture_two_bytes();
+        assert_eq!(first.len(), EXEC_GUEST_TEXTURE_BYTES);
+        assert_eq!(second.len(), EXEC_GUEST_TEXTURE2_BYTES);
+        assert_ne!(first, second);
+        assert!(EXEC_GUEST_TEXTURE2 + EXEC_GUEST_TEXTURE2_BYTES as u32
+            <= EXEC_DATA_RVA + EXEC_DATA_SIZE as u32);
+        let offset = EXEC_DATA_RAW + (EXEC_GUEST_TEXTURE2 - EXEC_DATA_RVA) as usize;
+        assert_eq!(&bytes[offset..offset + second.len()], second.as_slice());
     }
 }

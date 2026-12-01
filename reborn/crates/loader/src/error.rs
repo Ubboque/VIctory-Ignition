@@ -153,6 +153,7 @@ pub enum ExecutionError {
     AddressOverflow,
     InvalidThreadHandle(u64),
     UnknownGuestThread(u32),
+    Deadlock { thread: u32, waiting_on: u32 },
     ThreadRequestedProcessExit(u32),
     InvalidGraphicsCount(u64),
     InvalidGraphicsCommand {
@@ -195,6 +196,10 @@ impl core::fmt::Display for ExecutionError {
                 write!(f, "invalid guest thread handle {handle:#x}")
             }
             Self::UnknownGuestThread(id) => write!(f, "unknown guest thread {id}"),
+            Self::Deadlock { thread, waiting_on } => write!(
+                f,
+                "guest deadlock: thread {thread} waits on itself or a waiting thread {waiting_on}"
+            ),
             Self::ThreadRequestedProcessExit(id) => {
                 write!(f, "guest thread {id} requested process exit")
             }

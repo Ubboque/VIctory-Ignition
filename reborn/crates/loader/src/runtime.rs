@@ -5,6 +5,47 @@ use crate::hle::{HleDispatcher, HleId};
 use crate::image::LoadedImage;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompatibilityStatus {
+    Implemented,
+    Partial,
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompatibilityEntry {
+    pub service: &'static str,
+    pub status: CompatibilityStatus,
+    pub note: &'static str,
+}
+
+/// CP40 service ledger. `Implemented` means the documented path is exercised
+/// by tests or the integrated fixture; `Partial` names the boundary that is
+/// still missing; `Unsupported` is never reported as success.
+pub const COMPATIBILITY_LEDGER: &[CompatibilityEntry] = &[
+    CompatibilityEntry { service: "integer/flag execution", status: CompatibilityStatus::Implemented, note: "block cache and interpreter; differential tests" },
+    CompatibilityEntry { service: "sse/sse2 scalar+packed subset", status: CompatibilityStatus::Implemented, note: "movd/movq/movdqu, pxor/por/pand, paddd/psubd, scalar and packed float ops" },
+    CompatibilityEntry { service: "sse4/avx execution", status: CompatibilityStatus::Unsupported, note: "no VEX/YMM or general SSE4 instruction decoder/execution yet" },
+    CompatibilityEntry { service: "atomic lock-prefixed memory ops", status: CompatibilityStatus::Partial, note: "guest scheduler is cooperative; lock prefix does not add a host concurrency primitive" },
+    CompatibilityEntry { service: "persistent guest threads", status: CompatibilityStatus::Partial, note: "contexts/limits/deadlock detection; waits are cooperative and events/mutex/semaphores are absent" },
+    CompatibilityEntry { service: "guest TLS callbacks", status: CompatibilityStatus::Partial, note: "validated and counted, not executed" },
+    CompatibilityEntry { service: "memory allocation/protection", status: CompatibilityStatus::Partial, note: "bounded guest map and stack allocation; VirtualProtect-style protection is not implemented" },
+    CompatibilityEntry { service: "timing/performance counters", status: CompatibilityStatus::Partial, note: "QueryPerformanceCounter/Frequency use a monotonic host clock; guest TSC and title timing protocols remain absent" },
+    CompatibilityEntry { service: "thread handles", status: CompatibilityStatus::Partial, note: "GetCurrentThreadId and bounded CloseHandle on guest thread contexts; full kernel handle table absent" },
+    CompatibilityEntry { service: "Sleep/XGameRuntimeInitialize", status: CompatibilityStatus::Unsupported, note: "symbolic traps fail closed until a real host service exists; no false success return" },
+    CompatibilityEntry { service: "file/storage services", status: CompatibilityStatus::Unsupported, note: "no title storage provider is linked" },
+    CompatibilityEntry { service: "module lifecycle", status: CompatibilityStatus::Partial, note: "single PE image lifecycle; dependent module loading is absent" },
+    CompatibilityEntry { service: "exception/fault reporting", status: CompatibilityStatus::Partial, note: "precise guest address/mnemonic errors; Windows exception dispatch is absent" },
+    CompatibilityEntry { service: "graphics command submission", status: CompatibilityStatus::Implemented, note: "guest records validated then submitted through the persistent renderer fixture" },
+    CompatibilityEntry { service: "audio/input", status: CompatibilityStatus::Partial, note: "host null audio and synthetic/XInput boundary; title audio protocol is absent" },
+    CompatibilityEntry { service: "shader translation", status: CompatibilityStatus::Implemented, note: "existing DXBC/DXIL translation infrastructure; fixture shader is DXC-compiled" },
+    CompatibilityEntry { service: "persistent renderer/session", status: CompatibilityStatus::Implemented, note: "one device/queue/swapchain/registry/caches per integrated boot run" },
+];
+
+pub fn compatibility_ledger() -> &'static [CompatibilityEntry] {
+    COMPATIBILITY_LEDGER
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThreadState {
     Created,
     Running,
@@ -318,12 +359,33 @@ mod tests {
     }
 
     #[test]
+    fn compatibility_ledger_keeps_partial_and_unsupported_services_explicit() {
+        let ledger = compatibility_ledger();
+        assert!(ledger.len() >= 10);
+        assert!(
+            ledger
+                .iter()
+                .any(|entry| entry.status == CompatibilityStatus::Unsupported)
+        );
+        assert!(
+            ledger
+                .iter()
+                .any(|entry| entry.status == CompatibilityStatus::Partial)
+        );
+        assert!(
+            ledger
+                .iter()
+                .any(|entry| entry.service.contains("renderer"))
+        );
+    }
+
+    #[test]
     fn hle_dispatch_is_symbolic_and_bounded() {
         let mut runtime = runtime();
         let result = runtime
             .dispatch(HleFunction::GetCurrentProcessId.id(), [0; 4])
             .unwrap();
-        assert_eq!(result, 0x1234);
+        assert_eq!(result, u64::from(std::process::id()));
         assert_eq!(runtime.hle_calls().len(), 1);
         assert!(runtime.dispatch(HleId(999), [0; 4]).is_err());
     }

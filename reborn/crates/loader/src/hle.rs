@@ -23,10 +23,14 @@ pub enum HleFunction {
     WaitForSingleObject,
     SubmitGraphics,
     ExitProcess,
+    GetCurrentThreadId,
+    QueryPerformanceCounter,
+    QueryPerformanceFrequency,
+    CloseHandle,
 }
 
 impl HleFunction {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::GetCurrentProcessId,
         Self::Sleep,
         Self::XGameRuntimeInitialize,
@@ -34,6 +38,10 @@ impl HleFunction {
         Self::WaitForSingleObject,
         Self::SubmitGraphics,
         Self::ExitProcess,
+        Self::GetCurrentThreadId,
+        Self::QueryPerformanceCounter,
+        Self::QueryPerformanceFrequency,
+        Self::CloseHandle,
     ];
 
     pub const fn id(self) -> HleId {
@@ -45,6 +53,10 @@ impl HleFunction {
             Self::WaitForSingleObject => 5,
             Self::SubmitGraphics => 6,
             Self::ExitProcess => 7,
+            Self::GetCurrentThreadId => 8,
+            Self::QueryPerformanceCounter => 9,
+            Self::QueryPerformanceFrequency => 10,
+            Self::CloseHandle => 11,
         })
     }
 
@@ -55,7 +67,11 @@ impl HleFunction {
             | Self::CreateThread
             | Self::WaitForSingleObject
             | Self::SubmitGraphics
-            | Self::ExitProcess => "kernel32.dll",
+            | Self::ExitProcess
+            | Self::GetCurrentThreadId
+            | Self::QueryPerformanceCounter
+            | Self::QueryPerformanceFrequency
+            | Self::CloseHandle => "kernel32.dll",
             Self::XGameRuntimeInitialize => "xgameruntime.dll",
         }
     }
@@ -69,6 +85,10 @@ impl HleFunction {
             Self::WaitForSingleObject => "WaitForSingleObject",
             Self::SubmitGraphics => "SubmitGraphics",
             Self::ExitProcess => "ExitProcess",
+            Self::GetCurrentThreadId => "GetCurrentThreadId",
+            Self::QueryPerformanceCounter => "QueryPerformanceCounter",
+            Self::QueryPerformanceFrequency => "QueryPerformanceFrequency",
+            Self::CloseHandle => "CloseHandle",
         }
     }
 
@@ -82,21 +102,29 @@ impl HleFunction {
                 | Self::WaitForSingleObject
                 | Self::SubmitGraphics
                 | Self::ExitProcess
+                | Self::Sleep
+                | Self::XGameRuntimeInitialize
+                | Self::GetCurrentThreadId
+                | Self::QueryPerformanceCounter
+                | Self::QueryPerformanceFrequency
+                | Self::CloseHandle
         )
     }
 
-    pub fn call(self, args: [u64; 4]) -> Result<u64, String> {
+    pub fn call(self, _args: [u64; 4]) -> Result<u64, String> {
         match self {
-            Self::GetCurrentProcessId => Ok(0x1234),
-            Self::Sleep => {
-                let _ = args;
-                Ok(0)
+            Self::GetCurrentProcessId => Ok(u64::from(std::process::id())),
+            Self::Sleep | Self::XGameRuntimeInitialize => {
+                Err("HLE function requires the execution host".into())
             }
-            Self::XGameRuntimeInitialize => Ok(0),
             Self::CreateThread
             | Self::WaitForSingleObject
             | Self::SubmitGraphics
-            | Self::ExitProcess => Err("HLE function requires the execution host".into()),
+            | Self::ExitProcess
+            | Self::GetCurrentThreadId
+            | Self::QueryPerformanceCounter
+            | Self::QueryPerformanceFrequency
+            | Self::CloseHandle => Err("HLE function requires the execution host".into()),
         }
     }
 
@@ -235,8 +263,18 @@ mod tests {
         let pid = dispatcher
             .dispatch(HleFunction::GetCurrentProcessId.id(), [0; 4])
             .unwrap();
-        assert_eq!(pid, 0x1234);
+        assert_eq!(pid, u64::from(std::process::id()));
         assert_eq!(dispatcher.calls(), &[HleFunction::GetCurrentProcessId.id()]);
         assert!(dispatcher.dispatch(HleId(999), [0; 4]).is_err());
+        assert!(
+            dispatcher
+                .dispatch(HleFunction::Sleep.id(), [0; 4])
+                .is_err()
+        );
+        assert!(
+            dispatcher
+                .dispatch(HleFunction::XGameRuntimeInitialize.id(), [0; 4])
+                .is_err()
+        );
     }
 }

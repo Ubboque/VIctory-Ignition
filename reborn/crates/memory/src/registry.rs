@@ -183,6 +183,17 @@ impl<B: BackingProvider> UnifiedRegistry<B> {
         self.shards.len()
     }
 
+    /// Number of non-reclaimed records currently owned by the registry. This
+    /// is a measured ownership count for diagnostics, not a capacity estimate.
+    pub fn live_count(&self) -> Result<usize, MemoryError> {
+        let mut count = 0usize;
+        for shard in &self.shards {
+            let shard = shard.read().map_err(|_| MemoryError::BusyReferences)?;
+            count += shard.values().filter(|record| !record.reclaimed).count();
+        }
+        Ok(count)
+    }
+
     /// Returns a generation-checked snapshot of one authoritative record. The
     /// returned record is a copy; it cannot mutate registry state.
     pub fn record(&self, handle: ResourceHandle) -> Result<ResourceRecord, MemoryError> {
@@ -1742,6 +1753,16 @@ mod tests {
                 ResourceClass::Buffer,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn live_count_tracks_registry_ownership() {
+        let registry = UnifiedRegistry::new(2, SyntheticBacking::default());
+        assert_eq!(registry.live_count().unwrap(), 0);
+        let handle = declare(&registry, 74, 512);
+        assert_eq!(registry.live_count().unwrap(), 1);
+        registry.withdraw_declared(handle).unwrap();
+        assert_eq!(registry.live_count().unwrap(), 0);
     }
 
     #[test]

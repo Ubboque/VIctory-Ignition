@@ -35,18 +35,23 @@ interpreter and reuses only the pure decoding and manifest components above.
 
 ## Instruction subset
 
-The loop executes these x86-64 mnemonics through a checked operand layer:
-
-`mov`, `lea`, `add`, `sub`, `xor`, `inc`, `dec`, `cmp`, `test`, `push`, `pop`,
-`call`, `ret`, `nop`, `jmp`, `je`, `jne`.
+The checked layer executes `mov`, `lea`, `add`, `sub`, `xor`, `and`, `or`,
+`inc`, `dec`, `neg`, `not`, `cmp`, `test`, `xchg`, `xadd`, `cmpxchg`, `push`,
+`pop`, `call`, `ret`, `leave`, `nop`, direct and indirect `jmp`, plus the full
+zero/carry/sign/overflow/parity conditional-branch set. It also implements a
+tested SSE/SSE2 subset (`movd`, `movq`, `movdqu`, `movups`, `movaps`, bitwise
+packed ops, packed 32-bit add/sub, scalar/packed float arithmetic and COMISS/
+UCOMISS). SSE4/AVX/VEX/YMM and general shifts are not implemented.
 
 GPR widths 8/16/32/64 are handled, including the x86-64 rule that a 32-bit GPR
 write clears the upper half. High-byte `AH/BH/CH/DH` are rejected rather than
 aliased to their low bytes. RIP-relative and base/index/scale/displacement
 memory operands are supported; effective addresses are masked to 32 bits when
-an address-size override selects 32-bit base/index registers. `cmp`/`test`,
-`inc`/`dec` maintain only the zero flag used by `je`/`jne`; carry, sign,
-overflow and parity flags are not modelled. All unsupported encodings fail with
+an address-size override selects 32-bit base/index registers. Flags are
+modelled for the implemented arithmetic/compare/logical families, including
+carry, signed overflow, sign and parity. `lock`-prefixed operations preserve
+value semantics under the cooperative guest scheduler, but no host-concurrency
+atomic primitive is claimed. All unsupported encodings fail with
 `UnsupportedInstruction { address, mnemonic }`; there are no silent no-op
 fallbacks.
 
@@ -57,9 +62,9 @@ bounded to 1 MiB, and   `rdpru` returns the interpreter's instruction count as a
 monotonic synthetic counter. A direct test also executes SSE4a `extrq`/`insertq`
 and the bounded `clzero`-loop form. `ud2` is a hard invalid-instruction error.
 
-Not implemented: SIMD/MMX/floating-point execution outside the SSE4a bit-field
-forms, privileged instructions, exceptions/SEH, APCs, recoverable page faults,
-TLS callbacks, and a full Windows syscall ABI.
+Not implemented: AVX/VEX/YMM, general SIMD/MMX coverage outside the listed SSE
+subset, privileged instructions, exceptions/SEH, APCs, recoverable page faults,
+executed TLS callbacks, and a full Windows syscall ABI.
 
 ## HLE ABI
 
@@ -76,15 +81,22 @@ Supported HLE calls in the execution fixture:
 
 | Symbol | Role |
 |---|---|
-| `GetCurrentProcessId` | Returns the synthetic process ID `0x1234` |
+| `GetCurrentProcessId` | Returns the host process ID through the documented HLE boundary |
 | `CreateThread` | Takes security attributes in RCX, stack size in RDX, entry in R8 and parameter in R9; allocates a bounded guest stack, starts a scheduler thread and returns its ID |
-| `WaitForSingleObject` | Runs the addressed guest thread to its sentinel return; repeated waits on an exited thread are idempotent |
+| `WaitForSingleObject` | Timeout 0 polls and returns `WAIT_TIMEOUT`; infinite runs the addressed guest thread to its sentinel return; repeated waits on an exited thread are idempotent |
 | `SubmitGraphics` | Reads bounded 32-byte draw records from guest memory |
 | `ExitProcess` | Stops the lifecycle and records the process exit code |
+| `GetCurrentThreadId` | Returns the executing guest context ID |
+| `QueryPerformanceCounter` | Writes a monotonic host nanosecond counter to a bounded guest pointer |
+| `QueryPerformanceFrequency` | Writes the matching 1 GHz frequency |
+| `CloseHandle` | Removes a known guest thread context; unknown handles fail closed |
 
 `CreateThread` deliberately follows the real Win32 x64 argument order even
-though the fixture is synthetic. `Sleep` and `XGameRuntimeInitialize` remain
-available to the symbolic dispatcher but are not exercised by this program.
+though the fixture is synthetic. `Sleep` and `XGameRuntimeInitialize` fail
+closed as unsupported instead of returning a false success.
+The structured service ledger is exported as
+`victory_reborn_loader::compatibility_ledger()` and the integrated boot prints
+it; partial/unsupported rows are not reported as successful implementations.
 
 ## Guest threads
 
@@ -94,6 +106,13 @@ limit), and creates a CPU context with the entry in RIP, the parameter in RCX
 and the loader sentinel at the initial stack top. `WaitForSingleObject`
 activates and executes that context. Thread return is explicit, the scheduler
 records `Exited`, and the report records its stack-written result.
+
+CP40 records the active execution stack and rejects a self-wait or a wait on an
+already-running thread as `ExecutionError::Deadlock` instead of recursing or
+silently succeeding. Waits remain cooperative rather than a preemptive worker
+pool, so guest events/mutexes/semaphores and wall-clock timeout preemption are
+explicitly partial in the ledger. No extra host workers are created per guest thread; the
+target six-core/twelve-thread i5 is not oversubscribed by this backend.
 
 The thread fixture records the R9 parameter (`0xCAFE`) in its exit slot, so the
 report verifies the real Win32 x64 argument order rather than merely counting a
@@ -165,7 +184,7 @@ actually zeroed the written cache line and both `rdpid` and `rdpru` returned
 the expected zero/nonzero values; a decoder-only implementation exits nonzero. This is a runtime integration smoke, not a
 title-screen or gameplay result.
 
-## Interpreter throughput
+## Cached backend and throughput
 
 Command:
 
@@ -173,35 +192,35 @@ Command:
 cargo run --release -p victory-reborn -- --execution-bench
 ```
 
-The self-authored loop executes two million instructions (`mov`, `dec`, `jne`
-and `ret`) with the same safe memory path:
+CP40 adds a bounded decoded basic-block cache. Blocks are keyed by guest RIP,
+carry a code generation, are ended at control flow, and are invalidated when a
+guest write intersects an executable PE section. The cache is capped at 16,384
+blocks. The original interpreter remains selectable and is used as the
+differential reference. Both backends run the identical self-authored loop
+(`mov`, `dec`, `jne`, `ret`) through the same guest-memory boundary:
 
 ```
-interpreter_bench instructions=2000003 elapsed_ms=127.716
-  ns_per_instruction=63.86 instructions_per_second=15659818
+interpreter_bench backend=reference instructions=2000003
+  instructions_per_second=9633517 cache_hits=0 cache_misses=0
+interpreter_bench backend=block-cache instructions=2000003
+  instructions_per_second=141104636 cache_hits=999998 cache_misses=3
 interpreter_bench_scope=self-authored-loop not-title-not-gameplay
 ```
 
-The debug build measured 2,889,782 instructions/s (346.05 ns/instruction). A
-repeat release run measured 16,136,513 instructions/s, so treat the figures as
-a **15.7–16.1M instructions/s range**, not a fixed peak. A 30 Hz frame budget of
-33.3 ms allows roughly 522,000–538,000 instructions at that range; a 60 Hz frame
-allows roughly 261,000–269,000. That is a synthetic upper
-bound with no meaningful guest memory traffic beyond instruction fetch, and it
-is far below what a sustained console workload requires. The current
-interpreter is therefore suitable for **correctness and fixture validation**,
-not sustained performance.
-
-No legacy CPU execution component offers a better safe alternative. The native
-legacy loader cannot be adapted without host execution. The next performance
-step is block/region translation with direct guest-memory access, not linking
-the native loader. That work is intentionally outside this checkpoint.
+Repeated CP40 runs measured **129.76–141.10M instructions/s** for the block backend and
+**9.36–9.63M/s** for the reference, with 999,998 block hits and 3
+misses. Run-to-run variation was observed; earlier CP39 reference runs were
+15.7–16.1M/s. The 50M and 100M targets are met; 250M is not. This is a synthetic
+upper bound with little guest memory traffic and is not title or gameplay
+performance. The block backend is the integrated boot CPU; the interpreter is
+retained for correctness and differential tests.
 
 ## Remaining interfaces
 
-- A block translator/JIT with direct guest-memory access, full flags and
+- further translation/JIT lowering with direct guest-memory access and
   recoverable faults;
-- SSE/AVX, exceptions/SEH, APCs and TLS callbacks;
+- AVX/SSE4, general shifts/multiply, exceptions/SEH, APCs and executed TLS
+  callbacks;
 - the wider symbolic Win32/XGameRuntime API surface;
 - a real title mapping and authorised title process boundary;
 - capture of actual D3D12.X commands, PSO/root state, copies, compute and
