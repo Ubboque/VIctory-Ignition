@@ -104,8 +104,16 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 - **The evidence a call would settle** is now in the log at info: the first activation of each DSP stream kind
   (kind, options, frames, channels, `ir_floats`), the first flowgraph command (`first coprocessor command of
   this kind command=1`, already there), an APU connect for a kind other than Opus (a warning, already there),
-  and silent XMA voices (below). No run so far has rung a contact, and the two logs on hand contain no DSP
-  activation line at debug and no flowgraph command, so which path a call takes is still open.
+  and silent XMA voices (below). No run so far has rung a contact, so which path a call takes is still open.
+- **The 18:09 session settled the first question.** The title does use the DSP, and the only stream it
+  activates is a convolution: `audio DSP stream activated (first of its kind) kind=1 options=0 frames=1024
+  channels=1 ir_floats=40960` (18:17:57) — mono 1024-frame blocks with a 40,960-float impulse response (0.85 s
+  at 48 kHz). That is the path that still outputs silence, so the transform pass-through is not the one to
+  judge the phone by. The same session loaded a coprocessor flowgraph (`first coprocessor command of this kind
+  command=1`, 18:19:02), the other silent path (`audio.rs`).
+- **Next:** dump the 40,960-float response (a `VICTORY_DSP_IR_DUMP` still to be added) to settle whether it is
+  time domain — then a bounded convolution for mono 1024-frame blocks is implementable — or the hardware's
+  frequency-domain layout; and note whether a call adds a DSP activation or a new flowgraph.
 - XMA voices that produced nothing are now named at info (first 8 a run) with input packets, valid inputs, read
   bit and error (`XMA voice produced nothing`), so a silent call in a real session can be traced to its stream.
 - Tests: `cargo test --release --locked -p victory-hle --lib` 173 passed, 2 ignored, exit 0 (the DSP test now
