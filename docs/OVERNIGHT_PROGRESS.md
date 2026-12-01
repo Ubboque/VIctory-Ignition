@@ -68,9 +68,18 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 - Visible artifact in the sunlit window scene: dense golden specks across the wall/ground and a white circular object beside the window. These are being treated as missing ray-traced/BVH effects rather than geometry loss from heap slicing: 1,217-1,613 BVH-builder dispatches are dropped per frame and 552-646 ray-resolve dispatches are intentionally omitted. No heap-slice regression was seen in the window frame (the chain-link and frames render).
 - Committed memory is now dominated by the title's own working set plus `host_tex` 2.9 GB, `pool_tex` 2.24 GB and 1.85 GB of card buffer blocks. Reaching 10 GB would require evicting active title textures; the 17.4 GB figure is the current honest floor without a re-upload storm.
 
+## Final state at handover (2026-12-01 15:50)
+
+- Checkpoint commit `a1e091e6`, tag `cp45-memory-budget` (branch `reborn-hybrid`; nothing pushed).
+- Full suite now **passes**: `cargo test --release --locked -p victory-gpu --lib --features diagnostics` -> 553 passed, 0 failed, 39 ignored, exit 0 (`target/cp45-full-tests3.log`).
+- The one failure in the first full run was a stale test, not a runtime defect: `host_reclaim_only_shortens_the_texture_idle_rule` still asserted the old 25 s / 512 MiB host-copy limits. The test now derives them from `HOST_IDLE_MS` / `HOST_SWEEP_BYTES`, so the defaults cannot drift out of sync again.
+- Measured configuration at checkpoint: 2,048 MB BAR / 512 KiB windows, `VICTORY_STRIP_FEW=256`, 5 s / 256 MiB host-copy cache under host reclaim, all heap passes sliced at 512 slots.
+- Best uncontended sample (window cinematic): 14.9 fps, p50 67.0 ms, p95 88.2, p99 97.1, p99.9 103.0; submit 56.3 ms, refresh 19.2 ms, card copies 14.0 ms, copyback 12.1 ms, heap 7.4 ms; committed 17.4 GB, shared GPU 1,964 MB, free 2,160 MB.
+- Menu path 30.0 fps with p99.9 34.1 ms; dream scene 28.9 fps, p95 47.9 ms. The 3.8-4.5k-draw cinematic remains 12-15 fps, gated by list translation and card-copy/refresh work.
+
 ## Open questions / risks
 
-- Full `cargo test -p victory-gpu --lib --features diagnostics` has not completed within the 5-minute command window; it must be run in the background and its real exit status recorded.
+- ~~Full test suite never completed within the command window~~ — resolved above: 553 pass, exit 0.
 - Worker-pool reentrancy: guarded against `victory-wide-*` re-entry; audit found no current violating call path.
 - Slicing every full pass can leave stale buffer-view descriptors across the pending frames; first-pass slicing already accepted this, but visual/artifact checks are needed.
 - `Step::Placed` only clears `Batch::ahead` when `free`; the taken `Step::Copy` case is now handled, but a card-copy test with `VICTORY_CARD_STEPS=2 VICTORY_RELAY=2` is still needed.
@@ -82,7 +91,7 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 
 1. Relaunch and load the existing save; capture a 30–60 s steady gameplay window (not intro), including p50/p95/p99/p99.9, submit split, GPU idle, copyback, RAM/shared.
 2. Eliminate remaining >100 ms stalls (present/async line, pipeline waits, heap sweep, texture sweep).
-3. Reduce submission below 25 ms: card-copy upkeep, refresh front, descriptor mirroring, list translation.
+3. Reduce submission below 25 ms: card-copy upkeep, refresh front, descriptor mirroring, list translation (39,213 calls/frame across six `victory-list` workers was the measured wall; ten workers were worse).
 4. Reduce copyback/landing cost and GPU idle-behind-us.
 5. Memory: committed <=10 GB, shared <2 GB; host_tex/pool/scratch/buffer blocks.
 6. GPU: keep under 33.3 ms; inspect detile, texture uploads, copy queue.
