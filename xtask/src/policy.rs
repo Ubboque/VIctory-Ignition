@@ -40,7 +40,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "reborn/docs/CP42_IMPORTS.csv",
-        "the reborn engine's import ledger: 575 rows of DLL and symbol names, no code, data or content from the title (docs/asset-policy.md)",
+        "the reborn engine's import ledger: one row per DLL and symbol the title's code imports, names only, no code, data or content from the title (docs/asset-policy.md)",
     ),
 ];
 

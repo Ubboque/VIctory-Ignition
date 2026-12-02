@@ -27,8 +27,9 @@ on this PC; none of it is a forecast.
 ## Minimum specs
 
 For the game — the layer the title runs through. These are the requirements the
-runtime documents and the machine this build was tested on (see
-[Where it stands](#where-it-stands)), not a promise.
+runtime documents; the GPU figure is the one this build was tested on. The test
+PC has more memory than the 32 GB required (see
+[Where it stands](#where-it-stands)), and none of this is a promise.
 
 | | Minimum | Notes |
 |---|---|---|
@@ -36,7 +37,7 @@ runtime documents and the machine this build was tested on (see
 | CPU | **x86-64 with AVX2** | |
 | Memory | **32 GB of RAM** | the window scene commits about 18 GB, and host RAM, not VRAM, is the binding constraint |
 | GPU | **NVIDIA GeForce RTX**, Direct3D 12 with **shader model 6.6 and mesh shaders**, 12 GB of VRAM, a recent driver | 12 GB is what was tested (an RTX 5070); less is untested. DLSS frame generation needs an RTX 40 or later (more than 2x: an RTX 50), or AMD's FSR 3 DLLs for 2x on an RTX 20/30 |
-| Storage | **an SSD**, and **your own dump** of the title's Xbox Series build v1.0.2.1 | the folder with `game_scarlett_master.exe`; the dump, plus about 100 MB for NVIDIA's and AMD's run-time files and the cache in `%LOCALAPPDATA%\victory` |
+| Storage | **an SSD**, and **your own dump** of the title's Xbox Series build v1.0.2.1 | the folder with `game_scarlett_master.exe`; the dump, plus about 100 MB for NVIDIA's and AMD's run-time files, and `%LOCALAPPDATA%\victory` for derived caches (hundreds of MB) |
 | To build it | [Rust](https://rustup.rs) (pinned by `rust-toolchain.toml`) and the Visual Studio Build Tools with "Desktop development with C++" | a release build takes about 4–5 minutes on this PC |
 
 Reborn, the engine built from scratch, needs **Windows x64 with Direct3D 12**
@@ -135,12 +136,15 @@ imports, guest threads, HLE dispatch and the renderer are Reborn's own.
 
 ## Quick start: how to run it
 
-**The easy way: one file, nothing to build**
+**Running the exe**
 
-1. Download `victory.exe` from this repository's Releases panel.
-2. Put it into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, next to `game_scarlett_master.exe`.
-3. Double-click it. Windows may say the publisher is unknown (the file is not
+There is no prebuilt release of this fork: `victory.exe` is built from this tree
+(under [Build it](#build-it), a few minutes) and never committed — the
+[asset policy](docs/asset-policy.md) forbids binaries.
+
+1. Put the built `victory.exe` into the folder of **your own dump** of the
+   title's Xbox Series build v1.0.2.1, next to `game_scarlett_master.exe`.
+2. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
 - The first start asks once whether to download NVIDIA's DLSS and frame
@@ -253,12 +257,11 @@ cargo test --workspace --all-targets           # 259 passed, 3 ignored
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-It reads no game files. Its entry points are generated scenes; they open a
-hidden window and need a Direct3D 12 device. The numbers above are
-the runs recorded in [reborn/README.md](reborn/README.md):
+It reads no game files. Its entry points are generated scenes, run from
+`reborn/`; they open a hidden window and need a Direct3D 12 device. The numbers
+above are the runs recorded in [reborn/README.md](reborn/README.md):
 
 ```powershell
-cd reborn
 # a textured, streamed mesh scene, pixel-checked on every frame
 cargo run --release -p victory-reborn -- --render-textured-scene --frames 1500 --grid 128
 
