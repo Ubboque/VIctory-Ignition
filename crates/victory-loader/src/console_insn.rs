@@ -83,12 +83,17 @@ pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     Some([0xe9, a, b, c, d])
 }
 
+/// Whether `cmp` is the `cmp rax, reg` form [`clzero_stub`] has a stub for.
+fn clzero_form(cmp: [u8; 3]) -> bool {
+    matches!(cmp[0], 0x48 | 0x4c) && cmp[1] == 0x39 && cmp[2] & 0xc7 == 0xc0 && (cmp[0] != 0x48 || cmp[2] != 0xc0)
+}
+
 /// The `clzero` loop of 12 bytes at `at` with plain stores, as code at `stub`: every register
 /// and the flags come out as the loop leaves them. `cmp` is its `cmp rax, reg` (3 bytes, the
 /// register not `rax`), `None` for another form. (The scratch register is saved on the stack
 /// and back before the compare, whose register it may be.)
 fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
-    if !matches!(cmp[0], 0x48 | 0x4c) || cmp[1] != 0x39 || cmp[2] & 0xc7 != 0xc0 || (cmp[0] == 0x48 && cmp[2] == 0xc0) {
+    if !clzero_form(cmp) {
         return None;
     }
     let mut code = vec![
@@ -135,26 +140,46 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
+    if (at & 15) + 5 > 16 || !clzero_form([x, y, z]) {
+        return false;
+    }
+    // A stub must fit its page and reach both ways: the jump at `at` to the stub, and the
+    // stub's own back to the loop's next instruction. A loop more than the 2 GB of a
+    // `jmp rel32` from the page held takes a page of its own near it; the stubs already
+    // written stay where they are, reachable from their own loops.
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
-        *stubs = near(at).map(|place| (place, 0));
+    for rest in [1, 0] {
+        if stubs.is_none() {
+            *stubs = near(at).map(|place| (place, 0));
+        }
+        let Some((place, used)) = stubs.as_mut() else {
+            return false;
+        };
+        let stub = *place + *used;
+        let Some(body) = clzero_stub(at, stub, [x, y, z]) else {
+            // The stub cannot jump back from there, or the page has no room for it.
+            if rest == 0 {
+                return false;
+            }
+            *stubs = None;
+            continue;
+        };
+        if jump(at, stub).is_none() || *used + body.len() > STUBS_LEN {
+            if rest == 0 {
+                return false;
+            }
+            *stubs = None;
+            continue;
+        }
+        let jump = jump(at, stub).expect("checked");
+        // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
+        return unsafe {
+            std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+            *used += body.len().next_multiple_of(16);
+            patch(at, [a, b, c, d, e], jump)
+        };
     }
-    let Some((place, used)) = stubs.as_mut() else {
-        return false;
-    };
-    let stub = *place + *used;
-    let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
-        return false;
-    };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
-        return false;
-    }
-    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
-    unsafe {
-        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
-        patch(at, [a, b, c, d, e], jump)
-    }
+    false
 }
 
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
