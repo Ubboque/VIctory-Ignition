@@ -26,15 +26,15 @@ on this PC; none of it is a forecast.
 
 ## Minimum specs
 
-For the game — the layer the title runs through. These are the tested floor,
-not a promise; everything above was measured on the PC in
-[Where it stands](#where-it-stands).
+For the game — the layer the title runs through. These are the requirements the
+runtime documents and the machine this build was tested on (see
+[Where it stands](#where-it-stands)), not a promise.
 
 | | Minimum | Notes |
 |---|---|---|
 | Windows | **Windows 10 or 11, 64-bit** | Windows 10 needs Microsoft's newer D3D12 runtime for shader model 6.6; the first start offers to fetch it (`D3D12Core.dll`, about 22 MB) |
 | CPU | **x86-64 with AVX2** | |
-| Memory | **32 GB of RAM** | the title asks for several GiB of commit at start-up |
+| Memory | **32 GB of RAM** | the window scene commits about 18 GB, and host RAM, not VRAM, is the binding constraint |
 | GPU | **NVIDIA GeForce RTX**, Direct3D 12 with **shader model 6.6 and mesh shaders**, 12 GB of VRAM, a recent driver | 12 GB is what was tested (an RTX 5070); less is untested. DLSS frame generation needs an RTX 40 or later (more than 2x: an RTX 50), or AMD's FSR 3 DLLs for 2x on an RTX 20/30 |
 | Storage | **an SSD**, and **your own dump** of the title's Xbox Series build v1.0.2.1 | the folder with `game_scarlett_master.exe`; the dump, plus about 100 MB for NVIDIA's and AMD's run-time files and the cache in `%LOCALAPPDATA%\victory` |
 | To build it | [Rust](https://rustup.rs) (pinned by `rust-toolchain.toml`) and the Visual Studio Build Tools with "Desktop development with C++" | a release build takes about 4–5 minutes on this PC |
@@ -137,8 +137,7 @@ imports, guest threads, HLE dispatch and the renderer are Reborn's own.
 
 **The easy way: one file, nothing to build**
 
-1. Download `victory.exe` from the
-   [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
+1. Download `victory.exe` from this repository's Releases panel.
 2. Put it into the folder of **your own dump** of the title's Xbox Series
    build v1.0.2.1, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
@@ -157,9 +156,8 @@ imports, guest threads, HLE dispatch and the renderer are Reborn's own.
   folder beside `victory.exe`. `victory.exe get-d3d12` does the same by hand.
   The file is checked against Microsoft's signature and the tested SHA-256.
   Windows 11 keeps using its own runtime.
-- You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
-  GeForce RTX card with a recent driver. This repository and its releases
-  contain no game files.
+- What it needs is in [Minimum specs](#minimum-specs). This repository and its
+  releases contain no game files.
 - **The first start of each new version restarts by itself once.** A new
   `victory.exe` runs at about 14 fps on its first start, and normally from then
   on. So the first start plays about 20 seconds, says so at the top of the
@@ -197,11 +195,10 @@ imports, guest threads, HLE dispatch and the renderer are Reborn's own.
 
 Install [Rust](https://rustup.rs) and the
 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-with "Desktop development with C++", then in PowerShell:
+with "Desktop development with C++", then from the root of this repository, in
+PowerShell:
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
 .\Get-NVIDIA-DLSS.cmd
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
@@ -238,7 +235,8 @@ scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 `Play-VIctory.cmd` runs the built exe from a double-click, preferring a
-`victory-3d-rtx-pareto-residency.exe` beside it when there is one.
+`victory-3d-rtx-pareto-residency.exe` beside it when there is one. It needs
+`VICTORY_GAME_DIR` set, or a `GTA6.Xbox.v1.0.2.1` folder beside it with the dump.
 
 `cargo test --workspace` needs no game data. The exe is git-ignored (`/target/`)
 and never committed: the [asset policy](docs/asset-policy.md) forbids binaries.
@@ -296,7 +294,9 @@ This repository did not come from one place, and the base it stands on today
 is the end of a long comparison, not the start of the work. Over several weeks
 we built, ran and measured a dozen forks and layers for the same title on the
 same NVIDIA PC (the table below names them and what each one gave), ending with
-foxhound. On each we found what stopped it on an RTX card, fixed or worked
+foxhound. The upstream VIctory page itself no longer loads (a takedown), so the
+build steps above use this repository's own tree. On each project we found what
+stopped it on an RTX card, fixed or worked
 around it, measured the result, and carried what we learned to the next. Every
 pull request sent here was built and run on the same card before it was merged.
 No single project got here alone, and choosing the base that runs best was
@@ -474,9 +474,9 @@ also need **your own dump** of the title's Xbox Series build v1.0.2.1 (the
 folder with `game_scarlett_master.exe`), and for frame generation an RTX 40 or
 later (RTX 50 for more than 2x) with hardware-accelerated GPU scheduling on.
 
+From the root of this repository:
+
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
 copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
