@@ -36,8 +36,13 @@ accepted.
 
 `docs/banner.webp` (about 30 KB): the banner the README shows. It is this
 fork's own artwork, drawn for this fork by the project owner (2026-12-02),
-not game material, and it is the only image in the repository. Both
-exceptions are listed in `xtask/src/policy.rs`.
+not game material, and it is the only image in the repository.
+
+`reborn/docs/CP42_IMPORTS.csv` (about 57 KB): the reborn engine's import
+ledger — 575 rows naming the DLLs and symbols the title's code imports. Names
+only: no code, no data and nothing taken from the title. It is a CSV so it
+opens as a table, and it is entered as an exception rather than as a new
+allowed file type. All three exceptions are listed in `xtask/src/policy.rs`.
 
 ## Where data lives
 

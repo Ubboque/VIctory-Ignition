@@ -15,7 +15,7 @@ const MAX_FILE_SIZE: usize = 640 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "csv", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -37,6 +37,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "docs/banner.webp",
         "the README's banner, drawn for this fork (owner's request, 2026-12-02); it carries no game content (docs/asset-policy.md)",
+    ),
+    (
+        "reborn/docs/CP42_IMPORTS.csv",
+        "the reborn engine's import ledger: 575 rows of DLL and symbol names, no code, data or content from the title (docs/asset-policy.md)",
     ),
 ];
 
