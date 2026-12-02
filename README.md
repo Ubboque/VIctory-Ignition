@@ -35,13 +35,14 @@ not a promise; everything above was measured on the PC in
 | Windows | **Windows 10 or 11, 64-bit** | Windows 10 needs Microsoft's newer D3D12 runtime for shader model 6.6; the first start offers to fetch it (`D3D12Core.dll`, about 22 MB) |
 | CPU | **x86-64 with AVX2** | |
 | Memory | **32 GB of RAM** | the title asks for several GiB of commit at start-up |
-| GPU | **NVIDIA GeForce RTX**, Direct3D 12 with **shader model 6.6 and mesh shaders**, a recent driver | the tested card is an RTX 5070 12 GB; DLSS frame generation needs an RTX 40 or later (more than 2x: an RTX 50), or AMD's FSR 3 DLLs for 2x on an RTX 20/30 |
-| Storage | **an SSD**, and **your own dump** of the title's Xbox Series build v1.0.2.1 | the folder with `game_scarlett_master.exe` |
+| GPU | **NVIDIA GeForce RTX**, Direct3D 12 with **shader model 6.6 and mesh shaders**, 12 GB of VRAM, a recent driver | 12 GB is what was tested (an RTX 5070); less is untested. DLSS frame generation needs an RTX 40 or later (more than 2x: an RTX 50), or AMD's FSR 3 DLLs for 2x on an RTX 20/30 |
+| Storage | **an SSD**, and **your own dump** of the title's Xbox Series build v1.0.2.1 | the folder with `game_scarlett_master.exe`; the dump, plus about 100 MB for NVIDIA's and AMD's run-time files and the cache in `%LOCALAPPDATA%\victory` |
 | To build it | [Rust](https://rustup.rs) (pinned by `rust-toolchain.toml`) and the Visual Studio Build Tools with "Desktop development with C++" | a release build takes about 4–5 minutes on this PC |
 
-Reborn, the engine built from scratch, targets the same class of PC and reads
-no game files: **Windows x64 with Direct3D 12**, 16 GB of RAM and a 6-core CPU
-(the reference machine is an i5-12400F with an RTX 3060 12 GB).
+Reborn, the engine built from scratch, needs **Windows x64 with Direct3D 12**
+and reads no game files. It has only been run on one machine — an i5-12400F,
+16 GB of RAM and an RTX 3060 12 GB — so those are the tested figures, not a
+measured floor.
 
 ## The graphics engine, written from scratch: Reborn
 
@@ -236,6 +237,9 @@ fetches NVIDIA's files if needed:
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
+`Play-VIctory.cmd` runs the built exe from a double-click, preferring a
+`victory-3d-rtx-pareto-residency.exe` beside it when there is one.
+
 `cargo test --workspace` needs no game data. The exe is git-ignored (`/target/`)
 and never committed: the [asset policy](docs/asset-policy.md) forbids binaries.
 
@@ -246,14 +250,17 @@ main workspace excludes it. Build, test and lint it from that folder:
 
 ```powershell
 cd reborn
-cargo build --release -p victory-reborn        # reborn\target\release\victory-reborn.exe
+cargo build --release -p victory-reborn        # target\release\victory-reborn.exe
 cargo test --workspace --all-targets           # 259 passed, 3 ignored
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-It reads no game files. Its entry points are generated scenes:
+It reads no game files. Its entry points are generated scenes; they open a
+hidden window and need a Direct3D 12 device. The numbers above are
+the runs recorded in [reborn/README.md](reborn/README.md):
 
 ```powershell
+cd reborn
 # a textured, streamed mesh scene, pixel-checked on every frame
 cargo run --release -p victory-reborn -- --render-textured-scene --frames 1500 --grid 128
 
@@ -287,19 +294,13 @@ measured and tuned for **NVIDIA RTX** cards.
 
 This repository did not come from one place, and the base it stands on today
 is the end of a long comparison, not the start of the work. Over several weeks
-we built, ran and measured many projects on the same NVIDIA PC: Leonida,
-[Marvisak's VIctory](https://github.com/Marvisak/VIctory),
-[fxceless's fork](https://github.com/fxceless/victory-fork),
-[the 7900 XTX fork](https://github.com/avatarmanz/VIctory-7900XTX),
-[Belobug's](https://github.com/Belobug/VIctory-Belobug-AMD),
-[DexNom's](https://github.com/DexNom/VIctory),
-[CGBJ's cool_fox](https://github.com/codec-d/cool_fox), Kelvaroq's, Neptune,
-xcl (another layer for the same title) and then
-[foxhound](https://github.com/readmet3xt-lab/foxhound). On each we found what
-stopped it on an RTX card, fixed or worked around it, measured the result, and
-carried what we learned to the next. Every pull request sent here was built
-and run on the same card before it was merged. No single project got here
-alone, and choosing the base that runs best was only one result of that work.
+we built, ran and measured a dozen forks and layers for the same title on the
+same NVIDIA PC (the table below names them and what each one gave), ending with
+foxhound. On each we found what stopped it on an RTX card, fixed or worked
+around it, measured the result, and carried what we learned to the next. Every
+pull request sent here was built and run on the same card before it was merged.
+No single project got here alone, and choosing the base that runs best was
+only one result of that work.
 
 ### Where it came from, and what each one gave
 
@@ -468,13 +469,10 @@ What is known to be wrong:
 
 ## How to run it
 
-You need Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an
-SSD, an NVIDIA GeForce RTX card with a recent driver (RTX 40 or later for frame
-generation, with hardware-accelerated GPU scheduling on; more than 2x needs an
-RTX 50), [Rust](https://rustup.rs) (the toolchain is pinned), the Visual Studio
-Build Tools with "Desktop development with C++", and **your own dump** of the
-title's Xbox Series build v1.0.2.1 (the folder with
-`game_scarlett_master.exe`).
+What it needs is under [Minimum specs](#minimum-specs). For running it, you
+also need **your own dump** of the title's Xbox Series build v1.0.2.1 (the
+folder with `game_scarlett_master.exe`), and for frame generation an RTX 40 or
+later (RTX 50 for more than 2x) with hardware-accelerated GPU scheduling on.
 
 ```powershell
 git clone https://github.com/trustno1-coder/VIctory-NVIDIA
