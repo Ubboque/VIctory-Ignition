@@ -1,3 +1,5 @@
+![VIctory Reborn: palm trees at sunset](docs/banner.webp)
+
 # VIctory-NVIDIA: the optimised branch
 
 This branch, `reborn-hybrid`, is the **optimised version of
