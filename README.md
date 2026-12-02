@@ -24,6 +24,25 @@ The full list, with the run behind each line, is under
 [What this fork brings](#what-this-fork-brings). Every line here was measured
 on this PC; none of it is a forecast.
 
+## Minimum specs
+
+For the game — the layer the title runs through. These are the tested floor,
+not a promise; everything above was measured on the PC in
+[Where it stands](#where-it-stands).
+
+| | Minimum | Notes |
+|---|---|---|
+| Windows | **Windows 10 or 11, 64-bit** | Windows 10 needs Microsoft's newer D3D12 runtime for shader model 6.6; the first start offers to fetch it (`D3D12Core.dll`, about 22 MB) |
+| CPU | **x86-64 with AVX2** | |
+| Memory | **32 GB of RAM** | the title asks for several GiB of commit at start-up |
+| GPU | **NVIDIA GeForce RTX**, Direct3D 12 with **shader model 6.6 and mesh shaders**, a recent driver | the tested card is an RTX 5070 12 GB; DLSS frame generation needs an RTX 40 or later (more than 2x: an RTX 50), or AMD's FSR 3 DLLs for 2x on an RTX 20/30 |
+| Storage | **an SSD**, and **your own dump** of the title's Xbox Series build v1.0.2.1 | the folder with `game_scarlett_master.exe` |
+| To build it | [Rust](https://rustup.rs) (pinned by `rust-toolchain.toml`) and the Visual Studio Build Tools with "Desktop development with C++" | a release build takes about 4–5 minutes on this PC |
+
+Reborn, the engine built from scratch, targets the same class of PC and reads
+no game files: **Windows x64 with Direct3D 12**, 16 GB of RAM and a 6-core CPU
+(the reference machine is an i5-12400F with an RTX 3060 12 GB).
+
 ## The graphics engine, written from scratch: Reborn
 
 `reborn/` is a **second engine, written from scratch** in this repository: its
@@ -36,7 +55,8 @@ own (`cd reborn`, then `cargo test --workspace --all-targets`).
 
 What it has achieved, measured:
 
-- **140 workspace tests pass** (CP31), with fmt and clippy `-D warnings`.
+- **259 workspace tests pass** (3 ignored), and clippy is clean with
+  `-D warnings` across all targets (the legacy-reuse checkpoint).
 - **Four hardware runs rendered and showed the right pixel on every frame**:
   900 frames at grid 128 (twice), 900 at grid 256, and 3,000 frames extended.
 - **26,000 generated HLSL variants and pipelines** were compiled, bound and
@@ -49,10 +69,30 @@ What it has achieved, measured:
   application-generated frame presented — at 30.2 frames a second** over 120
   frames (P50 33.330 ms, P99 33.977 ms) (CP40).
 
-What it has not done yet: **the game itself is blocked before entry — 575
-unsupported imports across 68 modules** — so Reborn claims no game frame, menu
-or interactive session, and it is not in the release build. That is what the
-next checkpoints are for.
+What it still needs:
+
+- **The game, at entry.** **575 unsupported imports across 68 modules** block
+  the title before its code runs, so no game frame, menu or interactive
+  session is claimed (CP42).
+- **The launch path.** No companion-DLL loader, no D3D12.X command and asset
+  translation, no guest TLS callbacks and not the full AVX/SSE4 surface yet;
+  `--launch` reports `frame_presented=false` rather than claiming a frame
+  (CP41).
+- **The renderer.** Index, texture and constant bindings beyond today's
+  full-size, zero-offset ones; broader scene, depth and material support;
+  asynchronous transfers with more than one frame in flight; a GPU
+  content-equality proof; and real upscaling (Streamline or FSR) attached.
+- **The frame loop.** Frame generation is unattached, the hidden Present path
+  is compositor-paced near 30 Hz, and displayed FPS and the Project 10GB gate
+  are not claimed from it.
+- **The CPU.** The interpreter and block cache are a correctness path first;
+  a sustained console workload is still ahead (the audit puts the interpreter
+  at about 522,000–538,000 instructions per 30 Hz frame of room).
+
+What was reused from the legacy tree, and what was deliberately not, is in
+[the reuse audit](reborn/docs/LEGACY_REUSE_AUDIT.md): only the console
+instruction decoder and the manifest parser were adapted; loading, symbolic
+imports, guest threads, HLE dispatch and the renderer are Reborn's own.
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
@@ -165,11 +205,72 @@ cd VIctory-NVIDIA
 powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
-Put the path to **your** `game_scarlett_master.exe` in the last line. The
-first start builds the layer, which takes a few minutes.
+Put the path to **your** `game_scarlett_master.exe` in the last line. The first start builds the layer, which takes a few minutes.
 
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
+
+## Build it
+
+Both halves build with Rust (the toolchain is pinned in `rust-toolchain.toml`)
+and the Visual Studio Build Tools with "Desktop development with C++".
+
+### `victory.exe` — the layer the game runs through
+
+```powershell
+cargo build --release --locked -p victory     # target\release\victory.exe
+cargo build --profile diag -p victory --features diagnostics  # target\diag\victory.exe: the F3 extras and the debugging aids
+```
+
+Run it on **your own dump** (the folder with `game_scarlett_master.exe`):
+
+```powershell
+target\release\victory.exe run "D:\Games\MyDump\game_scarlett_master.exe" --execute
+```
+
+or through the script launcher, which applies the F1 menu's saved settings and
+fetches NVIDIA's files if needed:
+
+```powershell
+.\Get-NVIDIA-DLSS.cmd                        # once: about 70 MB from NVIDIA
+scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+```
+
+`cargo test --workspace` needs no game data. The exe is git-ignored (`/target/`)
+and never committed: the [asset policy](docs/asset-policy.md) forbids binaries.
+
+### Reborn — the engine built from scratch
+
+Reborn is a workspace of its own under `reborn/` with its own `Cargo.lock`; the
+main workspace excludes it. Build, test and lint it from that folder:
+
+```powershell
+cd reborn
+cargo build --release -p victory-reborn        # reborn\target\release\victory-reborn.exe
+cargo test --workspace --all-targets           # 259 passed, 3 ignored
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```
+
+It reads no game files. Its entry points are generated scenes:
+
+```powershell
+# a textured, streamed mesh scene, pixel-checked on every frame
+cargo run --release -p victory-reborn -- --render-textured-scene --frames 1500 --grid 128
+
+# 26,000 generated HLSL variants, cold then warm
+cargo run --release -p victory-reborn -- --stress-benchmark --shader-count 26000
+
+# the cached CPU backend against the interpreter on a two-million-instruction loop
+cargo run --release -p victory-reborn -- --execution-bench
+```
+
+The title path is `victory-reborn.exe --launch <application.exe>
+--authorised-sha256 <64-hex-digest>`: it verifies the exact image, reviews
+every import, loads it, creates one persistent D3D12 session and runs the entry
+through the cached CPU. Until the pieces above are in, it reports
+`frame_presented=false` rather than claiming a title frame.
+
+> `reborn/` is not in the release build and nothing there is deployed.
 
 The optimised line of
 [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), itself a
@@ -199,6 +300,21 @@ stopped it on an RTX card, fixed or worked around it, measured the result, and
 carried what we learned to the next. Every pull request sent here was built
 and run on the same card before it was merged. No single project got here
 alone, and choosing the base that runs best was only one result of that work.
+
+### Where it came from, and what each one gave
+
+| Project | What came from it |
+|---|---|
+| [foxhound](https://github.com/readmet3xt-lab/foxhound) | the base since 2026-11-26 (`02fc18a`, GPL-3.0-or-later): the Series X profile at 2560x1440, DLSS and frame generation through Streamline, the light estimate in place of ray tracing, fewer stalls at scene cuts |
+| [VIctory](https://github.com/Marvisak/VIctory) | the loader, the runtime services, the Direct3D 12 backend and the shader recompiler this line started from |
+| [fxceless/victory-fork](https://github.com/fxceless/victory-fork) | the interface plane and the face network (PRs 1189 and 927), and the debugging switches its README documents |
+| [codec-d/cool_fox](https://github.com/codec-d/cool_fox) | the renderer whose ray-tracing structure builder runs here; the draws it dropped went from thousands a frame to one |
+| [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), [DexNom/VIctory](https://github.com/DexNom/VIctory), Leonida, Neptune, Kelvaroq's fork, [xcl](https://github.com/ivall/xcl) | compared and measured on the same card; xcl (GPL-2.0-only) was the reference for how the same title behaves under another layer, and its lessons were written anew here |
+| [myokex/victory-amd](https://github.com/myokex/victory-amd) | the page guard over every view of a memory page (its `c6dc4d8`), which adapts PR #115 by Spexivus, joroyt's correction and part of VIctory #1122 by tightfall |
+| AnyXboxX's VIctory copy | the DualSense (PS5 pad) HID reading in `modules/gameinput/dualsense.rs` |
+| NVIDIA Streamline, DLSS and Reflex | loaded at run time from NVIDIA's own files, under NVIDIA's licences; nothing of NVIDIA's is needed to build |
+| AMD FidelityFX | the FSR 3 frame-generation DLLs, loaded at run time for cards without DLSS frame generation |
+| [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) | the optional MFG unlocker (off by default), downloaded from its own release when switched on |
 
 ### What this fork brings
 
