@@ -1,4 +1,56 @@
-# VIctory on NVIDIA
+# VIctory-NVIDIA: the optimised branch
+
+This branch, `reborn-hybrid`, is the **optimised version of
+[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**: the same
+compatibility layer, measured and tuned for NVIDIA RTX cards, with **two engines
+in one tree** — the VIctory engine this line started from, extended here, and
+**Reborn, a graphics engine written from scratch in this repository** (below).
+
+## What we achieved
+
+| | |
+|---|---|
+| Opening rooms | **mostly 26–30 frames a second rendered** (33–38 ms a frame), at 2560x1440, Series X and DLSS Quality, on an RTX 5070 12 GB |
+| Frame generation | **2x to 6x** on top of that, switched and changed while playing; by Streamline's own count exactly 2, 4 and 6 frames shown for each one rendered |
+| Frame rate | **The 30 frames a second were the title's own frame interval**, not the layer's limit: found and lifted, with the frame rate at the top of the picture |
+| Shaders | **Everything the game draws translates**: mesh 8,765 of 8,765; vertex and pixel 12,550 of 12,592; compute 2,579 of 2,637 |
+| Stability | **No device loss and no crash** in the measured runs |
+| Playing it | The **F1 menu** and the **F3 panel** in every build, the frame-rate line, the water light fix, the one-command launcher and the NVIDIA file fetcher — this branch's own code |
+| Audio | **An XMA voice whose read position is inside a frame resumes at the next**; a DSP convolution response is named in the log and can be dumped; a stream can be passed through dry |
+
+The full list, with the run behind each line, is under
+[What this fork brings](#what-this-fork-brings). Every line here was measured
+on this PC; none of it is a forecast.
+
+## The graphics engine, written from scratch: Reborn
+
+`reborn/` is a **second engine, written from scratch** in this repository: its
+own Rust workspace (`victory-reborn-core`, `-memory`, `-gpu`, `-d3d12`,
+`-runtime`), with its own resource registry, bounded streaming planner, D3D12
+backend, native-HLSL renderer and generated mesh/frame loop. **It imports no
+legacy GPU backend**; the old workspace and the deployed executable are
+untouched, and it is not part of the main build — it is built and tested on its
+own (`cd reborn`, then `cargo test --workspace --all-targets`).
+
+What it has achieved, measured:
+
+- **140 workspace tests pass** (CP31), with fmt and clippy `-D warnings`.
+- **Four hardware runs rendered and showed the right pixel on every frame**:
+  900 frames at grid 128 (twice), 900 at grid 256, and 3,000 frames extended.
+- **26,000 generated HLSL variants and pipelines** were compiled, bound and
+  executed: the 1080p Extreme baseline was **258.0 frames a second (3.875 ms)**,
+  and with all 26,000 warm it was **207.5 (4.819 ms)** (CP34).
+- Its cached CPU backend ran a two-million-instruction loop at
+  **129.8–141.1M instructions a second**, against **9.4–9.6M/s** for the
+  interpreter (CP40).
+- The integrated boot fixture reaches **Level 5 — the first
+  application-generated frame presented — at 30.2 frames a second** over 120
+  frames (P50 33.330 ms, P99 33.977 ms) (CP40).
+
+What it has not done yet: **the game itself is blocked before entry — 575
+unsupported imports across 68 modules** — so Reborn claims no game frame, menu
+or interactive session, and it is not in the release build. That is what the
+next checkpoints are for.
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
@@ -112,9 +164,11 @@ first start builds the layer, which takes a few minutes.
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
+The optimised line of
+[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), itself a
+fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files **you** supply,
-tuned for **NVIDIA RTX** cards.
+measured and tuned for **NVIDIA RTX** cards.
 
 > **This repository contains no game files, code or assets.** You need your
 > own legally obtained copy of the title. It is not affiliated with or endorsed

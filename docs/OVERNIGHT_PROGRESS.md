@@ -184,5 +184,5 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
 - `scripts/press-enter.ps1` sends one Enter to `victory.exe` after activating its window.
 - Logs: `%LOCALAPPDATA%\victory\logs\victory-nvidia-*.log`.
 - Push target: `origin` (`trustno1-coder/VIctory-NVIDIA`) was taken down by GitHub on 2026-12-01 (DMCA, Take-Two: `dmca/2026/12/2026-12-01-take-two-2.md`); every push to it returns 403.
-- The build is pushed as branch `reborn-hybrid` (163 commits) to `ignition` = `Ubboque/VIctory-Ignition`, a private repo whose `main` shares no commit with this branch; `.github/workflows/ci.yml` is omitted because the PAT has no `workflow` scope.
-- Undo: `git push ignition --delete reborn-hybrid`. The full local branch (162 commits, including `ci.yml`) is copyable from `D:/VIctory-NVIDIA-main/reborn-hybrid-build.bundle` (`git bundle verify` -> complete history).
+- The build is pushed as branch `reborn-hybrid` to `ignition` = `Ubboque/VIctory-Ignition`, a private repo whose `main` shares no commit with this branch; its tip differs from this branch only by `.github/workflows/ci.yml`, which the PAT has no `workflow` scope to push.
+- Undo: `git push ignition --delete reborn-hybrid`. The full local branch (with `ci.yml`) is copyable from `D:/VIctory-NVIDIA-main/reborn-hybrid-build.bundle` (`git bundle verify` -> complete history).
