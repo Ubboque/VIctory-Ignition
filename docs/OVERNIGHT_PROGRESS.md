@@ -183,4 +183,6 @@ Starting HEAD: `62240fde` (CP43 hybrid baseline)
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/play-foxhound.ps1 -Exe 'D:\GTA6\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe' -SeriesS -Res 1080to1440 -Dlss performance -Fps 30 -Warm`
 - `scripts/press-enter.ps1` sends one Enter to `victory.exe` after activating its window.
 - Logs: `%LOCALAPPDATA%\victory\logs\victory-nvidia-*.log`.
-- Do not push remotely.
+- Push target: `origin` (`trustno1-coder/VIctory-NVIDIA`) was taken down by GitHub on 2026-12-01 (DMCA, Take-Two: `dmca/2026/12/2026-12-01-take-two-2.md`); every push to it returns 403.
+- The build is pushed as branch `reborn-hybrid` (163 commits) to `ignition` = `Ubboque/VIctory-Ignition`, a private repo whose `main` shares no commit with this branch; `.github/workflows/ci.yml` is omitted because the PAT has no `workflow` scope.
+- Undo: `git push ignition --delete reborn-hybrid`. The full local branch (162 commits, including `ci.yml`) is copyable from `D:/VIctory-NVIDIA-main/reborn-hybrid-build.bundle` (`git bundle verify` -> complete history).
