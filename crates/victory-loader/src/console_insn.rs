@@ -156,22 +156,22 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
             return false;
         };
         let stub = *place + *used;
-        let Some(body) = clzero_stub(at, stub, [x, y, z]) else {
-            // The stub cannot jump back from there, or the page has no room for it.
+        let (body, jump) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub));
+        let (Some(body), Some(jump)) = (body, jump) else {
+            // The stub cannot jump back from there, or the page has no room.
             if rest == 0 {
                 return false;
             }
             *stubs = None;
             continue;
         };
-        if jump(at, stub).is_none() || *used + body.len() > STUBS_LEN {
+        if *used + body.len() > STUBS_LEN {
             if rest == 0 {
                 return false;
             }
             *stubs = None;
             continue;
         }
-        let jump = jump(at, stub).expect("checked");
         // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
         return unsafe {
             std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
