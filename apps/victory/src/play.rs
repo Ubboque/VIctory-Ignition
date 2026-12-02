@@ -1880,7 +1880,7 @@ mod tests {
         for (key, value) in [
             ("VICTORY_WINDOW_KB", "512"),
             ("VICTORY_WINDOW_TAILS", "1"),
-            ("VICTORY_WINDOWS_BAR_MB", "1536"),
+            ("VICTORY_WINDOWS_BAR_MB", "2048"),
             ("VICTORY_ALLOCATOR_TRIM", "1"),
             ("VICTORY_PRELUDE_POOL", "1"),
             ("VICTORY_BUDGET_PACK", "1"),
