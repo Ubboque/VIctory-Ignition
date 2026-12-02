@@ -264,10 +264,14 @@ window has focus:
 |------|-----|
 | W A S D / I J K L | left / right stick |
 | arrows | D-pad |
-| Enter, Backspace, X, Y | A, B, X, Y |
-| Q / E, Z / C | shoulders, triggers |
+| Enter, Backspace, X, E | A, B, X, Y |
+| Q / R, Z / C | shoulders, triggers |
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
+
+The mouse's motion turns the stand-in pad's right stick while the keyboard
+holds none of I J K L, so keyboard and mouse look around together
+(`VICTORY_MOUSE_LOOK=0` turns it off, `=2` looks twice as fast).
 
 ## Commands
 

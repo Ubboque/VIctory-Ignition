@@ -70,20 +70,21 @@ const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
+/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C; shoulders Q and
+/// R (E is the console's Y, not the right shoulder).
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (0x1B, MENU), // Esc
     (0x09, VIEW), // Tab
     (0x0D, A),    // Enter
     (0x08, B),    // Backspace
     (b'X', X),
-    (b'Y', Y),
+    (b'E', Y),
     (0x26, UP), // arrows
     (0x28, DOWN),
     (0x25, LEFT),
     (0x27, RIGHT),
     (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
+    (b'R', RIGHT_SHOULDER),
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
 ];
@@ -179,6 +180,35 @@ fn fallback(keys: &[KeyState]) -> PadState {
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
+    }
+}
+
+/// Pixels of motion per full stick deflection; `VICTORY_MOUSE_LOOK` scales it
+/// (`0` turns the mouse's look off, `2` looks twice as fast).
+fn mouse_look() -> f32 {
+    static SPEED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SPEED.get_or_init(|| {
+        let scale = std::env::var("VICTORY_MOUSE_LOOK")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(1.0)
+            .max(0.0);
+        (0.01 * scale) as f32
+    })
+}
+
+/// Turns a stand-in pad's right stick with the mouse's motion since the last
+/// poll, so keyboard and mouse look around together. The keyboard's own
+/// right-stick keys (I/J/K/L) win while it holds them.
+fn look(pad: PadState, (dx, dy): (i64, i64)) -> PadState {
+    let speed = mouse_look();
+    if (dx, dy) == (0, 0) || speed <= 0.0 || pad.right_x != 0.0 || pad.right_y != 0.0 {
+        return pad;
+    }
+    PadState {
+        right_x: (dx as f32 * speed).clamp(-1.0, 1.0),
+        right_y: (dy as f32 * -speed).clamp(-1.0, 1.0),
+        ..pad
     }
 }
 
@@ -399,6 +429,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The mouse position the stand-in pad's look was last taken at.
+    look: (i64, i64),
 }
 
 pub struct Hub {
@@ -446,6 +478,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                look: (0, 0),
             }),
             returned: Condvar::new(),
         }));
@@ -533,18 +566,30 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // The mouse's motion since the last poll turns the stand-in pad's
+        // right stick ([`look`]); the mouse device keeps its positions.
+        let delta = match &mouse {
+            Some(m) => {
+                let position = (m.position_x, m.position_y);
+                let delta = (position.0 - self.look.0, position.1 - self.look.1);
+                self.look = position;
+                delta
+            }
+            None => (0, 0),
+        };
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        let any_pad = pads.iter().any(Option::is_some);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = if any_pad { pad } else { look(pad, delta) };
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
-        let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(look(fallback(&keys), delta)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1774,6 +1819,32 @@ mod tests {
         // Closing the F1 menu resumes cleanly from the preserved position with no jump.
         let resumed = apply_mouse_sample(&mut mouse, (3, 4, -120, 0), 0b10, false);
         assert_eq!(resumed, MouseState { position_x: 15, position_y: -1, wheel_x: -120, wheel_y: 120, buttons: 0b10, ..Default::default() });
+    }
+
+    #[test]
+    fn the_mouse_turns_the_stand_in_pads_right_stick() {
+        // 40 px right and 25 px up look right and up: x +0.4, y +0.25 (the
+        // pad's y is up positive, the mouse's is down positive).
+        let pad = look(PadState::default(), (40, -25));
+        assert!((pad.right_x - 0.4).abs() < 1e-6, "{}", pad.right_x);
+        assert!((pad.right_y - 0.25).abs() < 1e-6, "{}", pad.right_y);
+        // Full deflection stays within the stick; still motion is no look.
+        let pad = look(PadState::default(), (1000, 1000));
+        assert_eq!((pad.right_x, pad.right_y), (1.0, -1.0));
+        let pad = look(PadState::default(), (0, 0));
+        assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
+        // The keyboard's own right-stick keys win while held.
+        let pad = look(fallback(&[key(b'I')]), (40, 0));
+        assert_eq!((pad.right_x, pad.right_y), (0.0, 1.0));
+    }
+
+    #[test]
+    fn the_stand_in_pad_puts_the_console_y_on_e() {
+        let on = |vk: u8| fallback(&[key(vk)]).buttons;
+        assert_eq!(on(b'E'), Y);
+        assert_eq!(on(b'Y'), 0);
+        assert_eq!(on(b'R'), RIGHT_SHOULDER);
+        assert_eq!(on(b'Q'), LEFT_SHOULDER);
     }
 
     #[test]

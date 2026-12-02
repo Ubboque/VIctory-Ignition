@@ -15,7 +15,7 @@ in one tree** — the VIctory engine this line started from, extended here, and
 | Frame rate | **The 30 frames a second were the title's own frame interval**, not the layer's limit: found and lifted, with the frame rate at the top of the picture |
 | Shaders | **Everything the game draws translates**: mesh 8,765 of 8,765; vertex and pixel 12,550 of 12,592; compute 2,579 of 2,637 |
 | Stability | **No device loss and no crash** in the measured runs |
-| Playing it | The **F1 menu** and the **F3 panel** in every build, the frame-rate line, the water light fix, the one-command launcher and the NVIDIA file fetcher — this branch's own code |
+| Playing it | The **F1 menu** and the **F3 panel** in every build, the frame-rate line, the water light fix, keyboard and mouse play with no pad (**E is the console Y**, the mouse looks around), the one-command launcher and the NVIDIA file fetcher — this branch's own code |
 | Audio | **An XMA voice whose read position is inside a frame resumes at the next**; a DSP convolution response is named in the log and can be dumped; a stream can be passed through dry |
 
 The full list, with the run behind each line, is under
@@ -144,6 +144,11 @@ next checkpoints are for.
   it): DLSS, frame generation, frame rate cap and more.
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
+- **With no pad connected**, the keyboard and mouse play it: W A S D and
+  I J K L are the sticks, arrows the D-pad, Enter, Backspace and X are
+  A, B and X, **E is Y**, R and Q the shoulders, Z and C the triggers,
+  F and H the stick clicks, and Esc and Tab Menu and View. The mouse looks
+  around; `VICTORY_MOUSE_LOOK=0` turns that off, `=2` looks twice as fast.
 
 **Building it yourself instead**
 
